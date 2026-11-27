@@ -1,0 +1,42 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleDevelopmentRegion</key>
+    <string>en</string>
+    <key>CFBundleExecutable</key>
+    <string>Prism</string>
+    <key>CFBundleIdentifier</key>
+    <string>com.prism.capture</string>
+    <key>CFBundleInfoDictionaryVersion</key>
+    <string>6.0</string>
+    <key>CFBundleName</key>
+    <string>Prism</string>
+    <key>CFBundleDisplayName</key>
+    <string>Prism Capture</string>
+    <key>CFBundleIconFile</key>
+    <string>Prism</string>
+    <key>CFBundleHelpBookFolder</key>
+    <string>Prism.help</string>
+    <key>CFBundleHelpBookName</key>
+    <string>com.prism.capture.help</string>
+    <key>CFBundlePackageType</key>
+    <string>APPL</string>
+    <key>CFBundleShortVersionString</key>
+    <string>0.4</string>
+    <key>CFBundleVersion</key>
+    <string>8</string>
+    <key>NSHumanReadableCopyright</key>
+    <string>Copyright © 2026 Prism Capture Contributors. MIT License.</string>
+    <key>LSMinimumSystemVersion</key>
+    <string>14.0</string>
+    <key>NSHighResolutionCapable</key>
+    <true/>
+    <key>NSCameraUsageDescription</key>
+    <string>Prism needs camera access to capture video from your USB-C capture card.</string>
+    <key>NSMicrophoneUsageDescription</key>
+    <string>Prism needs audio input access to play low-latency audio from your USB-C capture card.</string>
+    <key>NSSupportsAutomaticGraphicsSwitching</key>
+    <false/>
+</dict>
+</plist>

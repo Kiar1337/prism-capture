@@ -1,0 +1,39 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="utf-8" />
+    <meta name="AppleTitle" content="Filter Effects &amp; Frame Latency" />
+    <meta name="description" content="Combine linear-light CRT optics, LCD Grid, custom .cube LUTs, .metal shaders, and LCD Ghosting with real-time Frame Latency reporting." />
+    <meta name="robots" content="anchors" />
+    <title>Chapter 4: Filter Effects &amp; Frame Latency</title>
+    <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+    <a name="chapter-4"></a>
+    <div class="nav-bar">
+        <a href="chapter3-display.html">&larr; Chapter 3</a>
+        <a href="index.html">All Chapters</a>
+        <a href="chapter5-audio.html">Chapter 5 &rarr;</a>
+    </div>
+
+    <h1>Chapter 4: Filter Effects &amp; Frame Latency</h1>
+    <ul>
+        <li><strong>Composable Multi-Effects:</strong> Open <strong>Effects</strong> in the floating control bar and combine multiple filters simultaneously. Each effect card displays an active status dot and its per-effect latency cost (<code>0f</code> or <code>+1f</code>).</li>
+        <li><strong>Frame Latency Indicator:</strong> Reports exact combined latency impact (<code>Frame Latency: 0 frames</code> or <code>Frame Latency: +1 frame</code>).</li>
+        <li><strong>0-Frame GPU Effects:</strong>
+            <ul>
+                <li><em>CRT Scanlines &amp; CRT Phosphor:</em> Linear-light CRT simulation featuring intensity-modulated Gaussian electron beams, cyclic RGB aperture grille &amp; staggered slot mask, two-ring optical faceplate halation scatter, P22 color curve, and energized raster beam timing.</li>
+                <li><em>LCD Grid:</em> Subpixel grid overlay for handheld console feeds.</li>
+                <li><em>Monochrome:</em> Grayscale to Green (P1) to Amber (P3) phosphor tinting.</li>
+                <li><em>Vivid:</em> Adjustable <em>Saturation</em> and <em>Contrast</em> boost.</li>
+                <li><em>Picture:</em> Zero-delay <em>Brightness</em>, <em>Contrast</em>, <em>Gamma</em> (ideal for lifting dark analog-to-HDMI feeds), and <em>Saturation</em> controls with one-click reset.</li>
+                <li><em>Rotate / Flip:</em> 0&deg; / 90&deg; / 180&deg; / 270&deg; rotation for vertical TATE arcade games plus <em>Mirror Horizontal</em> and <em>Flip Vertical</em> toggles. Automatically adapts aspect ratio, screenshots, and processed recordings.</li>
+                <li><em>Custom .cube LUT:</em> Load standard 3D LUT color grades (<code>2&ndash;128&sup3;</code>) with adjustable <em>LUT Mix</em>.</li>
+                <li><em>Custom .metal Shader:</em> Load user shaders defining <code>fragmentCustomEffect(...)</code> in SDR modes, with adjustable <em>Shader Mix</em>.</li>
+            </ul>
+        </li>
+        <li><strong>+1 Frame Temporal Effect:</strong> <em>LCD Ghosting</em> uses ping-pong exponential persistence decay to emulate classic handheld LCD trails cleanly alongside all other filters and custom shaders.</li>
+    </ul>
+    <script src="sidebar.js"></script>
+</body>
+</html>

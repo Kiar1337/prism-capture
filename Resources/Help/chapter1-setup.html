@@ -1,0 +1,27 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="utf-8" />
+    <meta name="AppleTitle" content="Getting Started &amp; Hardware Setup" />
+    <meta name="description" content="Connect your USB-C capture card, verify USB link speed, grant permissions, and select a capture mode." />
+    <meta name="robots" content="anchors" />
+    <title>Chapter 1: Getting Started &amp; Hardware Setup</title>
+    <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+    <a name="chapter-1"></a>
+    <div class="nav-bar">
+        <a href="index.html">All Chapters</a>
+        <a href="chapter2-profiles.html">Chapter 2: Saved Configurations &rarr;</a>
+    </div>
+
+    <h1>Chapter 1: Getting Started &amp; Hardware Setup</h1>
+    <ul>
+        <li><strong>Connect via USB 3.0+ (5 Gbps or higher):</strong> Plug your USB-C / UVC capture card directly into a high-speed USB-C or Thunderbolt port. Prism inspects the hardware link via IOKit and shows badges such as <code>USB 3.1 &bull; 10 Gbps</code>, <code>USB 2.0 &bull; 480 Mbps</code>, <code>Continuity Camera</code>, <code>Virtual Camera</code>, or <code>Built-in Camera</code>.</li>
+        <li><strong>Permissions:</strong> macOS treats UVC capture cards as camera and microphone devices. Grant Camera and Microphone access when prompted, or enable them in <em>System Settings &rarr; Privacy &amp; Security</em>.</li>
+        <li><strong>Sources &amp; Format Selection:</strong> On the <strong>Sources</strong> Home screen, pick your capture device. Use <strong>Format</strong> (<em>Best available</em> selects the lowest-latency mode within your USB link budget) to filter by goal or choose a resolution, frame rate, and pixel format, then click <strong>Launch Capture</strong>.</li>
+        <li><strong>Settings &amp; Switching Feeds Live:</strong> Click the gear icon on the Home header (or press <code>&#8984;,</code>) to open Settings. While capturing, use the source and format controls on the left side of the floating control bar to switch devices, formats, or return Home (<code>&#8997;&#8984;E</code>).</li>
+    </ul>
+    <script src="sidebar.js"></script>
+</body>
+</html>

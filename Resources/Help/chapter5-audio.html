@@ -1,0 +1,28 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="utf-8" />
+    <meta name="AppleTitle" content="Low-Latency Audio Routing" />
+    <meta name="description" content="Mute, select audio input and output routing, adjust monitoring gain, and understand the non-blocking real-time CoreAudio engine." />
+    <meta name="robots" content="anchors" />
+    <title>Chapter 5: Low-Latency Audio Routing</title>
+    <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+    <a name="chapter-5"></a>
+    <div class="nav-bar">
+        <a href="chapter4-effects.html">&larr; Chapter 4</a>
+        <a href="index.html">All Chapters</a>
+        <a href="chapter6-recording.html">Chapter 6 &rarr;</a>
+    </div>
+
+    <h1>Chapter 5: Low-Latency Audio Routing</h1>
+    <ul>
+        <li><strong>Quick Mute (<code>&#8984;M</code>):</strong> Click the speaker icon in the floating bar (or inside the Audio popover) to mute or unmute live monitoring immediately without affecting video recordings.</li>
+        <li><strong>Input &amp; Output Routing:</strong> Click the audio meter pill to pick any <strong>Input Device</strong> (including automatic pairing with delayed USB capture audio interfaces unless set to <em>None</em>), route playback to any <strong>Output Device</strong> (Speakers, Headphones, external DAC, or System Default), and set <strong>Monitoring Gain</strong> (<code>0%&ndash;200%</code>).</li>
+        <li><strong>Audio Sync Delay (<code>0&ndash;250 ms</code>):</strong> Click the arrows or hover and scroll to delay live monitoring in <code>1 ms</code> steps when an external HDMI scaler, splitter, or display pipeline introduces lip-sync offset. Saved per configuration.</li>
+        <li><strong>Audio Engine:</strong> Prism captures audio in its own dedicated session and routes it through a non-blocking real-time stereo ring buffer with automatic drift clamping, soft-knee peak limiting, and native hardware sample-rate adaptation to keep audio locked cleanly to video.</li>
+    </ul>
+    <script src="sidebar.js"></script>
+</body>
+</html>

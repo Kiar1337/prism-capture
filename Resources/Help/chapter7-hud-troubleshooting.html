@@ -1,0 +1,41 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="utf-8" />
+    <meta name="AppleTitle" content="Telemetry HUD, Settings &amp; Shortcuts" />
+    <meta name="description" content="Inspect live performance telemetry, Settings (⌘,), Keep Display Awake, keyboard shortcuts, and troubleshooting." />
+    <meta name="robots" content="anchors" />
+    <title>Chapter 7: Telemetry HUD, Settings &amp; Shortcuts</title>
+    <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+    <a name="chapter-7"></a>
+    <div class="nav-bar">
+        <a href="chapter6-recording.html">&larr; Chapter 6</a>
+        <a href="index.html">All Chapters</a>
+        <span></span>
+    </div>
+
+    <h1>Chapter 7: Telemetry HUD, Settings &amp; Shortcuts</h1>
+    <ul>
+        <li><strong>Telemetry HUD (<code>&#8984;I</code>):</strong> Shows live FPS vs. target FPS, resolution and FourCC pixel format, estimated bandwidth, USB link tier, HDR badge, GPU render time, capture latency, dropped frames, <code>Rec Drops</code> (while recording), <code>VSync</code>, <code>MetalFX</code>, <code>Replay</code>, and <code>Auto Comp</code> status. Enable <strong>Show Debug Telemetry</strong> in <em>View</em> or <em>Settings (<code>&#8984;,</code>)</em> to inspect frame interval deltas, 3-second peaks, active GPU render path, and mailbox/VSync skip counts.</li>
+        <li><strong>Settings (<code>&#8984;,</code>):</strong> Open via <em>Prism Capture &rarr; Settings&hellip;</em> or the gear button on the Home screen to set Theme (<em>Auto / Dark / Light</em>), <strong>Keep Display Awake</strong> (prevents dimming or Mac sleep while capturing), Automatic Latency Compensator, HUD/Debug/Float defaults, Instant Replay, and Screenshot/Recording preferences.</li>
+        <li><strong>Keyboard Shortcuts:</strong>
+            <ul>
+                <li><code>&#8984;S</code>: Save Screenshot &bull; <code>&#8679;&#8984;C</code>: Copy Frame to Clipboard &bull; <code>&#8679;&#8984;R</code>: Start/Stop Recording &bull; <code>&#8679;&#8984;L</code>: Save Instant Replay &bull; <code>&#8984;P</code>: Freeze/Resume Frame</li>
+                <li><code>&#8984;M</code>: Mute/Unmute Audio &bull; <code>&#8984;R</code>: Refresh Devices &bull; <code>&#8997;&#8984;E</code>: Return to Home</li>
+                <li><code>&#8984;I</code>: Toggle HUD &bull; <code>&#8984;T</code>: Float on Top &bull; <code>&#8997;&#8984;F</code>: Cycle Scaling Mode &bull; <code>&#8997;&#8984;K</code>: Keep Display Awake</li>
+                <li>Double-click video or press <code>&#8963;&#8984;F</code> to toggle Full Screen (<code>Esc</code> exits Full Screen). When idle, controls, traffic lights, and the pointer auto-hide cleanly.</li>
+            </ul>
+        </li>
+        <li><strong>Troubleshooting:</strong>
+            <ul>
+                <li><em>Washed-out grays or crushed blacks:</em> Switch <strong>Color Range</strong> between <em>Limited</em> and <em>Full</em> in <strong>Display</strong>.</li>
+                <li><em>Lower FPS than expected / orange USB 2.0 badge:</em> Plug the capture card directly into a USB 3.0+ port with a data-rated USB-C cable.</li>
+                <li><em>Audio slightly ahead of video:</em> Increase <strong>Audio Sync Delay</strong> (<code>0&ndash;250 ms</code>) in the <strong>Audio</strong> popover to match any external scaler or display latency.</li>
+            </ul>
+        </li>
+    </ul>
+    <script src="sidebar.js"></script>
+</body>
+</html>

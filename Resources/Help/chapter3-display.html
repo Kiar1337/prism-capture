@@ -1,0 +1,35 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="utf-8" />
+    <meta name="AppleTitle" content="Display, Color &amp; Latency" />
+    <meta name="description" content="Configure aspect ratio, scaling filters, composite sharpness, color range, HDR, deinterlacing, VSync, and Automatic Latency Compensator." />
+    <meta name="robots" content="anchors" />
+    <title>Chapter 3: Display, Color &amp; Latency</title>
+    <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+    <a name="chapter-3"></a>
+    <div class="nav-bar">
+        <a href="chapter2-profiles.html">&larr; Chapter 2</a>
+        <a href="index.html">All Chapters</a>
+        <a href="chapter4-effects.html">Chapter 4 &rarr;</a>
+    </div>
+
+    <h1>Chapter 3: Display, Color &amp; Latency</h1>
+    <ul>
+        <li><strong>Aspect Ratio:</strong> <em>Auto</em> (native), <em>4:3</em>, <em>16:9</em>, or <em>16:10</em>.</li>
+        <li><strong>Anamorphic 4:3 &rarr; 16:9</strong> (<code>0 frames</code>): Crops baked-in 4:3-in-16:9 pillarbox side bars, automatically scans the live frame to trim surrounding black overscan borders, and stretches the active anamorphic image cleanly to 16:9 across live preview, screenshots, and recordings.</li>
+        <li><strong>Overscan Trim (X / Y)</strong> (<code>0 frames</code>): Independent horizontal and vertical edge trim (off by default at <code>0.0%</code>). Click <strong>Auto</strong> to detect black borders on the live feed, or use the up/down arrows and mouse wheel / Magic Mouse to fine-tune in <code>0.1%</code> increments and save per configuration.</li>
+        <li><strong>Scaling (<code>&#8997;&#8984;F</code>):</strong> <em>Fit</em> (full image visible without cropping), <em>Fill</em> (edge-to-edge zoom), or <em>Integer</em> (exact <code>1&times;</code>/<code>2&times;</code>/<code>3&times;</code> pixel multiples for razor-sharp retro pixel art).</li>
+        <li><strong>Filter</strong> (<code>Frame Latency: 0 frames</code>): <em>Bicubic</em> (4&times;4 Catmull-Rom for crisp HD upscaling), <em>Smooth</em> (bilinear), <em>Pixel</em> (nearest-neighbor for sharp retro pixel art), or <em>MetalFX</em> (Apple GPU spatial upscaling up to 2&times; for cleaner edges at higher GPU cost).</li>
+        <li><strong>Composite Sharpness</strong> (<code>0 frames</code>): <em>Off</em>, <em>Mild</em>, or <em>Strong</em> clamped luma unsharp mask to clarify soft S-Video and composite capture feeds without edge ringing.</li>
+        <li><strong>Color Range</strong> (<code>0 frames</code>): <em>Auto</em>, <em>Limited (16&ndash;235)</em>, or <em>Full (0&ndash;255)</em> to match console or PC output levels.</li>
+        <li><strong>Color Space / HDR:</strong> <em>Auto</em> (detects BT.2020 PQ/HLG HDR signals and uses macOS EDR headroom), <em>Rec. 709</em>, <em>Rec. 601</em>, <em>Display P3</em>, <em>Rec. 2020</em>, <em>HDR10 (PQ)</em>, or <em>HLG (HDR)</em>.</li>
+        <li><strong>Deinterlacing</strong> (<code>0 frames</code>): <em>Off</em>, <em>Blend</em> (3-tap vertical), or <em>Bob</em> (field line-doubling) for interlaced <code>480i</code> / <code>1080i</code> sources.</li>
+        <li><strong>VSync (Tear-Free, +1 Frame):</strong> Off by default for minimum latency; enable for tear-free display sync.</li>
+        <li><strong>Automatic Latency Compensator:</strong> Watches USB link speed and live frame drops, automatically stepping down format bandwidth if bottlenecks cause stutter or added delay.</li>
+    </ul>
+    <script src="sidebar.js"></script>
+</body>
+</html>

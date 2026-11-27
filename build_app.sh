@@ -1,0 +1,162 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT_DIR="$(cd "$(dirname "$0")" && pwd)"
+APP_NAME="Prism"
+BUILD_DIR="$ROOT_DIR/build"
+APP_BUNDLE="$BUILD_DIR/$APP_NAME.app"
+CONTENTS_DIR="$APP_BUNDLE/Contents"
+MACOS_DIR="$CONTENTS_DIR/MacOS"
+RESOURCES_DIR="$CONTENTS_DIR/Resources"
+
+# SwiftPM with `.macOS(.v14)` stamps `LC_BUILD_VERSION` with `sdk 14.0`, which causes macOS 26+
+# to run the app in legacy pre-Liquid Glass compatibility mode (blocky controls). Detect the active
+# Xcode macOS SDK version dynamically so every Xcode 26+/27+ build gets native Liquid Glass while
+# preserving the macOS 14.0 minimum deployment target.
+SDK_VERSION="$(xcrun --sdk macosx --show-sdk-version 2>/dev/null || echo 26.0)"
+LINKER_FLAGS=(-Xlinker -platform_version -Xlinker macos -Xlinker 14.0 -Xlinker "$SDK_VERSION")
+
+echo "Building $APP_NAME (release, macOS 14.0+, SDK $SDK_VERSION)..."
+swift build -c release --package-path "$ROOT_DIR" "${LINKER_FLAGS[@]}"
+
+BIN_PATH="$(swift build -c release --show-bin-path --package-path "$ROOT_DIR")"
+
+rm -rf "$APP_BUNDLE"
+mkdir -p "$MACOS_DIR" "$RESOURCES_DIR"
+
+cp "$BIN_PATH/$APP_NAME" "$MACOS_DIR/$APP_NAME"
+cp "$ROOT_DIR/Info.plist" "$CONTENTS_DIR/Info.plist"
+
+if [ -f "$ROOT_DIR/Resources/Prism.icns" ]; then
+    cp "$ROOT_DIR/Resources/Prism.icns" "$RESOURCES_DIR/Prism.icns"
+fi
+
+if [ -f "$ROOT_DIR/Sources/Prism/Rendering/Shaders.metal" ]; then
+    if xcrun -sdk macosx metal --version >/dev/null 2>&1; then
+        echo "Precompiling Shaders.metal -> Shaders.metallib..."
+        METAL_AIR="$BUILD_DIR/Shaders.air"
+        xcrun -sdk macosx metal -c -mmacosx-version-min=14.0 "$ROOT_DIR/Sources/Prism/Rendering/Shaders.metal" -o "$METAL_AIR"
+        xcrun -sdk macosx metallib "$METAL_AIR" -o "$RESOURCES_DIR/Shaders.metallib"
+        rm -f "$METAL_AIR"
+    else
+        echo "Note: Metal Toolchain not installed; bundling Shaders.metal for runtime compilation."
+    fi
+fi
+
+if [ -d "$ROOT_DIR/Resources/Help" ]; then
+    HELP_BUNDLE="$RESOURCES_DIR/Prism.help"
+    HELP_CONTENTS="$HELP_BUNDLE/Contents"
+    HELP_LPROJ="$HELP_CONTENTS/Resources/en.lproj"
+    mkdir -p "$HELP_LPROJ"
+
+    cp -R "$ROOT_DIR/Resources/Help/"* "$HELP_LPROJ/"
+    if [ -f "$ROOT_DIR/Resources/PrismIcon_1024.png" ]; then
+        sips -z 64 64 "$ROOT_DIR/Resources/PrismIcon_1024.png" --out "$HELP_LPROJ/icon.png" >/dev/null 2>&1 || cp "$ROOT_DIR/Resources/PrismIcon_1024.png" "$HELP_LPROJ/icon.png"
+    fi
+
+    printf "BNDLhbwr" > "$HELP_CONTENTS/PkgInfo"
+
+    cat > "$HELP_LPROJ/InfoPlist.strings" <<'EOF'
+"CFBundleName" = "Prism Capture Help";
+"HPDBookTitle" = "Prism Capture Help";
+EOF
+
+    APP_SHORT_VERSION="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$ROOT_DIR/Info.plist")"
+    APP_BUILD_VERSION="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$ROOT_DIR/Info.plist")"
+
+    cat > "$HELP_CONTENTS/Info.plist" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleDevelopmentRegion</key>
+    <string>en</string>
+    <key>CFBundleIdentifier</key>
+    <string>com.prism.capture.help</string>
+    <key>CFBundleInfoDictionaryVersion</key>
+    <string>6.0</string>
+    <key>CFBundleName</key>
+    <string>Prism Capture Help</string>
+    <key>CFBundlePackageType</key>
+    <string>BNDL</string>
+    <key>CFBundleShortVersionString</key>
+    <string>${APP_SHORT_VERSION}</string>
+    <key>CFBundleSignature</key>
+    <string>hbwr</string>
+    <key>CFBundleVersion</key>
+    <string>${APP_BUILD_VERSION}</string>
+    <key>HPDBookAccessPath</key>
+    <string>index.html</string>
+    <key>HPDBookCSIndexPath</key>
+    <string>search.cshelpindex</string>
+    <key>HPDBookIconPath</key>
+    <string>icon.png</string>
+    <key>HPDBookIndexPath</key>
+    <string>search.helpindex</string>
+    <key>HPDBookTitle</key>
+    <string>Prism Capture Help</string>
+    <key>HPDBookType</key>
+    <string>3</string>
+</dict>
+</plist>
+EOF
+
+    if command -v hiutil >/dev/null 2>&1; then
+        echo "Indexing Apple Help Book (Prism.help)..."
+        hiutil -I corespotlight -C -a -g -s en -l en -f "$HELP_LPROJ/search.cshelpindex" "$HELP_LPROJ"
+        hiutil -I lsm -C -a -g -s en -l en -f "$HELP_LPROJ/search.helpindex" "$HELP_LPROJ"
+    fi
+
+    # Inject static chapter sidebar into each built HTML page (after hiutil indexing so search stays clean
+    # and the sidebar renders in pure HTML/CSS even when Help Viewer restricts JavaScript).
+    python3 - "$HELP_LPROJ" <<'PYEOF'
+import os, re, sys
+
+lproj = sys.argv[1]
+chapters = [
+    ("index.html", "Welcome"),
+    ("chapter1-setup.html", "1. Setup &amp; Hardware"),
+    ("chapter2-profiles.html", "2. Saved Profiles"),
+    ("chapter3-display.html", "3. Display &amp; Latency"),
+    ("chapter4-effects.html", "4. Filter Effects"),
+    ("chapter5-audio.html", "5. Audio Routing"),
+    ("chapter6-recording.html", "6. Capture &amp; Recording"),
+    ("chapter7-hud-troubleshooting.html", "7. HUD &amp; Shortcuts"),
+]
+
+for filename, _ in chapters:
+    path = os.path.join(lproj, filename)
+    if not os.path.isfile(path):
+        continue
+    with open(path, "r", encoding="utf-8") as f:
+        html = f.read()
+    items = []
+    for href, label in chapters:
+        cls = ' class="active" aria-current="page"' if href == filename else ""
+        items.append(f'            <li><a href="{href}"{cls}>{label}</a></li>')
+    sidebar_html = (
+        '<div class="help-layout">\n'
+        '    <nav class="help-sidebar" role="navigation" aria-label="Chapters" aria-hidden="false">\n'
+        '        <div class="sidebar-header">Prism Capture</div>\n'
+        '        <ul class="sidebar-list">\n'
+        + "\n".join(items) + "\n"
+        '        </ul>\n'
+        '    </nav>\n'
+        '    <main class="help-main"><div class="help-content">\n'
+    )
+    html = re.sub(r"<body([^>]*)>", lambda m: f'<body{m.group(1)} class="has-sidebar">\n{sidebar_html}', html, count=1)
+    html = html.replace('<script src="sidebar.js"></script>\n</body>', '    </div></main>\n</div>\n<script src="sidebar.js"></script>\n</body>')
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(html)
+PYEOF
+fi
+
+# Copy SwiftPM resource bundle (contains compiled Shaders.metal / default.metallib)
+if [ -d "$BIN_PATH/${APP_NAME}_${APP_NAME}.bundle" ]; then
+    cp -R "$BIN_PATH/${APP_NAME}_${APP_NAME}.bundle" "$RESOURCES_DIR/"
+fi
+
+# Ad-hoc sign so macOS TCC (Camera/Microphone permissions) works cleanly
+codesign --force --deep --sign - "$APP_BUNDLE"
+
+echo "Built $APP_BUNDLE"

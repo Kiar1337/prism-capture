@@ -1,0 +1,162 @@
+import Foundation
+import Observation
+
+/// Everything that controls how the live picture is drawn: scaling, aspect and crop, signal
+/// interpretation (range, colour space, deinterlacing), GPU effects, and VSync.
+///
+/// This one value is what the UI edits, what preferences and presets store, and what the renderer
+/// receives (`MetalRenderer.apply(_:edrHeadroom:)`), so adding a display option means changing
+/// this type and the control that edits it, nothing else.
+///
+/// It encodes to the same flat JSON keys the app has always used (`scalingMode`, `effectSettings`, ...),
+/// so it can share a JSON object with the fields around it and older saved data reads unchanged.
+public struct DisplaySettings: Equatable, Codable, Sendable {
+    public var scalingMode: ScalingMode = .fit
+    public var aspectRatioOverride: AspectRatioOverride = .auto
+    public var overscanX: Float = 0
+    public var overscanY: Float = 0
+    public var deinterlaceMode: DeinterlaceMode = .off
+    public var scalingFilter: ScalingFilter = .bicubic
+    public var colorRangeOverride: ColorRangeOverride = .auto
+    public var colorSpaceMode: ColorSpaceMode = .auto
+    public var compositeFilter: CompositeFilterMode = .off
+    public var effects: EffectSettings = EffectSettings()
+    public var vsyncEnabled: Bool = false
+
+    public init(
+        scalingMode: ScalingMode = .fit,
+        aspectRatioOverride: AspectRatioOverride = .auto,
+        overscanX: Float = 0,
+        overscanY: Float = 0,
+        deinterlaceMode: DeinterlaceMode = .off,
+        scalingFilter: ScalingFilter = .bicubic,
+        colorRangeOverride: ColorRangeOverride = .auto,
+        colorSpaceMode: ColorSpaceMode = .auto,
+        compositeFilter: CompositeFilterMode = .off,
+        effects: EffectSettings = EffectSettings(),
+        vsyncEnabled: Bool = false
+    ) {
+        self.scalingMode = scalingMode
+        self.aspectRatioOverride = aspectRatioOverride
+        self.overscanX = overscanX
+        self.overscanY = overscanY
+        self.deinterlaceMode = deinterlaceMode
+        self.scalingFilter = scalingFilter
+        self.colorRangeOverride = colorRangeOverride
+        self.colorSpaceMode = colorSpaceMode
+        self.compositeFilter = compositeFilter
+        self.effects = effects
+        self.vsyncEnabled = vsyncEnabled
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case scalingMode
+        case aspectRatioOverride
+        case overscanX
+        case overscanY
+        case deinterlaceMode
+        case scalingFilter
+        case colorRangeOverride
+        case colorSpaceMode
+        case compositeFilter
+        case effects = "effectSettings"
+        case vsyncEnabled
+    }
+
+    /// Each field falls back to its default on its own, so one unknown value (for example an enum
+    /// case written by a newer version) never discards the rest.
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let defaults = DisplaySettings()
+        scalingMode = (try? c.decodeIfPresent(ScalingMode.self, forKey: .scalingMode)) ?? defaults.scalingMode
+        aspectRatioOverride = (try? c.decodeIfPresent(AspectRatioOverride.self, forKey: .aspectRatioOverride)) ?? defaults.aspectRatioOverride
+        overscanX = (try? c.decodeIfPresent(Float.self, forKey: .overscanX)) ?? defaults.overscanX
+        overscanY = (try? c.decodeIfPresent(Float.self, forKey: .overscanY)) ?? defaults.overscanY
+        deinterlaceMode = (try? c.decodeIfPresent(DeinterlaceMode.self, forKey: .deinterlaceMode)) ?? defaults.deinterlaceMode
+        scalingFilter = (try? c.decodeIfPresent(ScalingFilter.self, forKey: .scalingFilter)) ?? defaults.scalingFilter
+        colorRangeOverride = (try? c.decodeIfPresent(ColorRangeOverride.self, forKey: .colorRangeOverride)) ?? defaults.colorRangeOverride
+        colorSpaceMode = (try? c.decodeIfPresent(ColorSpaceMode.self, forKey: .colorSpaceMode)) ?? defaults.colorSpaceMode
+        compositeFilter = (try? c.decodeIfPresent(CompositeFilterMode.self, forKey: .compositeFilter)) ?? defaults.compositeFilter
+        effects = (try? c.decodeIfPresent(EffectSettings.self, forKey: .effects)) ?? defaults.effects
+        vsyncEnabled = (try? c.decodeIfPresent(Bool.self, forKey: .vsyncEnabled)) ?? defaults.vsyncEnabled
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(scalingMode, forKey: .scalingMode)
+        try c.encode(aspectRatioOverride, forKey: .aspectRatioOverride)
+        try c.encode(overscanX, forKey: .overscanX)
+        try c.encode(overscanY, forKey: .overscanY)
+        try c.encode(deinterlaceMode, forKey: .deinterlaceMode)
+        try c.encode(scalingFilter, forKey: .scalingFilter)
+        try c.encode(colorRangeOverride, forKey: .colorRangeOverride)
+        try c.encode(colorSpaceMode, forKey: .colorSpaceMode)
+        try c.encode(compositeFilter, forKey: .compositeFilter)
+        try c.encode(effects, forKey: .effects)
+        try c.encode(vsyncEnabled, forKey: .vsyncEnabled)
+    }
+
+    /// Scaling modes in the order the View menu's "Cycle Scaling Mode" steps through them.
+    public mutating func cycleScalingMode() {
+        switch scalingMode {
+        case .fit: scalingMode = .fill
+        case .fill: scalingMode = .integer
+        case .integer: scalingMode = .fit
+        }
+    }
+}
+
+/// App-level UI settings shared by the main window, the menu bar and the Settings window.
+/// Owned by `PrismApp` (not by a view), loaded from and saved to `AppPreferencesStore`.
+@MainActor
+@Observable
+public final class SettingsModel {
+    public var display: DisplaySettings
+    public var showHUD: Bool
+    public var showDebugHUD: Bool
+    public var alwaysOnTop: Bool
+
+    @ObservationIgnored private var saveTask: Task<Void, Never>?
+
+    public init(preferences: AppPreferences) {
+        display = preferences.display
+        showHUD = preferences.showHUD
+        showDebugHUD = preferences.showDebugHUD
+        alwaysOnTop = preferences.alwaysOnTop
+    }
+
+    /// The full preference set: these settings plus the ones the capture engine owns.
+    public func preferences(with engine: CaptureEngine) -> AppPreferences {
+        var prefs = AppPreferences()
+        prefs.display = display
+        prefs.showHUD = showHUD
+        prefs.showDebugHUD = showDebugHUD
+        prefs.alwaysOnTop = alwaysOnTop
+        prefs.preventDisplaySleep = engine.preventDisplaySleep
+        prefs.autoBandwidthAdaptation = engine.autoBandwidthAdaptation
+        prefs.volume = engine.volume
+        prefs.isMuted = engine.isMuted
+        prefs.audioDelayMs = engine.audioDelayMs
+        prefs.selectedOutputDeviceID = engine.selectedOutputDeviceID
+        prefs.recordingConfig = engine.recordingConfig
+        prefs.replayBufferEnabled = engine.replayBufferEnabled
+        prefs.replayBufferSeconds = engine.replayBufferSeconds
+        return prefs
+    }
+
+    /// Saves after a short pause so dragging a slider doesn't write on every tick.
+    public func scheduleSave(_ preferences: AppPreferences) {
+        saveTask?.cancel()
+        saveTask = Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(180))
+            guard !Task.isCancelled else { return }
+            AppPreferencesStore.save(preferences)
+        }
+    }
+
+    /// Saves immediately (window close, quit).
+    public func saveNow(_ preferences: AppPreferences) {
+        saveTask?.cancel()
+        AppPreferencesStore.save(preferences)
+    }
+}
