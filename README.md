@@ -61,6 +61,10 @@ open Package.swift
 └── build_app.sh      # Release app bundler & ad-hoc signer
 ```
 
+## Credits
+
+Created by [@Kiar1337](https://github.com/Kiar1337) with AI assistance from Google Antigravity (Gemini), with earlier code review and contributions from Claude.
+
 ## License
 
 Released under the [MIT License](LICENSE).
