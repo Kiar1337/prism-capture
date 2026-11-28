@@ -31,14 +31,12 @@ public final class CaptureEngine {
 
     public private(set) var isRunning = false
     public private(set) var permissionState: PermissionState = .unknown
+    public private(set) var audioPermissionState: PermissionState = .unknown
     public private(set) var notices: [CaptureNotice] = []
     public var activeNotice: CaptureNotice? {
         notices.max { lhs, rhs in
             lhs.severity < rhs.severity
         }
-    }
-    public var errorMessage: String? {
-        activeNotice?.message
     }
     public private(set) var stats = LatencySnapshot()
     public private(set) var audioPeakLevel: Float = 0
@@ -61,7 +59,16 @@ public final class CaptureEngine {
         }
     }
 
-    public var autoBandwidthAdaptation = true
+    public var autoBandwidthAdaptation = true {
+        didSet {
+            guard autoBandwidthAdaptation != oldValue else { return }
+            autoFallbackAttempts = 0
+            resetBottleneckMonitors()
+            if !autoBandwidthAdaptation {
+                bottleneckStatusMessage = nil
+            }
+        }
+    }
     public var preventDisplaySleep = true {
         didSet {
             if preventDisplaySleep != oldValue {
@@ -199,29 +206,50 @@ public final class CaptureEngine {
         }
     }
 
+    // MARK: - Lifecycle & Device Discovery
+
     public func start() async {
+        await refreshPermissions(requestIfNotDetermined: true)
+    }
+
+    public func refreshPermissions(requestIfNotDetermined: Bool = false) async {
         let videoStatus = AVCaptureDevice.authorizationStatus(for: .video)
-        if videoStatus == .notDetermined {
+        if videoStatus == .notDetermined && requestIfNotDetermined {
             let granted = await AVCaptureDevice.requestAccess(for: .video)
             permissionState = granted ? .authorized : .denied
         } else {
-            permissionState = (videoStatus == .authorized) ? .authorized : .denied
-        }
-
-        guard permissionState == .authorized else {
-            postNotice("Camera permission is required to read USB-C capture card video feeds.", source: .capture, severity: .error)
-            return
+            permissionState = Self.mapAuthorizationStatus(videoStatus)
         }
 
         let audioStatus = AVCaptureDevice.authorizationStatus(for: .audio)
-        if audioStatus == .notDetermined {
-            _ = await AVCaptureDevice.requestAccess(for: .audio)
+        if permissionState == .authorized && audioStatus == .notDetermined && requestIfNotDetermined {
+            let granted = await AVCaptureDevice.requestAccess(for: .audio)
+            audioPermissionState = granted ? .authorized : .denied
+        } else {
+            audioPermissionState = Self.mapAuthorizationStatus(audioStatus)
         }
 
+        guard permissionState == .authorized else {
+            if permissionState == .denied {
+                postNotice("Camera permission is required to read USB-C capture card video feeds.", source: .capture, severity: .error)
+            }
+            return
+        }
+
+        clearNotices(for: .capture)
         refreshDevices(autoSelectIfNeeded: false)
         // Wait for the initial off-main-thread IOKit link inspection so first-launch format
         // selection already knows each capture card's USB link budget without blocking the UI.
         await usbInspectionTask?.value
+    }
+
+    private static func mapAuthorizationStatus(_ status: AVAuthorizationStatus) -> PermissionState {
+        switch status {
+        case .authorized: .authorized
+        case .denied, .restricted: .denied
+        case .notDetermined: .unknown
+        @unknown default: .denied
+        }
     }
 
     public func refreshDevices(autoSelectIfNeeded: Bool = false) {
@@ -385,6 +413,8 @@ public final class CaptureEngine {
         }
     }
 
+    // MARK: - Device, Format & Audio Selection
+
     public func selectVideoDevice(
         id: String?,
         formatID: String? = nil,
@@ -457,37 +487,6 @@ public final class CaptureEngine {
         selectFormatInternal(id: id, isManualOverride: true)
     }
 
-    /// Restores the best native uncompressed format and re-enables automatic bottleneck adaptation.
-    public func restoreBestNativeFormat() {
-        guard let videoID = selectedVideoDeviceID,
-              let deviceInfo = videoDevices.first(where: { $0.id == videoID }),
-              let best = Self.pickLowestLatencyFormat(
-                  from: deviceInfo.formats,
-                  usbLink: deviceInfo.usbLink,
-                  respectLinkBudget: autoBandwidthAdaptation
-              ) else {
-            return
-        }
-        if isRecording && best.id != selectedFormatID {
-            stopRecording()
-        }
-        if best.id != selectedFormatID, isReplayBufferActive || replayBufferManager.isArmed {
-            isReplayBufferActive = false
-            replayBufferManager.stop()
-        }
-        isVideoFrozen = false
-        isFormatManuallyOverridden = false
-        autoFallbackAttempts = 0
-        bottleneckStatusMessage = nil
-        resetBottleneckMonitors()
-        selectedFormatID = best.id
-        configureAndStartSession(
-            videoDeviceID: videoID,
-            formatIndex: best.formatIndex,
-            audioDeviceID: selectedAudioDeviceID
-        )
-    }
-
     private func selectFormatInternal(id: String, isManualOverride: Bool) {
         guard let videoID = selectedVideoDeviceID,
               let deviceInfo = videoDevices.first(where: { $0.id == videoID }),
@@ -534,6 +533,8 @@ public final class CaptureEngine {
         audioEngine.setOutputDeviceUID(id)
     }
 
+    // MARK: - Notices
+
     public func postNotice(
         _ message: String,
         source: CaptureNotice.Source = .system,
@@ -552,16 +553,12 @@ public final class CaptureEngine {
         notices.removeAll { $0.source == source }
     }
 
-    public func clearError() {
-        if let top = activeNotice {
-            dismissNotice(id: top.id)
-        }
-    }
-
     /// Shows a problem from elsewhere in the app (for example a custom asset that failed to load).
     public func reportError(_ message: String, source: CaptureNotice.Source = .effects) {
         postNotice(message, source: source, severity: .error)
     }
+
+    // MARK: - Screenshots, Clipboard & Freeze
 
     public func toggleVideoFreeze() {
         guard isRunning else { return }
@@ -699,6 +696,8 @@ public final class CaptureEngine {
         CGImageDestinationAddImage(dest, cgImage, options as CFDictionary?)
         return CGImageDestinationFinalize(dest)
     }
+
+    // MARK: - Recording & Instant Replay
 
     public func toggleRecording() {
         if isRecording {
@@ -880,6 +879,8 @@ public final class CaptureEngine {
             }
         }
     }
+
+    // MARK: - Session Configuration
 
     public func stopSession() {
         stopSession(preserveActiveReplayExport: false)
@@ -1191,6 +1192,8 @@ public final class CaptureEngine {
         return 60.0
     }
 
+    // MARK: - Telemetry & Automatic Latency Compensator
+
     private func startStatsLoop() {
         statsTask = Task { @MainActor [weak self] in
             while !Task.isCancelled {
@@ -1298,7 +1301,8 @@ public final class CaptureEngine {
             if now.timeIntervalSince(wStart) >= 3.0 {
                 let deltaDrops = s.droppedFrames - dropWindowStartDrops
                 let deltaFrames = s.totalFrames - dropWindowStartFrames
-                let dropRatio = deltaFrames > 0 ? Double(deltaDrops) / Double(deltaDrops + deltaFrames) : 0
+                let totalInWindow = deltaDrops + deltaFrames
+                let dropRatio = totalInWindow > 0 ? Double(deltaDrops) / Double(totalInWindow) : 0
                 if deltaDrops >= 12 && dropRatio > 0.12 {
                     attemptBandwidthFallback(reason: "\(deltaDrops) dropped frames detected")
                     return
@@ -1326,6 +1330,8 @@ public final class CaptureEngine {
         bottleneckStatusMessage = "\(reason) — switched to \(fallback.displayName) (~\(fallback.bandwidthLabel))"
         selectFormatInternal(id: fallback.id, isManualOverride: false)
     }
+
+    // MARK: - System, Sleep & Power Observers
 
     private func observeDeviceNotifications() {
         let connectedTask = Task { @MainActor [weak self] in

@@ -45,7 +45,14 @@ open Package.swift
 ## Documentation
 
 - See [USER_GUIDE.md](USER_GUIDE.md) for setup, display/HDR options, filter effects, recording, Instant Replay, and keyboard shortcuts.
+- See [ARCHITECTURE.md](ARCHITECTURE.md) for a visual map of the project structure, zero-copy Metal/audio pipeline, and threading model.
 - Inside the app, press `⌘?` (*Help → Prism Capture Help*) to open the built-in Help Book.
+
+## Architecture
+
+![Prism Capture System Architecture & Project Map](docs/architecture-map.svg)
+
+See [ARCHITECTURE.md](ARCHITECTURE.md) for the interactive Mermaid diagrams and threading/latency boundary breakdown.
 
 ## Project Layout
 

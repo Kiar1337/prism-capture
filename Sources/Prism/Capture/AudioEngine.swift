@@ -4,6 +4,8 @@ import CoreMedia
 import Foundation
 import os
 
+// MARK: - Real-Time Audio Ring Buffer
+
 /// Low-latency stereo circular buffer with jitter prebuffering and smooth drift clamping.
 ///
 /// The reader is CoreAudio's real-time render thread, so it never blocks: it takes the lock with
@@ -25,11 +27,6 @@ public final class AudioRingBuffer: @unchecked Sendable {
     /// De-zipped gain state for click-free volume drags & mute toggles (`< 0` = uninitialized).
     private var smoothedGain: Float = -1
     private let lockPtr: UnsafeMutablePointer<os_unfair_lock>
-    private let contendedReadCountLock = OSAllocatedUnfairLock(initialState: 0)
-    /// Render cycles that output silence because the writer held the lock (diagnostics).
-    public var contendedReadCount: Int {
-        contendedReadCountLock.withLock { $0 }
-    }
 
     public init(
         capacityFrames: Int = 32768,
@@ -37,10 +34,11 @@ public final class AudioRingBuffer: @unchecked Sendable {
         maxBufferedFrames: Int = 1920,
         targetClampFrames: Int = 768
     ) {
-        self.capacityFrames = max(capacityFrames, 1)
-        self.prebufferFrames = prebufferFrames
-        self.maxBufferedFrames = maxBufferedFrames
-        self.targetClampFrames = targetClampFrames
+        let safeCap = max(capacityFrames, 1)
+        self.capacityFrames = safeCap
+        self.prebufferFrames = min(max(prebufferFrames, 0), safeCap)
+        self.maxBufferedFrames = min(max(maxBufferedFrames, self.prebufferFrames), safeCap)
+        self.targetClampFrames = min(max(targetClampFrames, 0), self.maxBufferedFrames)
         self.storage = UnsafeMutablePointer<Float>.allocate(capacity: self.capacityFrames * 2)
         self.storage.initialize(repeating: 0, count: self.capacityFrames * 2)
         self.lockPtr = UnsafeMutablePointer<os_unfair_lock>.allocate(capacity: 1)
@@ -120,6 +118,7 @@ public final class AudioRingBuffer: @unchecked Sendable {
     /// peaks above `0.92` toward `±1.0` to prevent harsh digital hard-clipping during gain boosts.
     @inline(__always)
     private static func softLimit(_ sample: Float) -> Float {
+        guard sample.isFinite else { return 0 }
         let absVal = abs(sample)
         guard absVal > 0.92 else { return sample }
         let excess = (absVal - 0.92) / 0.08
@@ -172,7 +171,6 @@ public final class AudioRingBuffer: @unchecked Sendable {
     ) -> Float {
         guard frameCount > 0 else { return 0 }
         guard os_unfair_lock_trylock(lockPtr) else {
-            _ = contendedReadCountLock.withLockIfAvailable { $0 &+= 1 }
             left.update(repeating: 0, count: frameCount)
             right.update(repeating: 0, count: frameCount)
             return 0
@@ -309,10 +307,12 @@ public final class AudioEngine: NSObject, AVCaptureAudioDataOutputSampleBufferDe
         }
     }
 
+    // MARK: - Monitoring Controls & Output Selection
+
     public var volume: Float {
         get { monitorState.withLock { $0.volume } }
         set {
-            let clamped = max(0, min(newValue, 2.0))
+            let clamped = newValue.isFinite ? max(0, min(newValue, 2.0)) : 1.0
             monitorState.withLock { $0.volume = clamped }
         }
     }
@@ -360,6 +360,8 @@ public final class AudioEngine: NSObject, AVCaptureAudioDataOutputSampleBufferDe
         }
         engineLock.unlock()
     }
+
+    // MARK: - Engine Lifecycle & Route Recovery
 
     public func startIfNeeded(sampleRate: Double = 48000) {
         let alreadySteady = fastStartState.withLock { state in
@@ -933,6 +935,8 @@ public final class AudioEngine: NSObject, AVCaptureAudioDataOutputSampleBufferDe
         }
     }
 
+    // MARK: - Clock Retiming & Sample Ingestion
+
     private func retimeSampleBufferToVideoClock(_ sampleBuffer: CMSampleBuffer) -> CMSampleBuffer {
         guard let srcClock = sourceAudioSession?.synchronizationClock,
               let dstClock = targetVideoSession?.synchronizationClock,
@@ -1002,7 +1006,10 @@ public final class AudioEngine: NSObject, AVCaptureAudioDataOutputSampleBufferDe
         let asbd = asbdPtr.pointee
         guard asbd.mFormatID == kAudioFormatLinearPCM else { return }
 
-        startIfNeeded(sampleRate: asbd.mSampleRate > 0 ? asbd.mSampleRate : 48000)
+        let validRate = (asbd.mSampleRate.isFinite && asbd.mSampleRate >= 8000 && asbd.mSampleRate <= 384000)
+            ? asbd.mSampleRate
+            : 48000
+        startIfNeeded(sampleRate: validRate)
 
         let frameCount = CMSampleBufferGetNumSamples(sampleBuffer)
         guard frameCount > 0 else { return }
@@ -1063,6 +1070,8 @@ public final class AudioEngine: NSObject, AVCaptureAudioDataOutputSampleBufferDe
         }
     }
 
+    // MARK: - PCM Format Conversion
+
     /// Converts little-endian linear PCM (`Float32`, `Int16`, packed/container `Int24`, or `Int32`)
     /// from an `AudioBufferList` into interleaved stereo `Float` samples in `[-1, 1]`.
     public static func convertPCMToStereoFloat(
@@ -1078,11 +1087,6 @@ public final class AudioEngine: NSObject, AVCaptureAudioDataOutputSampleBufferDe
             return false
         }
 
-        let neededFloats = frameCount * 2
-        if destination.count < neededFloats {
-            destination = [Float](repeating: 0, count: neededFloats)
-        }
-
         let channels = Int(asbd.mChannelsPerFrame)
         guard channels >= 1 else { return false }
 
@@ -1094,38 +1098,56 @@ public final class AudioEngine: NSObject, AVCaptureAudioDataOutputSampleBufferDe
 
         guard let firstData = abl[0].mData else { return false }
 
+        func ensureDestination() {
+            let neededFloats = frameCount * 2
+            if destination.count < neededFloats {
+                destination = [Float](repeating: 0, count: neededFloats)
+            }
+        }
+
         if isNonInterleaved {
             let rightIdx = abl.count >= 2 ? 1 : 0
             guard let rightData = abl[rightIdx].mData else { return false }
-            let minBytesPerChannel = frameCount * max(bits / 8, 1)
-            guard Int(abl[0].mDataByteSize) >= minBytesPerChannel,
+            let bytesPerSample = max(bits / 8, 1)
+            let (minBytesPerChannel, overflow) = frameCount.multipliedReportingOverflow(by: bytesPerSample)
+            guard !overflow,
+                  Int(abl[0].mDataByteSize) >= minBytesPerChannel,
                   Int(abl[rightIdx].mDataByteSize) >= minBytesPerChannel else {
                 return false
             }
 
             if isFloat && bits == 32 {
+                ensureDestination()
                 convertNonInterleaved(firstData, rightData, as: Float.self, frameCount: frameCount, into: &destination) { $0 }
                 return true
             } else if isSignedInt && bits == 16 {
+                ensureDestination()
                 let scale: Float = 1.0 / 32768.0
                 convertNonInterleaved(firstData, rightData, as: Int16.self, frameCount: frameCount, into: &destination) {
                     Float($0) * scale
                 }
                 return true
             } else if isSignedInt && bits == 24 {
-                let bytesPerSample = Int(asbd.mBytesPerFrame)
-                if bytesPerSample == 3 || bytesPerSample == 0 {
+                let bytesPerFrame = Int(asbd.mBytesPerFrame)
+                if bytesPerFrame == 3 || bytesPerFrame == 0 {
+                    ensureDestination()
                     convertNonInterleavedInt24Packed(firstData, rightData, frameCount: frameCount, into: &destination)
                     return true
-                } else if bytesPerSample == 4,
-                          Int(abl[0].mDataByteSize) >= frameCount * 4,
-                          Int(abl[rightIdx].mDataByteSize) >= frameCount * 4 {
+                } else if bytesPerFrame == 4 {
+                    let (minBytes4, ov4) = frameCount.multipliedReportingOverflow(by: 4)
+                    guard !ov4,
+                          Int(abl[0].mDataByteSize) >= minBytes4,
+                          Int(abl[rightIdx].mDataByteSize) >= minBytes4 else {
+                        return false
+                    }
+                    ensureDestination()
                     convertNonInterleaved(firstData, rightData, as: Int32.self, frameCount: frameCount, into: &destination) {
                         decodeContainerInt24($0, alignedHigh: isAlignedHigh)
                     }
                     return true
                 }
             } else if isSignedInt && bits == 32 {
+                ensureDestination()
                 let scale: Float = 1.0 / 2147483648.0
                 convertNonInterleaved(firstData, rightData, as: Int32.self, frameCount: frameCount, into: &destination) {
                     Float($0) * scale
@@ -1136,32 +1158,39 @@ public final class AudioEngine: NSObject, AVCaptureAudioDataOutputSampleBufferDe
         }
 
         let bytesPerSampleContainer = max(bits / 8, 1)
-        let bytesPerFrame = max(Int(asbd.mBytesPerFrame), bytesPerSampleContainer * channels)
-        guard Int(abl[0].mDataByteSize) >= frameCount * bytesPerFrame else {
+        let (minFrameBytes, chOverflow) = bytesPerSampleContainer.multipliedReportingOverflow(by: channels)
+        guard !chOverflow else { return false }
+        let bytesPerFrame = max(Int(asbd.mBytesPerFrame), minFrameBytes)
+        let (totalNeededBytes, byteOverflow) = frameCount.multipliedReportingOverflow(by: bytesPerFrame)
+        guard !byteOverflow, Int(abl[0].mDataByteSize) >= totalNeededBytes else {
             return false
         }
 
-        if isFloat && bits == 32 {
+        if isFloat && bits == 32 && bytesPerFrame == channels * 4 {
+            ensureDestination()
             convertInterleaved(firstData, as: Float.self, channels: channels, frameCount: frameCount, into: &destination) { $0 }
             return true
-        } else if isSignedInt && bits == 16 {
+        } else if isSignedInt && bits == 16 && bytesPerFrame == channels * 2 {
+            ensureDestination()
             let scale: Float = 1.0 / 32768.0
             convertInterleaved(firstData, as: Int16.self, channels: channels, frameCount: frameCount, into: &destination) {
                 Float($0) * scale
             }
             return true
         } else if isSignedInt && bits == 24 {
-            let stridePerChannel = bytesPerFrame / channels
-            if stridePerChannel == 3 {
+            if bytesPerFrame == channels * 3 {
+                ensureDestination()
                 convertInterleavedInt24Packed(firstData, channels: channels, frameCount: frameCount, into: &destination)
                 return true
-            } else if stridePerChannel == 4 {
+            } else if bytesPerFrame == channels * 4 {
+                ensureDestination()
                 convertInterleaved(firstData, as: Int32.self, channels: channels, frameCount: frameCount, into: &destination) {
                     decodeContainerInt24($0, alignedHigh: isAlignedHigh)
                 }
                 return true
             }
-        } else if isSignedInt && bits == 32 {
+        } else if isSignedInt && bits == 32 && bytesPerFrame == channels * 4 {
+            ensureDestination()
             let scale: Float = 1.0 / 2147483648.0
             convertInterleaved(firstData, as: Int32.self, channels: channels, frameCount: frameCount, into: &destination) {
                 Float($0) * scale

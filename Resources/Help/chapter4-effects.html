@@ -6,7 +6,7 @@
     <meta name="description" content="Combine linear-light CRT optics, LCD Grid, custom .cube LUTs, .metal shaders, and LCD Ghosting with real-time Frame Latency reporting." />
     <meta name="robots" content="anchors" />
     <title>Chapter 4: Filter Effects &amp; Frame Latency</title>
-    <link rel="stylesheet" href="style.css" />
+    <link rel="stylesheet" href="style.css?v=2" />
 </head>
 <body>
     <a name="chapter-4"></a>
@@ -17,23 +17,55 @@
     </div>
 
     <h1>Chapter 4: Filter Effects &amp; Frame Latency</h1>
+    <p>Open <strong>Effects</strong> in the floating control bar to combine multiple Metal GPU shaders at once. Every effect card shows its active state and exact latency cost, and the header summarizes the total combined impact (<code>Frame Latency: 0 frames</code> or <code>Frame Latency: +1 frame</code>).</p>
+
+    <h2>Zero-Delay GPU Effects <span class="badge badge-zero">0 frames</span></h2>
     <ul>
-        <li><strong>Composable Multi-Effects:</strong> Open <strong>Effects</strong> in the floating control bar and combine multiple filters simultaneously. Each effect card displays an active status dot and its per-effect latency cost (<code>0f</code> or <code>+1f</code>).</li>
-        <li><strong>Frame Latency Indicator:</strong> Reports exact combined latency impact (<code>Frame Latency: 0 frames</code> or <code>Frame Latency: +1 frame</code>).</li>
-        <li><strong>0-Frame GPU Effects:</strong>
-            <ul>
-                <li><em>CRT Scanlines &amp; CRT Phosphor:</em> Linear-light CRT simulation featuring intensity-modulated Gaussian electron beams, cyclic RGB aperture grille &amp; staggered slot mask, two-ring optical faceplate halation scatter, P22 color curve, and energized raster beam timing.</li>
-                <li><em>LCD Grid:</em> Subpixel grid overlay for handheld console feeds.</li>
-                <li><em>Monochrome:</em> Grayscale to Green (P1) to Amber (P3) phosphor tinting.</li>
-                <li><em>Vivid:</em> Adjustable <em>Saturation</em> and <em>Contrast</em> boost.</li>
-                <li><em>Picture:</em> Zero-delay <em>Brightness</em>, <em>Contrast</em>, <em>Gamma</em> (ideal for lifting dark analog-to-HDMI feeds), and <em>Saturation</em> controls with one-click reset.</li>
-                <li><em>Rotate / Flip:</em> 0&deg; / 90&deg; / 180&deg; / 270&deg; rotation for vertical TATE arcade games plus <em>Mirror Horizontal</em> and <em>Flip Vertical</em> toggles. Automatically adapts aspect ratio, screenshots, and processed recordings.</li>
-                <li><em>Custom .cube LUT:</em> Load standard 3D LUT color grades (<code>2&ndash;128&sup3;</code>) with adjustable <em>LUT Mix</em>.</li>
-                <li><em>Custom .metal Shader:</em> Load user shaders defining <code>fragmentCustomEffect(...)</code> in SDR modes, with adjustable <em>Shader Mix</em>.</li>
-            </ul>
-        </li>
-        <li><strong>+1 Frame Temporal Effect:</strong> <em>LCD Ghosting</em> uses ping-pong exponential persistence decay to emulate classic handheld LCD trails cleanly alongside all other filters and custom shaders.</li>
+        <li><strong>CRT Scanlines &amp; CRT Phosphor:</strong> Physical linear-light CRT model featuring intensity-bloomed Gaussian electron beams, cyclic RGB aperture grille and staggered slot mask, quarter-resolution optical faceplate halation scatter, P22 phosphor warmth/shadow curve, and live raster beam timing.</li>
+        <li><strong>LCD Grid:</strong> Crisp subpixel matrix overlay tailored for handheld console feeds.</li>
+        <li><strong>Monochrome:</strong> Adjustable intensity with tinting from Neutral grayscale to Green (P1) and Amber (P3) phosphor.</li>
+        <li><strong>Vivid:</strong> Adjustable <em>Saturation</em> and <em>Contrast</em> enhancement.</li>
+        <li><strong>Picture:</strong> Real-time <em>Brightness</em>, <em>Contrast</em>, <em>Gamma</em> (great for lifting dark analog-to-HDMI converters), and <em>Saturation</em> sliders with a one-click <strong>Reset</strong>.</li>
+        <li><strong>Rotate / Flip:</strong> Rotate in <code>90&deg;</code> steps (<code>0&deg;</code>, <code>90&deg;</code>, <code>180&deg;</code>, <code>270&deg;</code>) for vertical TATE arcade games, plus <em>Mirror Horizontal</em> and <em>Flip Vertical</em>. Aspect ratio, screenshots, and processed recordings adapt automatically.</li>
+        <li><strong>Custom <code>.cube</code> LUT:</strong> Load standard 3D LUTs (<code>2&sup3;</code>&ndash;<code>128&sup3;</code>, supporting <code>DOMAIN_MIN</code>/<code>DOMAIN_MAX</code>, UTF-8, and Latin-1 files) with an adjustable <em>LUT Mix</em> slider.</li>
+        <li><strong>Custom <code>.metal</code> Shader:</strong> Load custom Metal fragment shaders in SDR modes with an adjustable <em>Shader Mix</em> slider.</li>
     </ul>
+
+    <h2>Temporal Effect <span class="badge badge-one">+1 frame</span></h2>
+    <ul>
+        <li><strong>LCD Ghosting:</strong> Blends the previous frame using ping-pong exponential persistence decay to recreate classic handheld LCD motion trails. Chains cleanly with all built-in effects and custom shaders, and resets its frame history automatically when toggled or resized.</li>
+    </ul>
+
+    <h2>Writing a Custom <code>.metal</code> Shader</h2>
+    <p>Your <code>.metal</code> file must define a fragment function named <code>fragmentCustomEffect</code> matching this signature:</p>
+    <pre><code>#include &lt;metal_stdlib&gt;
+using namespace metal;
+
+struct VertexOut {
+    float4 position [[position]];
+    float2 texCoord;
+};
+
+struct CustomEffectUniforms {
+    float intensity;   // Shader Mix slider (0.0 .. 1.0)
+    float time;        // Elapsed seconds since launch
+    float2 resolution; // Render target size in pixels
+};
+
+fragment float4 fragmentCustomEffect(
+    VertexOut in [[stage_in]],
+    texture2d&lt;float&gt; inputTex [[texture(0)]],
+    constant CustomEffectUniforms&amp; u [[buffer(0)]]
+) {
+    constexpr sampler s(coord::normalized, address::clamp_to_edge, filter::linear);
+    float4 src = inputTex.sample(s, in.texCoord);
+    float luma = dot(src.rgb, float3(0.2126, 0.7152, 0.0722));
+    return float4(mix(src.rgb, float3(luma), u.intensity), 1.0);
+}</code></pre>
+    <div class="callout">
+        <div class="callout-title">Note on HDR Mode</div>
+        <p>Custom <code>.metal</code> shaders run in SDR modes (including Display P3). When an HDR10 or HLG signal is active, custom <code>.metal</code> shaders are bypassed automatically to preserve linear HDR values while built-in effects and <code>.cube</code> LUTs remain active.</p>
+    </div>
     <script src="sidebar.js"></script>
 </body>
 </html>

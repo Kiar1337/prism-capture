@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 
 private enum HomeLauncherTab: String, CaseIterable, Identifiable {
@@ -24,6 +25,7 @@ private struct IdentifiableFilterOption: Identifiable, Hashable {
 
 struct HomeLauncherView: View {
     let devices: [VideoDeviceOption]
+    let audioPermissionState: CaptureEngine.PermissionState
     let autoBandwidthAdaptation: Bool
     let profiles: [SavedCaptureProfile]
     let filteredProfiles: [SavedCaptureProfile]
@@ -77,6 +79,10 @@ struct HomeLauncherView: View {
         AdaptiveGlassContainer(spacing: 4) {
             VStack(alignment: .leading, spacing: 14) {
                 headerBar
+
+                if audioPermissionState == .denied {
+                    microphonePermissionBanner
+                }
 
                 if homeTab == .sources {
                     sourcesPanel
@@ -139,6 +145,43 @@ struct HomeLauncherView: View {
             }
         }
         .padding(.horizontal, 4)
+    }
+
+    private var microphonePermissionBanner: some View {
+        HStack(spacing: 12) {
+            Image(systemName: "mic.slash.fill")
+                .font(.title3)
+                .foregroundStyle(.orange)
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Microphone Access Disabled")
+                    .font(.callout.weight(.semibold))
+                    .foregroundStyle(.primary)
+                Text("Video works, but capture card audio requires Microphone access in System Settings.")
+                    .font(.caption)
+                    .foregroundStyle(DesignSurfaceTokens.secondaryText(for: colorScheme))
+            }
+
+            Spacer(minLength: 8)
+
+            Button {
+                if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone") {
+                    NSWorkspace.shared.open(url)
+                }
+            } label: {
+                Text("Open Settings")
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(.primary)
+            }
+            .buttonStyle(ContrastedCapsulePillStyle(horizontalPadding: 12, verticalPadding: 6))
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+        .modifier(LiquidGlassCardModifier(cornerRadius: 14))
+        .overlay(
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .stroke(.orange.opacity(0.35), lineWidth: 1)
+        )
     }
 
     // MARK: - Video Sources Panel

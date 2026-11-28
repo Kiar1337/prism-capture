@@ -2,11 +2,11 @@
 <html lang="en">
 <head>
     <meta charset="utf-8" />
-    <meta name="AppleTitle" content="Screenshots &amp; Hardware Recording" />
+    <meta name="AppleTitle" content="Screenshots, Recording &amp; Instant Replay" />
     <meta name="description" content="Save PNG, JPEG, or HEIC screenshots, capture Instant Replays, and record H.264, HEVC, or ProRes 422 video with filters and disk-space protection." />
     <meta name="robots" content="anchors" />
     <title>Chapter 6: Screenshots, Recording &amp; Instant Replay</title>
-    <link rel="stylesheet" href="style.css" />
+    <link rel="stylesheet" href="style.css?v=2" />
 </head>
 <body>
     <a name="chapter-6"></a>
@@ -17,18 +17,67 @@
     </div>
 
     <h1>Chapter 6: Screenshots, Recording &amp; Instant Replay</h1>
+    <p>All capture encoding runs asynchronously on dedicated offscreen GPU and media writer queues so your live preview latency stays unaffected while saving stills, recording video, or rolling an Instant Replay buffer.</p>
+
+    <h2>Screenshots &amp; Clipboard Copy</h2>
     <ul>
-        <li><strong>Screenshot (<code>&#8984;S</code>) &amp; Copy Frame (<code>&#8679;&#8984;C</code>):</strong> Click the camera icon to capture an instant still image as <strong>PNG</strong>, <strong>JPEG</strong>, or HDR-ready <strong>HEIC</strong>, or press <code>&#8679;&#8984;C</code> to copy the current frame straight to your clipboard. With <strong>Apply Filters &amp; Color</strong> enabled (default), active GPU shaders, LUTs, color corrections, and aspect overrides are rendered directly into the still (including while frozen with <code>&#8984;P</code>).</li>
-        <li><strong>Hardware Recording (<code>&#8679;&#8984;R</code>):</strong> Click Record (<code>&#9679;</code>) to encode asynchronously on dedicated offscreen GPU and writer queues so live gameplay latency stays unaffected. Prism bounds the recording backlog, reports any recording drops as <code>Rec Drops</code> in the HUD, and lets you toggle <strong>Apply Filters &amp; Color</strong> to burn GPU shaders, LUTs, and aspect overrides into recordings (encoding HDR as BT.2020 PQ) or capture the untouched raw feed.</li>
-        <li><strong>Instant Replay (<code>&#8679;&#8984;L</code>):</strong> Enable <strong>Instant Replay Buffer</strong> in the Capture &amp; Recording popover (<code>&#8964;</code>) or Settings (<code>&#8984;,</code>) and select <code>15s</code>, <code>30s</code>, or <code>60s</code>. Prism continuously rolls lightweight hardware-encoded video segments alongside buffered PCM audio; press <code>&#8679;&#8984;L</code> (or click the Replay button in the control bar) to save the last N seconds via lossless video passthrough and a single seamless AAC audio track.</li>
-        <li><strong>Recording &amp; Disk Safety Options (<code>&#8964;</code>):</strong>
-            <ul>
-                <li><em>Video Codec:</em> <strong>H.264</strong> (<code>.mp4</code>), <strong>HEVC</strong> (<code>.mp4</code>, including 10-bit HDR Main10), or <strong>ProRes 422</strong> (<code>.mov</code> with 24-bit LPCM audio).</li>
-                <li><em>Target Bitrate:</em> <code>12</code>, <code>20</code>, <code>35</code>, <code>50 Mbps</code>, or <strong>Custom</strong> (<code>1&ndash;150 Mbps</code>) for H.264 and HEVC.</li>
-                <li><em>Save Folder &amp; Disk Guard:</em> Defaults to <code>~/Movies/Prism Capture</code> (configurable in the popover or Settings <code>&#8984;,</code>). Prism checks free disk space before starting and cleanly finalizes active recordings if destination free space drops critically low or capture is interrupted.</li>
-            </ul>
-        </li>
-        <li><strong>Saved Toast:</strong> When a screenshot, recording, or replay completes, click <strong>Show</strong> on the toast to reveal the file in Finder.</li>
+        <li><strong>Save Screenshot (<kbd>&#8984;S</kbd>):</strong> Click the camera icon to save a timestamped still as <strong>PNG</strong>, <strong>JPEG</strong>, or HDR-ready <strong>HEIC</strong>.</li>
+        <li><strong>Copy Frame to Clipboard (<kbd>&#8679;&#8984;C</kbd>):</strong> Copies the current frame straight to the macOS clipboard for instant pasting.</li>
+        <li><strong>Freeze Frame (<kbd>&#8984;P</kbd>):</strong> Pauses the live picture so you can inspect details or grab a screenshot / clipboard copy of that exact frame.</li>
+        <li><strong>Apply Filters &amp; Color:</strong> Enabled by default so active GPU shaders, LUTs, color corrections, Rotate/Flip, and Anamorphic/Overscan crop are baked into screenshots. Toggle it off in the Capture popover (<kbd>&#8964;</kbd>) to capture untouched raw frames.</li>
+    </ul>
+
+    <h2>Hardware Video Recording (<kbd>&#8679;&#8984;R</kbd>)</h2>
+    <p>Click <strong>Record</strong> (<code>&#9679;</code>) or press <kbd>&#8679;&#8984;R</kbd> to record video with hardware acceleration. Prism bounds its recording backlog so encoder load never causes live preview stutter, and reports any encoder-dropped frames as <code>Rec Drops</code> in the Telemetry HUD.</p>
+    <table>
+        <thead>
+            <tr>
+                <th>Codec</th>
+                <th>Container</th>
+                <th>Audio</th>
+                <th>Notes</th>
+            </tr>
+        </thead>
+        <tbody>
+            <tr>
+                <td><strong>H.264</strong></td>
+                <td><code>.mp4</code></td>
+                <td>AAC 320 kbps</td>
+                <td>Fastest universal compatibility for sharing and web uploads.</td>
+            </tr>
+            <tr>
+                <td><strong>HEVC</strong></td>
+                <td><code>.mp4</code></td>
+                <td>AAC 320 kbps</td>
+                <td>Higher efficiency; automatically uses 10-bit <strong>Main10</strong> for HDR signals.</td>
+            </tr>
+            <tr>
+                <td><strong>ProRes 422</strong></td>
+                <td><code>.mov</code></td>
+                <td>24-bit LPCM</td>
+                <td>Edit-ready mezzanine quality with lossless PCM audio (no bitrate cap).</td>
+            </tr>
+        </tbody>
+    </table>
+    <ul>
+        <li><strong>Target Bitrate:</strong> Choose <code>12</code>, <code>20</code>, <code>35</code>, <code>50 Mbps</code>, or <strong>Custom</strong> (<code>1&ndash;150 Mbps</code>) for H.264 and HEVC.</li>
+        <li><strong>Apply Filters &amp; Color (Recordings):</strong> Independent toggle from screenshots. When enabled, Prism renders your GPU effects, LUTs, orientation, and aspect overrides offscreen into the recording (encoding HDR as BT.2020 PQ). When disabled, Prism writes raw capture frames directly to the encoder.</li>
+        <li><strong>Include Audio:</strong> Toggle recording audio on or off independently of live speaker mute.</li>
+    </ul>
+
+    <h2>Instant Replay (<kbd>&#8679;&#8984;L</kbd>)</h2>
+    <p>Enable <strong>Instant Replay Buffer</strong> in the Capture popover (<code>&#8964;</code>), menu bar (<em>Capture &rarr; Instant Replay Buffer</em>), or Settings (<kbd>&#8984;,</kbd>) and choose a window of <code>15s</code>, <code>30s</code>, or <code>60s</code>:</p>
+    <ul>
+        <li>Prism continuously rolls short hardware-encoded temporary video segments alongside raw PCM audio in memory.</li>
+        <li>Press <kbd>&#8679;&#8984;L</kbd> (or click the Replay button in the control bar) to save the last 15, 30, or 60 seconds immediately.</li>
+        <li>Video segments are joined by lossless passthrough (no re-encoding), and buffered PCM audio is encoded once as a single continuous AAC track so there are zero audible clicks at segment boundaries.</li>
+    </ul>
+
+    <h2>Save Folder &amp; Safety Guards</h2>
+    <ul>
+        <li><strong>Save Folder:</strong> Defaults to <code>~/Movies/Prism Capture</code> and can be changed in the Capture popover or Settings (<kbd>&#8984;,</kbd>).</li>
+        <li><strong>Disk Space &amp; Quit Protection:</strong> Prism checks free disk space before recording starts, monitors free space once per second while recording, and cleanly finalizes active recordings if disk space drops below <code>128 MB</code>, capture is interrupted, or you quit Prism (<kbd>&#8984;Q</kbd>).</li>
+        <li><strong>Saved Toast:</strong> Click <strong>Show</strong> on the save notification toast to reveal any screenshot, recording, or replay directly in Finder.</li>
     </ul>
     <script src="sidebar.js"></script>
 </body>

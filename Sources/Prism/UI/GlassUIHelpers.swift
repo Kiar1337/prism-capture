@@ -1015,6 +1015,8 @@ struct FormatPopoverContent: View {
     }
 }
 
+// MARK: - Recording Folder & Scrollable Steppers
+
 enum RecordingDirectoryActions {
     @MainActor
     static func choose(initialDirectory: URL, onSelect: @escaping @MainActor (URL) -> Void) {

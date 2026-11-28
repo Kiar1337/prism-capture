@@ -77,6 +77,9 @@ public final class ReplayBufferManager: @unchecked Sendable {
     private var codec: RecordingCodec = .h264
     private var hasAudio: Bool = true
     private var isSavingReplay = false
+    /// Incremented on every teardown so in-flight segment finalizers or settle timers from a
+    /// previous session cannot leak deleted segment URLs or state into a newer session.
+    private var sessionGeneration: UInt64 = 0
 
     public var isArmed: Bool {
         fastState.withLock { $0.isArmed }
@@ -267,6 +270,7 @@ public final class ReplayBufferManager: @unchecked Sendable {
             }
 
             self.isSavingReplay = true
+            let saveGen = self.sessionGeneration
             // Finalize the current in-progress segment so the saved clip reaches "right now".
             let boundary = self.lastVideoPTS.isValid
                 ? CMTimeAdd(self.lastVideoPTS, self.lastVideoDuration)
@@ -280,6 +284,14 @@ public final class ReplayBufferManager: @unchecked Sendable {
                     )))
                     return
                 }
+                guard self.sessionGeneration == saveGen else {
+                    finish(.failure(NSError(
+                        domain: "Prism.ReplayBuffer",
+                        code: 1,
+                        userInfo: [NSLocalizedDescriptionKey: "Instant Replay was stopped before saving completed."]
+                    )))
+                    return
+                }
                 // Give audio that is still in flight a moment to arrive before taking the snapshot.
                 self.writerQueue.asyncAfter(deadline: .now() + Self.saveAudioSettleSeconds) { [weak self] in
                     guard let self else {
@@ -287,6 +299,14 @@ public final class ReplayBufferManager: @unchecked Sendable {
                             domain: "Prism.ReplayBuffer",
                             code: 1,
                             userInfo: [NSLocalizedDescriptionKey: "Instant Replay buffer was released."]
+                        )))
+                        return
+                    }
+                    guard self.sessionGeneration == saveGen else {
+                        finish(.failure(NSError(
+                            domain: "Prism.ReplayBuffer",
+                            code: 1,
+                            userInfo: [NSLocalizedDescriptionKey: "Instant Replay was stopped before saving completed."]
                         )))
                         return
                     }
@@ -666,15 +686,17 @@ public final class ReplayBufferManager: @unchecked Sendable {
         vInput?.markAsFinished()
         writer.endSession(atSourceTime: boundary)
         let duration = CMTimeSubtract(boundary, startPTS)
+        let segmentGen = sessionGeneration
         nonisolated(unsafe) let finishedWriter = writer
         finishedWriter.finishWriting { [weak self] in
             let succeeded = (finishedWriter.status == .completed)
             guard let self else {
+                try? FileManager.default.removeItem(at: segURL)
                 completion?()
                 return
             }
             self.writerQueue.async {
-                if succeeded {
+                if succeeded && self.sessionGeneration == segmentGen {
                     self.completedSegments.append(CompletedSegment(url: segURL, startPTS: startPTS, duration: duration))
                     self.pruneOldSegmentsLocked()
                 } else {
@@ -709,6 +731,8 @@ public final class ReplayBufferManager: @unchecked Sendable {
     }
 
     private func teardownLocked(removeDirectory: Bool) {
+        sessionGeneration &+= 1
+        isSavingReplay = false
         teardownActiveWriterOnlyLocked()
         for seg in completedSegments {
             try? FileManager.default.removeItem(at: seg.url)

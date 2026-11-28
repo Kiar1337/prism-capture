@@ -6,7 +6,7 @@
     <meta name="description" content="Mute, select audio input and output routing, adjust monitoring gain, and understand the non-blocking real-time CoreAudio engine." />
     <meta name="robots" content="anchors" />
     <title>Chapter 5: Low-Latency Audio Routing</title>
-    <link rel="stylesheet" href="style.css" />
+    <link rel="stylesheet" href="style.css?v=2" />
 </head>
 <body>
     <a name="chapter-5"></a>
@@ -17,12 +17,26 @@
     </div>
 
     <h1>Chapter 5: Low-Latency Audio Routing</h1>
+    <p>Prism captures audio on its own dedicated session &mdash; completely decoupled from video &mdash; so USB audio crystal drift never stalls or slows down your live video frame pacing.</p>
+
+    <h2>Monitoring Controls</h2>
     <ul>
-        <li><strong>Quick Mute (<code>&#8984;M</code>):</strong> Click the speaker icon in the floating bar (or inside the Audio popover) to mute or unmute live monitoring immediately without affecting video recordings.</li>
-        <li><strong>Input &amp; Output Routing:</strong> Click the audio meter pill to pick any <strong>Input Device</strong> (including automatic pairing with delayed USB capture audio interfaces unless set to <em>None</em>), route playback to any <strong>Output Device</strong> (Speakers, Headphones, external DAC, or System Default), and set <strong>Monitoring Gain</strong> (<code>0%&ndash;200%</code>).</li>
-        <li><strong>Audio Sync Delay (<code>0&ndash;250 ms</code>):</strong> Click the arrows or hover and scroll to delay live monitoring in <code>1 ms</code> steps when an external HDMI scaler, splitter, or display pipeline introduces lip-sync offset. Saved per configuration.</li>
-        <li><strong>Audio Engine:</strong> Prism captures audio in its own dedicated session and routes it through a non-blocking real-time stereo ring buffer with automatic drift clamping, soft-knee peak limiting, and native hardware sample-rate adaptation to keep audio locked cleanly to video.</li>
+        <li><strong>Quick Mute (<kbd>&#8984;M</kbd>):</strong> Click the speaker icon in the floating control bar (or inside the Audio popover) to mute or unmute live speaker monitoring immediately. Muting monitoring never mutes your video recordings or Instant Replays.</li>
+        <li><strong>Input Device:</strong> Click the audio meter pill to pick any audio input or <em>None</em>. When launching a USB capture card, Prism automatically pairs it with the matching USB audio interface on the same physical device while skipping microphones and headsets. If a card's audio interface enumerates a moment after video, Prism attaches it automatically unless you chose <em>None</em>.</li>
+        <li><strong>Output Device:</strong> Route live audio to <em>System Default</em>, built-in speakers, wired headphones, Bluetooth audio, or an external USB DAC. If your chosen output disconnects, Prism falls back to the system default cleanly without dropping video.</li>
+        <li><strong>Monitoring Gain (<code>0%&ndash;200%</code>):</strong> Boost quiet capture cards up to <code>200%</code>. Prism applies click-free gain de-zipping and a transparent soft-knee peak limiter above <code>-0.7 dBFS</code> to prevent harsh digital clipping.</li>
     </ul>
+
+    <h2>Audio Sync Delay (<code>0&ndash;250 ms</code>)</h2>
+    <p>If an external HDMI scaler, splitter, or TV/monitor pipeline introduces slight lip-sync offset where audio arrives slightly ahead of video, use <strong>Audio Sync Delay</strong> in the Audio popover:</p>
+    <ul>
+        <li>Click the up/down arrows or hover and scroll to adjust monitoring delay in <code>1 ms</code> increments (<code>0&ndash;250 ms</code>).</li>
+        <li>Click the reset button to return instantly to <code>0 ms</code>.</li>
+        <li>Sync delay is stored both in global preferences and inside each Saved Configuration.</li>
+    </ul>
+
+    <h2>Under the Hood</h2>
+    <p>Incoming PCM audio (<code>Float32</code>, <code>Int16</code>, packed or container <code>Int24</code>, and <code>Int32</code>) flows through a non-blocking real-time stereo ring buffer with automatic crossfaded clock-drift clamping, non-finite sample sanitization, and Apple's Mastering-grade sample-rate converter whenever your capture card and DAC run at different sample rates. When recording or using Instant Replay, audio timestamps are retimed onto the video session's master clock so recordings stay locked in sync over hours of capture.</p>
     <script src="sidebar.js"></script>
 </body>
 </html>

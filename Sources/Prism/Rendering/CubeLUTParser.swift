@@ -26,8 +26,17 @@ public enum CubeLUTError: LocalizedError {
 }
 
 public enum CubeLUTParser {
+    /// Maximum file size accepted for a `.cube` LUT (128 MB covers up to a full 128³ LUT with headroom).
+    public static let maxFileSizeBytes: Int64 = 128 * 1024 * 1024
+
     public static func parse(url: URL) throws -> ParsedCubeLUT {
-        guard let content = try? String(contentsOf: url, encoding: .utf8) else {
+        if let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
+           let size = (attrs[.size] as? NSNumber)?.int64Value,
+           size > maxFileSizeBytes {
+            throw CubeLUTError.unreadableFile
+        }
+        guard let content = (try? String(contentsOf: url, encoding: .utf8))
+            ?? (try? String(contentsOf: url, encoding: .isoLatin1)) else {
             throw CubeLUTError.unreadableFile
         }
         return try parse(string: content)

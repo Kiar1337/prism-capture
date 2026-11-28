@@ -6,7 +6,7 @@
     <meta name="description" content="Configure aspect ratio, scaling filters, composite sharpness, color range, HDR, deinterlacing, VSync, and Automatic Latency Compensator." />
     <meta name="robots" content="anchors" />
     <title>Chapter 3: Display, Color &amp; Latency</title>
-    <link rel="stylesheet" href="style.css" />
+    <link rel="stylesheet" href="style.css?v=2" />
 </head>
 <body>
     <a name="chapter-3"></a>
@@ -17,18 +17,64 @@
     </div>
 
     <h1>Chapter 3: Display, Color &amp; Latency</h1>
+    <p>Open <strong>Display</strong> in the floating control bar to control geometry, scaling, signal interpretation, HDR color management, and latency tuning.</p>
+
+    <h2>Aspect Ratio, Anamorphic &amp; Overscan Trim</h2>
     <ul>
-        <li><strong>Aspect Ratio:</strong> <em>Auto</em> (native), <em>4:3</em>, <em>16:9</em>, or <em>16:10</em>.</li>
-        <li><strong>Anamorphic 4:3 &rarr; 16:9</strong> (<code>0 frames</code>): Crops baked-in 4:3-in-16:9 pillarbox side bars, automatically scans the live frame to trim surrounding black overscan borders, and stretches the active anamorphic image cleanly to 16:9 across live preview, screenshots, and recordings.</li>
-        <li><strong>Overscan Trim (X / Y)</strong> (<code>0 frames</code>): Independent horizontal and vertical edge trim (off by default at <code>0.0%</code>). Click <strong>Auto</strong> to detect black borders on the live feed, or use the up/down arrows and mouse wheel / Magic Mouse to fine-tune in <code>0.1%</code> increments and save per configuration.</li>
-        <li><strong>Scaling (<code>&#8997;&#8984;F</code>):</strong> <em>Fit</em> (full image visible without cropping), <em>Fill</em> (edge-to-edge zoom), or <em>Integer</em> (exact <code>1&times;</code>/<code>2&times;</code>/<code>3&times;</code> pixel multiples for razor-sharp retro pixel art).</li>
-        <li><strong>Filter</strong> (<code>Frame Latency: 0 frames</code>): <em>Bicubic</em> (4&times;4 Catmull-Rom for crisp HD upscaling), <em>Smooth</em> (bilinear), <em>Pixel</em> (nearest-neighbor for sharp retro pixel art), or <em>MetalFX</em> (Apple GPU spatial upscaling up to 2&times; for cleaner edges at higher GPU cost).</li>
-        <li><strong>Composite Sharpness</strong> (<code>0 frames</code>): <em>Off</em>, <em>Mild</em>, or <em>Strong</em> clamped luma unsharp mask to clarify soft S-Video and composite capture feeds without edge ringing.</li>
-        <li><strong>Color Range</strong> (<code>0 frames</code>): <em>Auto</em>, <em>Limited (16&ndash;235)</em>, or <em>Full (0&ndash;255)</em> to match console or PC output levels.</li>
-        <li><strong>Color Space / HDR:</strong> <em>Auto</em> (detects BT.2020 PQ/HLG HDR signals and uses macOS EDR headroom), <em>Rec. 709</em>, <em>Rec. 601</em>, <em>Display P3</em>, <em>Rec. 2020</em>, <em>HDR10 (PQ)</em>, or <em>HLG (HDR)</em>.</li>
-        <li><strong>Deinterlacing</strong> (<code>0 frames</code>): <em>Off</em>, <em>Blend</em> (3-tap vertical), or <em>Bob</em> (field line-doubling) for interlaced <code>480i</code> / <code>1080i</code> sources.</li>
-        <li><strong>VSync (Tear-Free, +1 Frame):</strong> Off by default for minimum latency; enable for tear-free display sync.</li>
-        <li><strong>Automatic Latency Compensator:</strong> Watches USB link speed and live frame drops, automatically stepping down format bandwidth if bottlenecks cause stutter or added delay.</li>
+        <li><strong>Aspect Ratio:</strong> Choose <em>Auto</em> (native video dimensions), <em>4:3</em>, <em>16:9</em>, or <em>16:10</em>.</li>
+        <li><strong>Anamorphic 4:3 &rarr; 16:9</strong> <span class="badge badge-zero">0 frames</span>: Built for consoles and scalers that output anamorphic widescreen squeezed inside a 4:3 pillarboxed 16:9 frame. Enabling it crops the baked-in side bars, automatically scans for black overscan borders, and stretches the active image cleanly to 16:9 across live preview, screenshots, and processed recordings.</li>
+        <li><strong>Overscan Trim (X / Y)</strong> <span class="badge badge-zero">0 frames</span>: Independent horizontal and vertical edge trim (<code>0.0%</code>&ndash;<code>15.0%</code>, off by default). Click <strong>Auto</strong> to measure black borders from the live feed, or use the arrows or mouse wheel to fine-tune in <code>0.1%</code> steps. Scaling taps stay clamped inside the crop so black borders never bleed into active edges.</li>
+    </ul>
+
+    <h2>Scaling Mode &amp; Filters</h2>
+    <table>
+        <thead>
+            <tr>
+                <th>Control</th>
+                <th>Options</th>
+                <th>Best Used For</th>
+            </tr>
+        </thead>
+        <tbody>
+            <tr>
+                <td><strong>Scaling</strong> (<kbd>&#8997;&#8984;F</kbd>)</td>
+                <td><em>Fit</em>, <em>Fill</em>, <em>Integer</em></td>
+                <td><strong>Fit</strong> shows the entire frame; <strong>Fill</strong> zooms edge-to-edge; <strong>Integer</strong> locks exact <code>1&times;</code>/<code>2&times;</code>/<code>3&times;</code> pixel multiples for razor-sharp retro pixel art.</td>
+            </tr>
+            <tr>
+                <td><strong>Filter</strong> <span class="badge badge-zero">0f</span></td>
+                <td><em>Bicubic</em>, <em>Smooth</em>, <em>Pixel</em>, <em>MetalFX</em></td>
+                <td><strong>Bicubic</strong> (4&times;4 Catmull-Rom) for crisp HD scaling; <strong>Smooth</strong> (bilinear) for minimal GPU use; <strong>Pixel</strong> (nearest-neighbor) for pixel art; <strong>MetalFX</strong> for Apple GPU 2&times; spatial upscaling on supported Macs.</td>
+            </tr>
+            <tr>
+                <td><strong>Composite Sharpness</strong> <span class="badge badge-zero">0f</span></td>
+                <td><em>Off</em>, <em>Mild</em>, <em>Strong</em></td>
+                <td>Clamped luma unsharp mask that clarifies soft composite and S-Video capture feeds without halo ringing.</td>
+            </tr>
+            <tr>
+                <td><strong>Deinterlacing</strong> <span class="badge badge-zero">0f</span></td>
+                <td><em>Off</em>, <em>Blend</em>, <em>Bob</em></td>
+                <td>Zero-delay GPU deinterlacing for <code>480i</code> and <code>1080i</code> feeds (<em>Blend</em> 3-tap vertical or <em>Bob</em> field line-doubling).</td>
+            </tr>
+        </tbody>
+    </table>
+
+    <h2>Color Range &amp; Color Space / HDR</h2>
+    <ul>
+        <li><strong>Color Range</strong> <span class="badge badge-zero">0 frames</span>: <em>Auto</em> respects the frame's pixel format; switch to <em>Limited (16&ndash;235)</em> or <em>Full (0&ndash;255)</em> if blacks look washed out or crushed.</li>
+        <li><strong>Color Space / HDR:</strong> <em>Auto</em> inspects incoming frame color metadata and switches seamlessly between SDR Rec. 709, Display P3, and 10-bit HDR10 (PQ) / HLG using macOS Extended Dynamic Range (EDR) headroom on XDR and HDR displays. You can also lock manually to <em>Rec. 709</em>, <em>Rec. 601</em>, <em>Display P3</em>, <em>Rec. 2020</em>, <em>HDR10 (PQ)</em>, or <em>HLG (HDR)</em>.</li>
+    </ul>
+
+    <h2>VSync &amp; Automatic Latency Compensator</h2>
+    <ul>
+        <li><strong>VSync (Tear-Free)</strong> <span class="badge badge-one">+1 frame</span>: Off by default for lowest possible latency. Enable to synchronize presentation to your display's refresh rate with automatic clock-drift swapchain protection so slight USB/display crystal differences never build up queued frames over long sessions.</li>
+        <li><strong>Automatic Latency Compensator:</strong> Enabled by default (shown as <code>Auto Comp</code> in the HUD). It monitors both your negotiated USB link speed and live capture drop rates:
+            <ul>
+                <li>On launch, it selects the best 60 fps+ format that fits inside your USB link's sustained bandwidth budget.</li>
+                <li>During live play (when not recording and using an auto-selected format), if sustained FPS falls below 72% of target for 3 seconds or a burst of dropped frames occurs, it automatically steps down to a lower-bandwidth format (for example, uncompressed 1080p60 YUV &rarr; 1080p60 NV12 or MJPEG) to eliminate stutter and lag.</li>
+                <li>If you manually choose a format, Prism respects your choice until you switch sources or relaunch from the Home screen.</li>
+            </ul>
+        </li>
     </ul>
     <script src="sidebar.js"></script>
 </body>

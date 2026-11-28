@@ -302,10 +302,6 @@ public final class CaptureProfileStore {
         return device.formats.first(where: { $0.displayName == profile.formatSummary })?.id
     }
 
-    public func sortedProfiles(connectedDeviceIDs: Set<String>) -> [SavedCaptureProfile] {
-        filteredProfiles(connectedDeviceIDs: connectedDeviceIDs)
-    }
-
     public func filteredProfiles(
         connectedDeviceIDs: Set<String>,
         searchText: String = "",

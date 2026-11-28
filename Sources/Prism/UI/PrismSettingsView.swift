@@ -35,6 +35,16 @@ struct PrismSettingsView: View {
         .onChange(of: currentPreferences) { _, updated in
             settings.scheduleSave(updated)
         }
+        .onAppear {
+            Task { @MainActor in
+                await engine.refreshPermissions(requestIfNotDetermined: false)
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            Task { @MainActor in
+                await engine.refreshPermissions(requestIfNotDetermined: false)
+            }
+        }
         .onDisappear {
             settings.saveNow(currentPreferences)
         }
@@ -86,6 +96,24 @@ struct PrismSettingsView: View {
                     "Float Window on Top",
                     subtitle: "Keeps the capture window above other apps · ⌘T",
                     isOn: $settings.alwaysOnTop
+                )
+            }
+
+            Section("Permissions") {
+                permissionRow(
+                    icon: "video.fill",
+                    title: "Camera",
+                    subtitle: "Required for USB-C capture card video",
+                    state: engine.permissionState,
+                    settingsURL: "x-apple.systempreferences:com.apple.preference.security?Privacy_Camera"
+                )
+
+                permissionRow(
+                    icon: "mic.fill",
+                    title: "Microphone",
+                    subtitle: "Required for USB-C capture card audio",
+                    state: engine.audioPermissionState,
+                    settingsURL: "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone"
                 )
             }
         }
@@ -261,6 +289,68 @@ struct PrismSettingsView: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
+        }
+    }
+
+    private func permissionRow(
+        icon: String,
+        title: String,
+        subtitle: String,
+        state: CaptureEngine.PermissionState,
+        settingsURL: String
+    ) -> some View {
+        HStack(alignment: .center, spacing: 10) {
+            Image(systemName: icon)
+                .foregroundStyle(.secondary)
+                .frame(width: 18)
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title)
+                Text(subtitle)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            Spacer(minLength: 8)
+
+            HStack(alignment: .center, spacing: 10) {
+                permissionStatusBadge(for: state)
+
+                Button("System Settings…") {
+                    if let url = URL(string: settingsURL) {
+                        NSWorkspace.shared.open(url)
+                    }
+                }
+                .help("Enable or disable \(title) access in macOS System Settings")
+            }
+        }
+        .padding(.vertical, 2)
+    }
+
+    @ViewBuilder
+    private func permissionStatusBadge(for state: CaptureEngine.PermissionState) -> some View {
+        switch state {
+        case .authorized:
+            HStack(spacing: 4) {
+                Image(systemName: "checkmark.circle.fill")
+                Text("Allowed")
+            }
+            .font(.caption.weight(.semibold))
+            .foregroundStyle(.green)
+        case .denied:
+            HStack(spacing: 4) {
+                Image(systemName: "xmark.circle.fill")
+                Text("Denied")
+            }
+            .font(.caption.weight(.semibold))
+            .foregroundStyle(.orange)
+        case .unknown:
+            HStack(spacing: 4) {
+                Image(systemName: "questionmark.circle")
+                Text("Pending")
+            }
+            .font(.caption.weight(.medium))
+            .foregroundStyle(.secondary)
         }
     }
 

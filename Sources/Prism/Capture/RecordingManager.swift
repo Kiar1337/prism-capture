@@ -550,6 +550,11 @@ public final class RecordingManager: @unchecked Sendable {
 
             let pts = CMSampleBufferGetPresentationTimeStamp(buffer)
             guard pts.isValid, pts.isNumeric else { return }
+            // AVAssetWriter rejects non-increasing timestamps; drop duplicate or backwards frames cleanly.
+            if self.lastAppendedVideoPTS.isValid, CMTimeCompare(pts, self.lastAppendedVideoPTS) <= 0 {
+                self.noteDroppedVideoFrame()
+                return
+            }
 
             if !self.sessionStarted {
                 writer.startSession(atSourceTime: pts)
@@ -736,6 +741,9 @@ public final class RecordingManager: @unchecked Sendable {
 
             if !self.sessionStarted || writer.status != .writing {
                 writer.cancelWriting()
+                if let url {
+                    try? FileManager.default.removeItem(at: url)
+                }
                 let completions = self.pendingStopCompletions
                 self.pendingStopCompletions.removeAll()
                 self.isFinalizing = false

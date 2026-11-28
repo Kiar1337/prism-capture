@@ -27,8 +27,24 @@ mkdir -p "$MACOS_DIR" "$RESOURCES_DIR"
 cp "$BIN_PATH/$APP_NAME" "$MACOS_DIR/$APP_NAME"
 cp "$ROOT_DIR/Info.plist" "$CONTENTS_DIR/Info.plist"
 
-if [ -f "$ROOT_DIR/Resources/Prism.icns" ]; then
-    cp "$ROOT_DIR/Resources/Prism.icns" "$RESOURCES_DIR/Prism.icns"
+if [ -d "$ROOT_DIR/Resources/prismcapture.icon" ]; then
+    echo "Compiling Liquid Glass app icon (prismcapture.icon -> Assets.car + prismcapture.icns)..."
+    ACTOOL_PARTIAL_PLIST="$BUILD_DIR/assetcatalog_generated_info.plist"
+    xcrun actool "$ROOT_DIR/Resources/prismcapture.icon" \
+        --compile "$RESOURCES_DIR" \
+        --output-format human-readable-text \
+        --notices --warnings --errors \
+        --output-partial-info-plist "$ACTOOL_PARTIAL_PLIST" \
+        --app-icon prismcapture \
+        --include-all-app-icons \
+        --enable-on-demand-resources NO \
+        --development-region en \
+        --target-device mac \
+        --minimum-deployment-target 14.0 \
+        --platform macosx >/dev/null
+    rm -f "$ACTOOL_PARTIAL_PLIST"
+elif [ -f "$ROOT_DIR/Resources/prismcapture.icns" ]; then
+    cp "$ROOT_DIR/Resources/prismcapture.icns" "$RESOURCES_DIR/prismcapture.icns"
 fi
 
 if [ -f "$ROOT_DIR/Sources/Prism/Rendering/Shaders.metal" ]; then
@@ -50,8 +66,10 @@ if [ -d "$ROOT_DIR/Resources/Help" ]; then
     mkdir -p "$HELP_LPROJ"
 
     cp -R "$ROOT_DIR/Resources/Help/"* "$HELP_LPROJ/"
-    if [ -f "$ROOT_DIR/Resources/PrismIcon_1024.png" ]; then
-        sips -z 64 64 "$ROOT_DIR/Resources/PrismIcon_1024.png" --out "$HELP_LPROJ/icon.png" >/dev/null 2>&1 || cp "$ROOT_DIR/Resources/PrismIcon_1024.png" "$HELP_LPROJ/icon.png"
+    if [ -f "$RESOURCES_DIR/prismcapture.icns" ]; then
+        sips -s format png -z 64 64 "$RESOURCES_DIR/prismcapture.icns" --out "$HELP_LPROJ/icon.png" >/dev/null 2>&1 || true
+    elif [ -f "$ROOT_DIR/Resources/prismcapture.icon/Assets/prismcapture-icon.png" ]; then
+        sips -z 64 64 "$ROOT_DIR/Resources/prismcapture.icon/Assets/prismcapture-icon.png" --out "$HELP_LPROJ/icon.png" >/dev/null 2>&1 || cp "$ROOT_DIR/Resources/prismcapture.icon/Assets/prismcapture-icon.png" "$HELP_LPROJ/icon.png"
     fi
 
     printf "BNDLhbwr" > "$HELP_CONTENTS/PkgInfo"

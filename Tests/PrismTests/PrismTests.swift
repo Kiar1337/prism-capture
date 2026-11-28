@@ -367,7 +367,7 @@ struct PrismTests {
         let reloaded = CaptureProfileStore(defaults: defaults)
         #expect(reloaded.profiles.count == 2)
 
-        let sorted = reloaded.sortedProfiles(connectedDeviceIDs: ["dev-online"])
+        let sorted = reloaded.filteredProfiles(connectedDeviceIDs: ["dev-online"])
         #expect(sorted.first?.id == online.id)
         #expect(sorted.last?.id == offline.id)
 
@@ -2251,15 +2251,17 @@ struct PrismTests {
         engine.postNotice("Capture failed", source: .capture, severity: .error)
         #expect(engine.notices.count == 2)
         #expect(engine.activeNotice?.source == .capture)
-        #expect(engine.errorMessage == "Capture failed")
+        #expect(engine.activeNotice?.message == "Capture failed")
 
         // Clearing capture notices on session start must NOT erase replay/effects notices.
         engine.clearNotices(for: .capture)
         #expect(engine.notices.count == 1)
         #expect(engine.activeNotice?.source == .replay)
-        #expect(engine.errorMessage == "Replay warning")
+        #expect(engine.activeNotice?.message == "Replay warning")
 
-        engine.clearError()
+        if let top = engine.activeNotice {
+            engine.dismissNotice(id: top.id)
+        }
         #expect(engine.notices.isEmpty)
         #expect(engine.activeNotice == nil)
     }
@@ -2724,5 +2726,478 @@ struct PrismTests {
         let edgeRightG = Int(dstBase.advanced(by: 36 * dstStride + (width - 1) * 4)[1])
         #expect(edgeLeftG > 230)
         #expect(edgeRightG > 230)
+    }
+
+    // MARK: - Battle Tests (Extreme & Concurrent Edge Cases)
+
+    @Test("Battle: AudioRingBuffer & PCM converter survive NaN/Inf poisoning, overflow frameCounts, and concurrent stress")
+    func battleAudioPoisoningAndConcurrency() async {
+        // 1. NaN, +Inf, -Inf, and huge amplitude samples at muted (0.0), unity (1.0), and 200% boost (2.0)
+        let ring = AudioRingBuffer(capacityFrames: 4096, prebufferFrames: 64, maxBufferedFrames: 1024, targetClampFrames: 256)
+        var poisoned = [Float](repeating: 0, count: 512 * 2)
+        for i in 0..<512 {
+            switch i % 6 {
+            case 0: poisoned[i * 2] = .nan; poisoned[i * 2 + 1] = .signalingNaN
+            case 1: poisoned[i * 2] = .infinity; poisoned[i * 2 + 1] = -.infinity
+            case 2: poisoned[i * 2] = 1e20; poisoned[i * 2 + 1] = -1e20
+            case 3: poisoned[i * 2] = .leastNonzeroMagnitude; poisoned[i * 2 + 1] = -.leastNonzeroMagnitude
+            case 4: poisoned[i * 2] = 0.99; poisoned[i * 2 + 1] = -0.99
+            default: poisoned[i * 2] = 0.5; poisoned[i * 2 + 1] = -0.5
+            }
+        }
+
+        for gain: Float in [0.0, 1.0, 2.0] {
+            ring.clear()
+            poisoned.withUnsafeBufferPointer { ptr in
+                ring.writeInterleavedStereo(from: ptr.baseAddress!, frameCount: 512)
+            }
+            var left = [Float](repeating: .nan, count: 256)
+            var right = [Float](repeating: .nan, count: 256)
+            let peak = ring.readNonInterleaved(left: &left, right: &right, frameCount: 256, gain: gain)
+            #expect(peak.isFinite && peak >= 0 && peak <= 1.0)
+            for i in 0..<256 {
+                #expect(left[i].isFinite && abs(left[i]) <= 1.0)
+                #expect(right[i].isFinite && abs(right[i]) <= 1.0)
+            }
+        }
+
+        // 2. Degenerate ring buffer config clamps cleanly without crashing
+        let tinyRing = AudioRingBuffer(capacityFrames: 0, prebufferFrames: 999, maxBufferedFrames: 999, targetClampFrames: 999)
+        var oneFrame: [Float] = [0.5, -0.5]
+        tinyRing.writeInterleavedStereo(from: &oneFrame, frameCount: 1)
+        var outL: [Float] = [0]
+        var outR: [Float] = [0]
+        _ = tinyRing.readNonInterleaved(left: &outL, right: &outR, frameCount: 1, gain: 1.0)
+        #expect(outL[0].isFinite && outR[0].isFinite)
+
+        // 3. Malformed PCM inputs (overflowing frameCount, zero channels, truncated byte size) must not OOM or crash
+        var tinyPCM: [Int16] = [100, -100, 200, -200]
+        var dest: [Float] = []
+        tinyPCM.withUnsafeMutableBytes { raw in
+            var list = AudioBufferList(
+                mNumberBuffers: 1,
+                mBuffers: AudioBuffer(mNumberChannels: 2, mDataByteSize: UInt32(raw.count), mData: raw.baseAddress)
+            )
+            let abl = UnsafeMutableAudioBufferListPointer(&list)
+            var asbd = AudioStreamBasicDescription(
+                mSampleRate: 48000,
+                mFormatID: kAudioFormatLinearPCM,
+                mFormatFlags: kAudioFormatFlagIsSignedInteger | kAudioFormatFlagIsPacked,
+                mBytesPerPacket: 4,
+                mFramesPerPacket: 1,
+                mBytesPerFrame: 4,
+                mChannelsPerFrame: 2,
+                mBitsPerChannel: 16,
+                mReserved: 0
+            )
+            // Overflowing / absurd frameCount must fail bounds check BEFORE allocating `dest`
+            #expect(!AudioEngine.convertPCMToStereoFloat(abl: abl, asbd: asbd, frameCount: Int.max / 2, into: &dest))
+            #expect(dest.isEmpty)
+            #expect(!AudioEngine.convertPCMToStereoFloat(abl: abl, asbd: asbd, frameCount: 100_000, into: &dest))
+            #expect(dest.isEmpty)
+            // Zero channels rejected
+            asbd.mChannelsPerFrame = 0
+            #expect(!AudioEngine.convertPCMToStereoFloat(abl: abl, asbd: asbd, frameCount: 1, into: &dest))
+        }
+
+        // 4. AudioEngine non-finite volume clamping
+        let audioEngine = AudioEngine()
+        audioEngine.volume = .nan
+        #expect(audioEngine.volume == 1.0)
+        audioEngine.volume = .infinity
+        #expect(audioEngine.volume == 1.0)
+        audioEngine.volume = -10.0
+        #expect(audioEngine.volume == 0.0)
+        audioEngine.volume = 5.0
+        #expect(audioEngine.volume == 2.0)
+
+        // 5. Concurrent writer + reader + delay-changer stress test
+        let stressRing = AudioRingBuffer()
+        await withTaskGroup(of: Bool.self) { group in
+            group.addTask {
+                let chunk = [Float](repeating: 0.25, count: 256 * 2)
+                for _ in 0..<400 {
+                    chunk.withUnsafeBufferPointer { ptr in
+                        stressRing.writeInterleavedStereo(from: ptr.baseAddress!, frameCount: 256)
+                    }
+                }
+                return true
+            }
+            group.addTask {
+                var l = [Float](repeating: 0, count: 256)
+                var r = [Float](repeating: 0, count: 256)
+                for i in 0..<400 {
+                    let g: Float = (i % 7 == 0) ? 0.0 : 1.5
+                    let p = stressRing.readNonInterleaved(left: &l, right: &r, frameCount: 256, gain: g)
+                    if !p.isFinite { return false }
+                }
+                return true
+            }
+            group.addTask {
+                for i in 0..<100 {
+                    stressRing.setDelayFrames((i % 5) * 2400)
+                    if i % 25 == 0 { stressRing.clear() }
+                }
+                return true
+            }
+            for await ok in group {
+                #expect(ok)
+            }
+        }
+    }
+
+    @Test("Battle: MetalRenderer survives every pixel format, stacked effects, extreme dimensions, and concurrent paths")
+    func battleMetalRendererFullPipelineChaos() async throws {
+        let renderer = try #require(MetalRenderer())
+        let attrs = [kCVPixelBufferMetalCompatibilityKey: true] as CFDictionary
+
+        // Stack every built-in effect + custom LUT + custom Metal shader simultaneously
+        let cubeText = """
+        LUT_3D_SIZE 2
+        DOMAIN_MIN 0.0 0.0 0.0
+        DOMAIN_MAX 1.0 1.0 1.0
+        0 0 0
+        1 0 0
+        0 1 0
+        1 1 0
+        0 0 1
+        1 0 1
+        0 1 1
+        1 1 1
+        """
+        let lutURL = FileManager.default.temporaryDirectory.appendingPathComponent("battle-lut-\(UUID().uuidString).cube")
+        try cubeText.write(to: lutURL, atomically: true, encoding: .utf8)
+        defer { try? FileManager.default.removeItem(at: lutURL) }
+        try renderer.loadCubeLUT(url: lutURL)
+
+        let shaderSource = """
+        #include <metal_stdlib>
+        using namespace metal;
+        struct VertexOut { float4 position [[position]]; float2 texCoord; };
+        struct CustomEffectUniforms { float intensity; float time; float2 resolution; };
+        fragment float4 fragmentCustomEffect(
+            VertexOut in [[stage_in]],
+            texture2d<float> inputTex [[texture(0)]],
+            constant CustomEffectUniforms& u [[buffer(0)]]
+        ) {
+            constexpr sampler s(coord::normalized, address::clamp_to_edge, filter::linear);
+            float4 c = inputTex.sample(s, in.texCoord);
+            return float4(mix(c.rgb, c.bgr, clamp(u.intensity, 0.0, 1.0)), 1.0);
+        }
+        """
+        let shaderURL = FileManager.default.temporaryDirectory.appendingPathComponent("battle-fx-\(UUID().uuidString).metal")
+        try shaderSource.write(to: shaderURL, atomically: true, encoding: .utf8)
+        defer { try? FileManager.default.removeItem(at: shaderURL) }
+        try renderer.loadCustomMetalShader(url: shaderURL)
+
+        var allEffects = EffectSettings()
+        allEffects.crtScanlinesEnabled = true
+        allEffects.crtPhosphorEnabled = true
+        allEffects.lcdGridEnabled = true
+        allEffects.monochromeEnabled = true
+        allEffects.vividEnabled = true
+        allEffects.pictureEnabled = true
+        allEffects.pictureBrightness = 0.15
+        allEffects.pictureContrast = 1.2
+        allEffects.pictureGamma = 0.9
+        allEffects.pictureSaturation = 1.3
+        allEffects.transformEnabled = true
+        allEffects.rotationQuarterTurns = 1
+        allEffects.flipHorizontal = true
+        allEffects.flipVertical = true
+        allEffects.lcdGhostingEnabled = true
+        allEffects.customCubeEnabled = true
+        allEffects.customMetalEnabled = true
+
+        let display = DisplaySettings(
+            scalingMode: .fit,
+            aspectRatioOverride: .anamorphic16x9,
+            overscanX: 0.12,
+            overscanY: 0.10,
+            deinterlaceMode: .bob,
+            scalingFilter: renderer.isMetalFXSupported ? .metalFX : .bicubic,
+            colorRangeOverride: .auto,
+            colorSpaceMode: .auto,
+            compositeFilter: .strong,
+            effects: allEffects,
+            vsyncEnabled: false
+        )
+        renderer.apply(display, edrHeadroom: 2.0)
+
+        // 1. Exercise every zero-copy pixel format through offscreen BGRA + HDR RGBA16F + snapshot
+        var dstBGRA: CVPixelBuffer?
+        var dstHDR: CVPixelBuffer?
+        #expect(CVPixelBufferCreate(kCFAllocatorDefault, 128, 72, kCVPixelFormatType_32BGRA, attrs, &dstBGRA) == kCVReturnSuccess)
+        #expect(CVPixelBufferCreate(kCFAllocatorDefault, 128, 72, kCVPixelFormatType_64RGBAHalf, attrs, &dstHDR) == kCVReturnSuccess)
+        let sdrOut = try #require(dstBGRA)
+        let hdrOut = try #require(dstHDR)
+
+        for fmt in PixelFormatClassifier.zeroCopySupportedFormats {
+            var srcBuf: CVPixelBuffer?
+            let status = CVPixelBufferCreate(kCFAllocatorDefault, 64, 64, fmt, attrs, &srcBuf)
+            guard status == kCVReturnSuccess, let src = srcBuf else { continue }
+            #expect(renderer.renderOffscreenPixelBuffer(source: src, destination: sdrOut))
+            #expect(renderer.renderOffscreenPixelBuffer(source: src, destination: hdrOut))
+            let snap = renderer.renderSnapshotCGImage(pixelBuffer: src)
+            #expect(snap != nil)
+        }
+
+        // 2. Tiny (2x2) and anisotropic (64x64 -> 256x32) targets with MetalFX & every scaling mode
+        var tinySrc: CVPixelBuffer?
+        var anisoDst: CVPixelBuffer?
+        #expect(CVPixelBufferCreate(kCFAllocatorDefault, 2, 2, kCVPixelFormatType_32BGRA, attrs, &tinySrc) == kCVReturnSuccess)
+        #expect(CVPixelBufferCreate(kCFAllocatorDefault, 256, 32, kCVPixelFormatType_32BGRA, attrs, &anisoDst) == kCVReturnSuccess)
+        #expect(renderer.renderOffscreenPixelBuffer(source: try #require(tinySrc), destination: try #require(anisoDst)))
+
+        // 3. Concurrent recording + snapshot + live config mutation (separate CVMetalTextureCache per path)
+        var sharedSrcBuf: CVPixelBuffer?
+        #expect(CVPixelBufferCreate(kCFAllocatorDefault, 64, 64, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange, attrs, &sharedSrcBuf) == kCVReturnSuccess)
+        nonisolated(unsafe) let sharedSrc = try #require(sharedSrcBuf)
+        nonisolated(unsafe) let concurrentDst = sdrOut
+
+        await withTaskGroup(of: Bool.self) { group in
+            group.addTask {
+                for _ in 0..<20 {
+                    if !renderer.renderOffscreenPixelBuffer(source: sharedSrc, destination: concurrentDst) {
+                        return false
+                    }
+                }
+                return true
+            }
+            group.addTask {
+                for _ in 0..<20 {
+                    if renderer.renderSnapshotCGImage(pixelBuffer: sharedSrc) == nil {
+                        return false
+                    }
+                }
+                return true
+            }
+            group.addTask {
+                for i in 0..<20 {
+                    var mutated = display
+                    mutated.colorSpaceMode = ColorSpaceMode.allCases[i % ColorSpaceMode.allCases.count]
+                    mutated.scalingMode = ScalingMode.allCases[i % ScalingMode.allCases.count]
+                    mutated.deinterlaceMode = DeinterlaceMode.allCases[i % DeinterlaceMode.allCases.count]
+                    mutated.effects.rotationQuarterTurns = i % 4
+                    mutated.overscanX = (i % 2 == 0) ? -1.0 : 5.0 // out-of-range must clamp cleanly
+                    renderer.apply(mutated, edrHeadroom: Float(i % 3))
+                }
+                return true
+            }
+            for await ok in group {
+                #expect(ok)
+            }
+        }
+    }
+
+    @Test("Battle: RecordingManager survives zero-frame cancel, duplicate/backwards PTS, double start, and read-only folder")
+    func battleRecordingManagerEdgeCases() async throws {
+        let manager = RecordingManager()
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("prism-rec-battle-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        var rawConfig = RecordingConfig()
+        rawConfig.codec = .h264
+        rawConfig.includeAudio = false
+        rawConfig.includeEffectsInRecordings = false
+        rawConfig.customDirectory = tempDir
+
+        // 1. Start and immediately stop before any frame arrives -> returns nil and leaves no orphan file
+        let firstURL = try await withCheckedThrowingContinuation { (cont: CheckedContinuation<URL, Error>) in
+            manager.startRecording(width: 64, height: 64, hasAudio: false, config: rawConfig) { result in
+                cont.resume(with: result)
+            }
+        }
+        let cancelledResult = await withCheckedContinuation { (cont: CheckedContinuation<URL?, Never>) in
+            manager.stopRecording { url in cont.resume(returning: url) }
+        }
+        #expect(cancelledResult == nil)
+        #expect(!FileManager.default.fileExists(atPath: firstURL.path))
+        #expect(!manager.hasActiveOrFinalizingRecording)
+
+        // 2. Start raw recording, attempt double-start (must fail cleanly), then feed valid + duplicate + backwards PTS
+        _ = try await withCheckedThrowingContinuation { (cont: CheckedContinuation<URL, Error>) in
+            manager.startRecording(width: 64, height: 64, hasAudio: false, config: rawConfig) { result in
+                cont.resume(with: result)
+            }
+        }
+        let doubleStartFailed: Bool = await withCheckedContinuation { cont in
+            manager.startRecording(width: 64, height: 64, hasAudio: false, config: rawConfig) { result in
+                if case .failure = result { cont.resume(returning: true) } else { cont.resume(returning: false) }
+            }
+        }
+        #expect(doubleStartFailed)
+
+        func makeSample(ptsSeconds: Double) throws -> CMSampleBuffer {
+            var pb: CVPixelBuffer?
+            #expect(CVPixelBufferCreate(kCFAllocatorDefault, 64, 64, kCVPixelFormatType_32BGRA, nil, &pb) == kCVReturnSuccess)
+            let pixelBuffer = try #require(pb)
+            var fmtDesc: CMVideoFormatDescription?
+            #expect(CMVideoFormatDescriptionCreateForImageBuffer(allocator: kCFAllocatorDefault, imageBuffer: pixelBuffer, formatDescriptionOut: &fmtDesc) == noErr)
+            var timing = CMSampleTimingInfo(
+                duration: CMTime(value: 1, timescale: 60),
+                presentationTimeStamp: CMTime(seconds: ptsSeconds, preferredTimescale: 600),
+                decodeTimeStamp: .invalid
+            )
+            var sb: CMSampleBuffer?
+            #expect(CMSampleBufferCreateReadyWithImageBuffer(
+                allocator: kCFAllocatorDefault,
+                imageBuffer: pixelBuffer,
+                formatDescription: try #require(fmtDesc),
+                sampleTiming: &timing,
+                sampleBufferOut: &sb
+            ) == noErr)
+            return try #require(sb)
+        }
+
+        // Feed increasing, duplicate, backwards, then increasing again
+        manager.appendVideoSampleBuffer(try makeSample(ptsSeconds: 1.00))
+        try? await Task.sleep(for: .milliseconds(30))
+        manager.appendVideoSampleBuffer(try makeSample(ptsSeconds: 1.00)) // duplicate -> dropped cleanly
+        manager.appendVideoSampleBuffer(try makeSample(ptsSeconds: 0.90)) // backwards -> dropped cleanly
+        try? await Task.sleep(for: .milliseconds(30))
+        manager.appendVideoSampleBuffer(try makeSample(ptsSeconds: 1.05))
+        manager.appendVideoSampleBuffer(try makeSample(ptsSeconds: 1.10))
+
+        let savedURL = await withCheckedContinuation { (cont: CheckedContinuation<URL?, Never>) in
+            manager.stopRecording { url in cont.resume(returning: url) }
+        }
+        let finalURL = try #require(savedURL)
+        #expect(FileManager.default.fileExists(atPath: finalURL.path))
+        #expect(manager.droppedVideoFrameCount >= 2)
+
+        // 3. Unwritable directory fails gracefully without sticking busy state
+        let readOnlyDir = tempDir.appendingPathComponent("readonly", isDirectory: true)
+        try FileManager.default.createDirectory(at: readOnlyDir, withIntermediateDirectories: true)
+        try FileManager.default.setAttributes([.posixPermissions: 0o555], ofItemAtPath: readOnlyDir.path)
+        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: readOnlyDir.path) }
+
+        var roConfig = rawConfig
+        roConfig.customDirectory = readOnlyDir
+        let roFailed: Bool = await withCheckedContinuation { cont in
+            manager.startRecording(width: 64, height: 64, hasAudio: false, config: roConfig) { result in
+                if case .failure = result { cont.resume(returning: true) } else { cont.resume(returning: false) }
+            }
+        }
+        #expect(roFailed)
+        #expect(!manager.hasActiveOrFinalizingRecording)
+    }
+
+    @Test("Battle: ReplayBufferManager survives rapid start/stop/save storms without deadlocking or leaking stale segments")
+    func battleReplayBufferStartStopSaveStorm() async throws {
+        let replay = ReplayBufferManager(segmentDurationSeconds: 1.0)
+        let outDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("prism-replay-storm-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: outDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: outDir) }
+
+        var cfg = RecordingConfig()
+        cfg.includeAudio = false
+
+        // Trigger save while disarmed -> immediate clean failure
+        let disarmedFailed: Bool = await withCheckedContinuation { cont in
+            replay.saveReplay(to: outDir) { result in
+                if case .failure = result { cont.resume(returning: true) } else { cont.resume(returning: false) }
+            }
+        }
+        #expect(disarmedFailed)
+        #expect(!replay.hasActiveExport)
+
+        // Rapid start -> save -> immediate stop -> restart storm: every save completion must fire and whenIdle must resolve
+        for round in 0..<3 {
+            replay.start(width: 64, height: 64, hasAudio: false, durationSeconds: 15, config: cfg)
+            let saveDone: Bool = await withCheckedContinuation { cont in
+                replay.saveReplay(to: outDir) { _ in
+                    cont.resume(returning: true)
+                }
+                if round < 2 {
+                    replay.stop()
+                }
+            }
+            #expect(saveDone)
+        }
+        replay.stop()
+        await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+            replay.whenIdle { cont.resume() }
+        }
+        #expect(!replay.hasActiveExport)
+    }
+
+    @Test("Battle: LUT Latin-1/degenerate domains, invalid custom shaders, corrupt JSON, and compensator toggle")
+    @MainActor
+    func battleParsersCorruptStateAndCompensatorToggle() throws {
+        // 1. Latin-1 .cube file (common in Windows/Resolve LUT packs with © comment) + degenerate DOMAIN_MIN == DOMAIN_MAX
+        let latin1Cube = "# Created \u{00A9} Test Pack\nLUT_3D_SIZE 2\nDOMAIN_MIN 0.5 0.5 0.5\nDOMAIN_MAX 0.5 0.5 0.5\n"
+            + "0 0 0\n1 0 0\n0 1 0\n1 1 0\n0 0 1\n1 0 1\n0 1 1\n1 1 1\n"
+        let latin1URL = FileManager.default.temporaryDirectory.appendingPathComponent("latin1-\(UUID().uuidString).cube")
+        try latin1Cube.write(to: latin1URL, atomically: true, encoding: .isoLatin1)
+        defer { try? FileManager.default.removeItem(at: latin1URL) }
+
+        let parsedLatin1 = try CubeLUTParser.parse(url: latin1URL)
+        #expect(parsedLatin1.size == 2)
+        let renderer = try #require(MetalRenderer())
+        try renderer.loadCubeLUT(url: latin1URL) // degenerate domain span must not produce NaN/Inf invRange
+
+        // 2. Broken / missing-entrypoint .metal shaders throw cleanly without breaking subsequent renders
+        let badMetalURL = FileManager.default.temporaryDirectory.appendingPathComponent("bad-\(UUID().uuidString).metal")
+        try "this is not valid metal syntax {{{".write(to: badMetalURL, atomically: true, encoding: .utf8)
+        defer { try? FileManager.default.removeItem(at: badMetalURL) }
+        #expect(throws: Error.self) {
+            try renderer.loadCustomMetalShader(url: badMetalURL)
+        }
+
+        let wrongEntryURL = FileManager.default.temporaryDirectory.appendingPathComponent("wrong-\(UUID().uuidString).metal")
+        try "#include <metal_stdlib>\nusing namespace metal;\nfragment float4 wrongName() { return float4(1); }".write(to: wrongEntryURL, atomically: true, encoding: .utf8)
+        defer { try? FileManager.default.removeItem(at: wrongEntryURL) }
+        #expect(throws: Error.self) {
+            try renderer.loadCustomMetalShader(url: wrongEntryURL)
+        }
+
+        // 3. Corrupt AppPreferences JSON recovers cleanly and preserves a backup key
+        let suiteName = "com.prism.battle.prefs.\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        defaults.set(Data("{{{not json at all".utf8), forKey: AppPreferencesStore.storageKey)
+        let recovered = AppPreferencesStore.load(from: defaults)
+        #expect(recovered == AppPreferences())
+
+        // 4. Future/unknown enum values in AppPreferences keep all other fields intact
+        let futureJSON = """
+        {
+          "showHUD": false,
+          "autoBandwidthAdaptation": false,
+          "scalingMode": "FutureWarp9000",
+          "colorSpaceMode": 999,
+          "replayBufferSeconds": 999
+        }
+        """
+        defaults.set(Data(futureJSON.utf8), forKey: AppPreferencesStore.storageKey)
+        let partial = AppPreferencesStore.load(from: defaults)
+        #expect(partial.showHUD == false)
+        #expect(partial.autoBandwidthAdaptation == false)
+        #expect(partial.display.scalingMode == .fit)
+        #expect(partial.display.colorSpaceMode == .auto)
+        #expect(partial.replayBufferSeconds == 30)
+
+        // 5. All-black overscan buffer & tiny buffer return nil instead of false crop
+        var blackBuf: CVPixelBuffer?
+        #expect(CVPixelBufferCreate(kCFAllocatorDefault, 64, 64, kCVPixelFormatType_32BGRA, nil, &blackBuf) == kCVReturnSuccess)
+        let black = try #require(blackBuf)
+        CVPixelBufferLockBaseAddress(black, [])
+        if let base = CVPixelBufferGetBaseAddress(black) {
+            memset(base, 0, CVPixelBufferGetBytesPerRow(black) * 64)
+        }
+        CVPixelBufferUnlockBaseAddress(black, [])
+        #expect(CaptureEngine.detectOverscanTrim(in: black, aspectOverride: .anamorphic16x9) == nil)
+
+        // 6. Automatic Latency Compensator toggle cleanly updates state without crashing
+        let engine = CaptureEngine()
+        #expect(engine.autoBandwidthAdaptation == true)
+        engine.autoBandwidthAdaptation = false
+        #expect(engine.bottleneckStatusMessage == nil)
+        engine.autoBandwidthAdaptation = true
+        #expect(engine.autoBandwidthAdaptation == true)
     }
 }

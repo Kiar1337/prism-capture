@@ -6,7 +6,7 @@
     <meta name="description" content="Connect your USB-C capture card, verify USB link speed, grant permissions, and select a capture mode." />
     <meta name="robots" content="anchors" />
     <title>Chapter 1: Getting Started &amp; Hardware Setup</title>
-    <link rel="stylesheet" href="style.css" />
+    <link rel="stylesheet" href="style.css?v=2" />
 </head>
 <body>
     <a name="chapter-1"></a>
@@ -16,11 +16,41 @@
     </div>
 
     <h1>Chapter 1: Getting Started &amp; Hardware Setup</h1>
+    <p>Prism Capture works with any standard macOS UVC / UAC USB-C capture card, as well as Continuity Camera, virtual cameras, and built-in cameras, with zero drivers required.</p>
+
+    <h2>Hardware Connection &amp; USB Link Inspection</h2>
+    <p>Plug your capture card directly into a USB-C or Thunderbolt port using a high-speed data cable (USB 3.0 / 5 Gbps or faster). Prism queries macOS IOKit on launch and displays the negotiated hardware link directly on each device card:</p>
     <ul>
-        <li><strong>Connect via USB 3.0+ (5 Gbps or higher):</strong> Plug your USB-C / UVC capture card directly into a high-speed USB-C or Thunderbolt port. Prism inspects the hardware link via IOKit and shows badges such as <code>USB 3.1 &bull; 10 Gbps</code>, <code>USB 2.0 &bull; 480 Mbps</code>, <code>Continuity Camera</code>, <code>Virtual Camera</code>, or <code>Built-in Camera</code>.</li>
-        <li><strong>Permissions:</strong> macOS treats UVC capture cards as camera and microphone devices. Grant Camera and Microphone access when prompted, or enable them in <em>System Settings &rarr; Privacy &amp; Security</em>.</li>
-        <li><strong>Sources &amp; Format Selection:</strong> On the <strong>Sources</strong> Home screen, pick your capture device. Use <strong>Format</strong> (<em>Best available</em> selects the lowest-latency mode within your USB link budget) to filter by goal or choose a resolution, frame rate, and pixel format, then click <strong>Launch Capture</strong>.</li>
-        <li><strong>Settings &amp; Switching Feeds Live:</strong> Click the gear icon on the Home header (or press <code>&#8984;,</code>) to open Settings. While capturing, use the source and format controls on the left side of the floating control bar to switch devices, formats, or return Home (<code>&#8997;&#8984;E</code>).</li>
+        <li><code>USB 3.0 &bull; 5 Gbps</code>, <code>USB 3.1 &bull; 10 Gbps</code>, <code>USB 3.2 &bull; 20 Gbps</code>, or <code>USB4 &bull; 40 Gbps</code> &mdash; Full bandwidth for uncompressed 1080p60, 1440p60, and 4K60 capture.</li>
+        <li><code>USB 2.0 &bull; 480 Mbps</code> &mdash; Bandwidth-limited link. When <strong>Automatic Latency Compensator</strong> is enabled, Prism automatically chooses a mode that fits within the USB 2.0 payload budget to prevent frame drops.</li>
+        <li><code>Continuity Camera</code>, <code>Virtual Camera</code>, or <code>Built-in Camera</code> &mdash; Supported for testing or secondary feeds.</li>
+    </ul>
+
+    <div class="callout">
+        <div class="callout-title">Tip: Avoid Charging-Only USB-C Cables</div>
+        <p>Many USB-C cables included with chargers are wired for USB 2.0 data only (480 Mbps). If a USB 3.0 capture card shows an orange <code>USB 2.0</code> badge, swap to a SuperSpeed (5 Gbps+) or Thunderbolt cable and plug directly into your Mac rather than an unpowered hub.</p>
+    </div>
+
+    <h2>Camera &amp; Microphone Permissions</h2>
+    <p>macOS classifies UVC video capture cards as cameras and UAC capture audio interfaces as microphones:</p>
+    <ul>
+        <li>Approve both <strong>Camera</strong> and <strong>Microphone</strong> prompts on first launch so Prism can display video and play low-latency audio.</li>
+        <li>If you decline Microphone access, video capture continues normally with audio disabled.</li>
+        <li>You can update permissions at any time under <em>System Settings &rarr; Privacy &amp; Security &rarr; Camera / Microphone</em>.</li>
+    </ul>
+
+    <h2>Choosing a Source &amp; Capture Format</h2>
+    <ol>
+        <li>Open the <strong>Sources</strong> tab on the Home screen and select your capture card.</li>
+        <li>Leave <strong>Format</strong> on <em>Best available</em> to automatically select the lowest-latency 60 fps+ mode within your USB link budget, or click the Format pill to browse by capture goal (<em>All</em>, <em>Lowest Latency</em>, <em>Best Quality</em>, or <em>Low Bandwidth</em>).</li>
+        <li>Click <strong>Launch Capture</strong> to start the live zero-copy Metal feed.</li>
+    </ol>
+
+    <h2>Switching Feeds Live &amp; Window Gestures</h2>
+    <ul>
+        <li><strong>Live Switching:</strong> Use the source and format pills on the left side of the floating control bar to switch cards or change resolution, frame rate, and pixel format on the fly.</li>
+        <li><strong>Return Home:</strong> Click the Home button or press <kbd>&#8997;&#8984;E</kbd> to stop capture and return to the launcher.</li>
+        <li><strong>Window &amp; Full Screen:</strong> Drag anywhere on the video to reposition the window, double-click (or press <kbd>&#8963;&#8984;F</kbd>) to enter Full Screen, and press <kbd>Esc</kbd> to exit. When your pointer is idle, the floating bar, traffic lights, and cursor fade away automatically.</li>
     </ul>
     <script src="sidebar.js"></script>
 </body>

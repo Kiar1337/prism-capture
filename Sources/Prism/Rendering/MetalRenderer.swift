@@ -527,10 +527,6 @@ public final class MetalRenderer: @unchecked Sendable {
         configLock.unlock()
     }
 
-    public func setScalingMode(_ mode: ScalingMode) {
-        updateDisplay { $0.scalingMode = mode }
-    }
-
     public func setAspectRatioOverride(_ ratio: AspectRatioOverride) {
         updateDisplay { $0.aspectRatioOverride = ratio }
     }
@@ -540,10 +536,6 @@ public final class MetalRenderer: @unchecked Sendable {
             $0.overscanX = x
             $0.overscanY = y
         }
-    }
-
-    public func setDeinterlaceMode(_ mode: DeinterlaceMode) {
-        updateDisplay { $0.deinterlaceMode = mode }
     }
 
     public func setScalingFilter(_ filter: ScalingFilter) {
@@ -648,6 +640,15 @@ public final class MetalRenderer: @unchecked Sendable {
     }
 
     public func loadCustomMetalShader(url: URL) throws {
+        if let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
+           let size = (attrs[.size] as? NSNumber)?.int64Value,
+           size > 4 * 1024 * 1024 {
+            throw NSError(
+                domain: "com.prism.metal",
+                code: -3,
+                userInfo: [NSLocalizedDescriptionKey: "Custom .metal shader exceeds the 4 MB size limit."]
+            )
+        }
         let source = try String(contentsOf: url, encoding: .utf8)
         let lib = try device.makeLibrary(source: source, options: nil)
         guard let fragFn = lib.makeFunction(name: "fragmentCustomEffect") else {
@@ -1451,11 +1452,12 @@ public final class MetalRenderer: @unchecked Sendable {
 
         // Apple MetalFX spatial upscaling runs in the same command buffer (0 added frames) up to 2x
         // source resolution when the display target is larger than the incoming video frame.
+        let maxMetalTextureDim = 16384
         let wantsMetalFX = display.scalingFilter == .metalFX
             && isMetalFXSupported
             && (target.width > source.width || target.height > source.height)
-        let metalFXOutputWidth = wantsMetalFX ? max(source.width, min(target.width, source.width * 2)) : 0
-        let metalFXOutputHeight = wantsMetalFX ? max(source.height, min(target.height, source.height * 2)) : 0
+        let metalFXOutputWidth = wantsMetalFX ? max(source.width, min(target.width, min(source.width * 2, maxMetalTextureDim))) : 0
+        let metalFXOutputHeight = wantsMetalFX ? max(source.height, min(target.height, min(source.height * 2, maxMetalTextureDim))) : 0
         let useMetalFX = wantsMetalFX && (metalFXOutputWidth > source.width || metalFXOutputHeight > source.height)
 
         // Bi-planar YUV is sampled straight from its planes unless deinterlacing, composite

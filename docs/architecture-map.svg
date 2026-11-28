@@ -1,0 +1,147 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 640" width="1200" height="640" role="img" aria-label="Prism Capture Architecture Overview">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#0d1117"/>
+      <stop offset="100%" stop-color="#131926"/>
+    </linearGradient>
+    <linearGradient id="bar" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#38bdf8"/>
+      <stop offset="50%" stop-color="#fb923c"/>
+      <stop offset="100%" stop-color="#c084fc"/>
+    </linearGradient>
+    <marker id="arrCyan" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#38bdf8"/>
+    </marker>
+    <marker id="arrOrange" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#fb923c"/>
+    </marker>
+    <marker id="arrGreen" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#4ade80"/>
+    </marker>
+    <marker id="arrPurple" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#c084fc"/>
+    </marker>
+    <style>
+      text { font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "Segoe UI", Helvetica, Arial, sans-serif; }
+      .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+      .section { font-size: 11px; font-weight: 700; letter-spacing: 0.08em; }
+      .title { font-size: 15px; font-weight: 650; fill: #f8fafc; }
+      .sub { font-size: 12px; fill: #94a3b8; }
+      .chip { font-size: 10.5px; font-weight: 600; }
+      .folder { font-size: 12px; font-weight: 700; fill: #e2e8f0; }
+      .files { font-size: 11px; fill: #94a3b8; }
+    </style>
+  </defs>
+
+  <!-- Canvas -->
+  <rect width="1200" height="640" rx="18" fill="url(#bg)"/>
+  <rect x="1" y="1" width="1198" height="638" rx="17" fill="none" stroke="#263042" stroke-width="2"/>
+  <rect x="40" y="22" width="1120" height="3" rx="1.5" fill="url(#bar)" opacity="0.85"/>
+
+  <!-- Header -->
+  <text x="44" y="56" font-size="22" font-weight="750" fill="#f8fafc" letter-spacing="-0.02em">Prism Capture — Architecture Overview</text>
+  <text x="44" y="77" font-size="12.5" fill="#94a3b8">Zero-Copy Metal &amp; CoreAudio Capture Pipeline  ·  macOS 14+  ·  Swift 6</text>
+
+  <!-- ==================== ROW 1: REAL-TIME PIPELINE (4 SIMPLE STAGES) ==================== -->
+  <text x="44" y="114" class="section" fill="#64748b">REAL-TIME CAPTURE PIPELINE</text>
+
+  <!-- Card 1: Hardware -->
+  <rect x="44" y="128" width="218" height="196" rx="14" fill="#141b29" stroke="#334155" stroke-width="1.2"/>
+  <text x="62" y="156" class="section" fill="#94a3b8">1. INPUT</text>
+  <text x="62" y="182" class="title">USB-C Capture Card</text>
+  <text x="62" y="206" class="sub">• UVC Video Feed</text>
+  <text x="62" y="228" class="sub">• UAC Audio Feed</text>
+  <text x="62" y="250" class="sub">• IOKit USB Speed</text>
+  <text x="62" y="272" class="sub">• macOS Permissions</text>
+  <rect x="62" y="288" width="136" height="22" rx="11" fill="#334155" fill-opacity="0.45"/>
+  <text x="130" y="303" text-anchor="middle" class="chip" fill="#cbd5e1">Separate A/V Clocks</text>
+
+  <!-- Card 2: Capture & Audio -->
+  <rect x="304" y="128" width="262" height="196" rx="14" fill="#101c29" stroke="#1f5473" stroke-width="1.4"/>
+  <text x="322" y="156" class="section" fill="#38bdf8">2. CAPTURE ENGINE</text>
+  <text x="322" y="182" class="title">Video &amp; Audio Ingest</text>
+  <text x="322" y="206" class="sub">• 1-Slot Latest-Frame Mailbox</text>
+  <text x="322" y="228" class="sub">• Lock-Free Audio Ring Buffer</text>
+  <text x="322" y="250" class="sub">• Auto Latency Compensator</text>
+  <text x="322" y="272" class="sub">• Live Telemetry &amp; Hot-Plug</text>
+  <rect x="322" y="288" width="144" height="22" rx="11" fill="#0ea5e9" fill-opacity="0.2"/>
+  <text x="394" y="303" text-anchor="middle" class="chip" fill="#7dd3fc">Zero Queue Buildup</text>
+
+  <!-- Card 3: Metal GPU -->
+  <rect x="608" y="128" width="262" height="196" rx="14" fill="#1d1613" stroke="#754120" stroke-width="1.4"/>
+  <text x="626" y="156" class="section" fill="#fb923c">3. METAL GPU</text>
+  <text x="626" y="182" class="title">Zero-Copy Rendering</text>
+  <text x="626" y="206" class="sub">• Direct YUV / RGB Decode</text>
+  <text x="626" y="228" class="sub">• Scaling, MetalFX &amp; HDR/EDR</text>
+  <text x="626" y="250" class="sub">• CRT, LCD, Picture &amp; .cube LUT</text>
+  <text x="626" y="272" class="sub">• Custom .metal &amp; Ghosting</text>
+  <rect x="626" y="288" width="154" height="22" rx="11" fill="#fb923c" fill-opacity="0.2"/>
+  <text x="703" y="303" text-anchor="middle" class="chip" fill="#fdba74">3 Isolated GPU Paths</text>
+
+  <!-- Card 4: Outputs -->
+  <rect x="912" y="128" width="244" height="196" rx="14" fill="#101e19" stroke="#1e5e43" stroke-width="1.4"/>
+  <text x="930" y="156" class="section" fill="#4ade80">4. OUTPUTS</text>
+  <text x="930" y="182" class="title">Display &amp; Media</text>
+  <text x="930" y="206" class="sub">• Live Preview (CAMetalLayer)</text>
+  <text x="930" y="228" class="sub">• Recording (H.264/HEVC/ProRes)</text>
+  <text x="930" y="250" class="sub">• Instant Replay (15/30/60s)</text>
+  <text x="930" y="272" class="sub">• Stills, Clipboard &amp; Speakers</text>
+  <rect x="930" y="288" width="138" height="22" rx="11" fill="#22c55e" fill-opacity="0.2"/>
+  <text x="999" y="303" text-anchor="middle" class="chip" fill="#86efac">Async Offscreen IO</text>
+
+  <!-- Main horizontal pipeline arrows -->
+  <line x1="262" y1="226" x2="298" y2="226" stroke="#38bdf8" stroke-width="2.4" marker-end="url(#arrCyan)"/>
+  <line x1="566" y1="226" x2="602" y2="226" stroke="#fb923c" stroke-width="2.4" marker-end="url(#arrOrange)"/>
+  <line x1="870" y1="226" x2="906" y2="226" stroke="#4ade80" stroke-width="2.4" marker-end="url(#arrGreen)"/>
+
+  <!-- Audio / Replay bypass line cleanly underneath Row 1 -->
+  <path d="M 435 324 L 435 348 L 1034 348 L 1034 328" fill="none" stroke="#38bdf8" stroke-width="1.6" stroke-dasharray="5 3" marker-end="url(#arrCyan)"/>
+  <rect x="598" y="337" width="278" height="22" rx="11" fill="#0d1520" stroke="#1f5473" stroke-width="1"/>
+  <text x="737" y="352" text-anchor="middle" class="chip" fill="#7dd3fc">Audio PCM &amp; Raw Video → Replay / Rec / Speakers</text>
+
+  <!-- ==================== ROW 2: APP UI & STORAGE ==================== -->
+  <line x1="360" y1="324" x2="360" y2="378" stroke="#c084fc" stroke-width="2" marker-start="url(#arrPurple)" marker-end="url(#arrPurple)"/>
+
+  <!-- UI Card -->
+  <rect x="44" y="384" width="552" height="104" rx="14" fill="#191324" stroke="#533175" stroke-width="1.4"/>
+  <text x="62" y="410" class="section" fill="#c084fc">SWIFTUI INTERFACE  (PrismApp + UI/)</text>
+  <text x="62" y="436" class="title">Adaptive Liquid Glass UI</text>
+  <text x="62" y="458" class="sub">Home Launcher (Sources &amp; Presets)  ·  Floating Control Bar &amp; Popovers</text>
+  <text x="62" y="476" class="sub">10 Hz Isolated Telemetry HUD  ·  Permissions &amp; Settings  ·  Apple Help Book</text>
+
+  <!-- Models Card -->
+  <rect x="616" y="384" width="540" height="104" rx="14" fill="#191324" stroke="#533175" stroke-width="1.4"/>
+  <text x="634" y="410" class="section" fill="#c084fc">STATE &amp; PERSISTENCE  (Models/)</text>
+  <text x="634" y="436" class="title">Settings, Presets &amp; Telemetry</text>
+  <text x="634" y="458" class="sub">Unified DisplaySettings  ·  Atomic CaptureProfileStore (USB port matching)</text>
+  <text x="634" y="476" class="sub">Versioned AppPreferences  ·  LatencyStats  ·  CaptureNotice  ·  Bookmarks</text>
+
+  <line x1="596" y1="436" x2="612" y2="436" stroke="#c084fc" stroke-width="2" marker-start="url(#arrPurple)" marker-end="url(#arrPurple)"/>
+
+  <!-- ==================== ROW 3: PUBLIC PROJECT STRUCTURE ==================== -->
+  <rect x="44" y="510" width="1112" height="104" rx="14" fill="#141b29" stroke="#283347" stroke-width="1.2"/>
+  <text x="62" y="534" class="section" fill="#94a3b8">PROJECT STRUCTURE (PUBLIC FILES)</text>
+
+  <!-- 5 clean columns -->
+  <g transform="translate(62, 556)">
+    <text x="0" y="0" class="folder mono" fill="#7dd3fc">Sources/Prism/Capture/</text>
+    <text x="0" y="18" class="files">CaptureEngine, AudioEngine,</text>
+    <text x="0" y="34" class="files">Recording, Replay, USBLink (7)</text>
+
+    <text x="226" y="0" class="folder mono" fill="#fdba74">Sources/Prism/Rendering/</text>
+    <text x="226" y="18" class="files">MetalRenderer, Shaders.metal,</text>
+    <text x="226" y="34" class="files">MetalVideoView, CubeLUT (4)</text>
+
+    <text x="454" y="0" class="folder mono" fill="#d8b4fe">Sources/Prism/Models/</text>
+    <text x="454" y="18" class="files">DisplaySettings, Profiles,</text>
+    <text x="454" y="34" class="files">Preferences, Telemetry (7)</text>
+
+    <text x="668" y="0" class="folder mono" fill="#d8b4fe">Sources/Prism/UI/</text>
+    <text x="668" y="18" class="files">Content, Launcher, ControlBar,</text>
+    <text x="668" y="34" class="files">Popovers, Settings, Glass (6)</text>
+
+    <text x="876" y="0" class="folder mono" fill="#86efac">Resources / Tests / Root</text>
+    <text x="876" y="18" class="files">Liquid Glass Icon, Help Book,</text>
+    <text x="876" y="34" class="files">59 Tests, Package.swift, build_app.sh</text>
+  </g>
+</svg>
