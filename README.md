@@ -4,6 +4,12 @@ A native, low-latency USB-C / UVC video and audio capture viewer & recorder for 
 
 Zero third-party dependencies — Apple system frameworks only.
 
+## Screenshots
+
+| Live Capture, Telemetry HUD & Floating Control Bar | Capture & Recording Popover (Liquid Glass UI) |
+| :---: | :---: |
+| ![Live capture with Telemetry HUD and floating control bar](docs/Screenshots/prismcapture.png) | ![Capture and Recording popover](docs/Screenshots/prismcapture2.png) |
+
 ## Features
 
 - **Zero-Copy Metal & HDR Pipeline:** Wraps native capture buffers (`2vuy`, `yuvs`, `420v`/`420f`, 10-bit `x420`/`x422`, `l10r`, `RGhA`, `BGRA`) directly into Metal textures with SDR, Display P3, and HDR10 (PQ) / HLG EDR support.
