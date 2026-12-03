@@ -52,8 +52,8 @@ final class PrismAppDelegate: NSObject, NSApplicationDelegate {
             NSApp.helpMenu = helpSubmenu
         }
 
-        let allowedMenuTitles: Set<String> = ["Capture", "View", "Window", "Help"]
-        // Keep App, Capture, View, Window, and Help menus; strip unused SwiftUI File/Edit menus.
+        let allowedMenuTitles: Set<String> = ["Edit", "Capture", "View", "Window", "Help"]
+        // Keep App, Edit (required for ⌘C/⌘V/⌘X/⌘A/⌘Z in text fields), Capture, View, Window, and Help menus; strip unused SwiftUI File menu.
         for item in mainMenu.items
         where item !== appMenuItem && item !== helpMenuItem && !allowedMenuTitles.contains(item.title) {
             mainMenu.removeItem(item)
@@ -82,8 +82,12 @@ struct PrismApp: App {
         captureEngine.recordingConfig = prefs.recordingConfig
         captureEngine.replayBufferEnabled = prefs.replayBufferEnabled
         captureEngine.replayBufferSeconds = prefs.replayBufferSeconds
+        let settingsModel = SettingsModel(preferences: prefs)
+        settingsModel.onPersistenceError = { [weak captureEngine] message in
+            captureEngine?.postNotice(message, source: .system, severity: .warning)
+        }
         _engine = State(initialValue: captureEngine)
-        _settings = State(initialValue: SettingsModel(preferences: prefs))
+        _settings = State(initialValue: settingsModel)
     }
 
     var body: some Scene {
@@ -122,11 +126,13 @@ struct PrismApp: App {
                 .keyboardShortcut("r", modifiers: [.command, .shift])
                 .disabled((!engine.isRunning && !engine.isRecording) || engine.isFinalizingRecording)
 
-                Button("Save Instant Replay (\(engine.replayBufferSeconds)s)") {
+                Button(engine.isReplaySuspendedForMemoryPressure
+                       ? "Save Instant Replay (Paused)"
+                       : "Save Instant Replay (\(engine.replayBufferSeconds)s)") {
                     engine.saveInstantReplay()
                 }
                 .keyboardShortcut("l", modifiers: [.command, .shift])
-                .disabled(!engine.isRunning || !engine.isReplayBufferActive || engine.isSavingReplay)
+                .disabled(!engine.isRunning || (!engine.isReplayBufferActive && !engine.isReplaySuspendedForMemoryPressure) || engine.isSavingReplay)
 
                 Toggle("Instant Replay Buffer", isOn: $engine.replayBufferEnabled)
 

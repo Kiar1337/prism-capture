@@ -17,6 +17,7 @@ public struct DisplaySettings: Equatable, Codable, Sendable {
     public var overscanY: Float = 0
     public var deinterlaceMode: DeinterlaceMode = .off
     public var scalingFilter: ScalingFilter = .bicubic
+    public var sharpness: Float = 0
     public var colorRangeOverride: ColorRangeOverride = .auto
     public var colorSpaceMode: ColorSpaceMode = .auto
     public var compositeFilter: CompositeFilterMode = .off
@@ -30,6 +31,7 @@ public struct DisplaySettings: Equatable, Codable, Sendable {
         overscanY: Float = 0,
         deinterlaceMode: DeinterlaceMode = .off,
         scalingFilter: ScalingFilter = .bicubic,
+        sharpness: Float = 0,
         colorRangeOverride: ColorRangeOverride = .auto,
         colorSpaceMode: ColorSpaceMode = .auto,
         compositeFilter: CompositeFilterMode = .off,
@@ -42,6 +44,7 @@ public struct DisplaySettings: Equatable, Codable, Sendable {
         self.overscanY = overscanY
         self.deinterlaceMode = deinterlaceMode
         self.scalingFilter = scalingFilter
+        self.sharpness = sharpness
         self.colorRangeOverride = colorRangeOverride
         self.colorSpaceMode = colorSpaceMode
         self.compositeFilter = compositeFilter
@@ -56,11 +59,19 @@ public struct DisplaySettings: Equatable, Codable, Sendable {
         case overscanY
         case deinterlaceMode
         case scalingFilter
+        case sharpness
         case colorRangeOverride
         case colorSpaceMode
         case compositeFilter
         case effects = "effectSettings"
         case vsyncEnabled
+    }
+
+    /// Validates a decoded `Float`, falling back to `fallback` for missing or non-finite values
+    /// and clamping finite values into `range`.
+    public static func finiteClamped(_ value: Float?, in range: ClosedRange<Float>, default fallback: Float) -> Float {
+        guard let value, value.isFinite else { return fallback }
+        return min(max(value, range.lowerBound), range.upperBound)
     }
 
     /// Each field falls back to its default on its own, so one unknown value (for example an enum
@@ -70,10 +81,11 @@ public struct DisplaySettings: Equatable, Codable, Sendable {
         let defaults = DisplaySettings()
         scalingMode = (try? c.decodeIfPresent(ScalingMode.self, forKey: .scalingMode)) ?? defaults.scalingMode
         aspectRatioOverride = (try? c.decodeIfPresent(AspectRatioOverride.self, forKey: .aspectRatioOverride)) ?? defaults.aspectRatioOverride
-        overscanX = (try? c.decodeIfPresent(Float.self, forKey: .overscanX)) ?? defaults.overscanX
-        overscanY = (try? c.decodeIfPresent(Float.self, forKey: .overscanY)) ?? defaults.overscanY
+        overscanX = Self.finiteClamped(try? c.decodeIfPresent(Float.self, forKey: .overscanX), in: 0...0.15, default: defaults.overscanX)
+        overscanY = Self.finiteClamped(try? c.decodeIfPresent(Float.self, forKey: .overscanY), in: 0...0.15, default: defaults.overscanY)
         deinterlaceMode = (try? c.decodeIfPresent(DeinterlaceMode.self, forKey: .deinterlaceMode)) ?? defaults.deinterlaceMode
         scalingFilter = (try? c.decodeIfPresent(ScalingFilter.self, forKey: .scalingFilter)) ?? defaults.scalingFilter
+        sharpness = Self.finiteClamped(try? c.decodeIfPresent(Float.self, forKey: .sharpness), in: 0...1, default: defaults.sharpness)
         colorRangeOverride = (try? c.decodeIfPresent(ColorRangeOverride.self, forKey: .colorRangeOverride)) ?? defaults.colorRangeOverride
         colorSpaceMode = (try? c.decodeIfPresent(ColorSpaceMode.self, forKey: .colorSpaceMode)) ?? defaults.colorSpaceMode
         compositeFilter = (try? c.decodeIfPresent(CompositeFilterMode.self, forKey: .compositeFilter)) ?? defaults.compositeFilter
@@ -89,6 +101,7 @@ public struct DisplaySettings: Equatable, Codable, Sendable {
         try c.encode(overscanY, forKey: .overscanY)
         try c.encode(deinterlaceMode, forKey: .deinterlaceMode)
         try c.encode(scalingFilter, forKey: .scalingFilter)
+        try c.encode(sharpness, forKey: .sharpness)
         try c.encode(colorRangeOverride, forKey: .colorRangeOverride)
         try c.encode(colorSpaceMode, forKey: .colorSpaceMode)
         try c.encode(compositeFilter, forKey: .compositeFilter)
@@ -117,6 +130,8 @@ public final class SettingsModel {
     public var alwaysOnTop: Bool
 
     @ObservationIgnored private var saveTask: Task<Void, Never>?
+    @ObservationIgnored public var onPersistenceError: ((String) -> Void)?
+    @ObservationIgnored private var hasReportedSaveFailure = false
 
     public init(preferences: AppPreferences) {
         display = preferences.display
@@ -150,13 +165,19 @@ public final class SettingsModel {
         saveTask = Task { @MainActor in
             try? await Task.sleep(for: .milliseconds(180))
             guard !Task.isCancelled else { return }
-            AppPreferencesStore.save(preferences)
+            if !AppPreferencesStore.save(preferences), !hasReportedSaveFailure {
+                hasReportedSaveFailure = true
+                onPersistenceError?("Preferences could not be saved.")
+            }
         }
     }
 
     /// Saves immediately (window close, quit).
     public func saveNow(_ preferences: AppPreferences) {
         saveTask?.cancel()
-        AppPreferencesStore.save(preferences)
+        if !AppPreferencesStore.save(preferences), !hasReportedSaveFailure {
+            hasReportedSaveFailure = true
+            onPersistenceError?("Preferences could not be saved.")
+        }
     }
 }

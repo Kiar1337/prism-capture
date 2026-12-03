@@ -231,22 +231,136 @@ struct DisplayPopoverView: View {
     let suggestedProfileName: String
     let onSaveProfile: (String) -> Void
 
+    private static let defaultPopoverHeight: CGFloat = 440
+    private static let minPopoverHeight: CGFloat = 320
+    private static let heightStorageKey = "prism.displayPopoverHeight"
+
     @Environment(\.colorScheme) private var colorScheme
+    @State private var popoverHeight: CGFloat = {
+        let saved = UserDefaults.standard.double(forKey: DisplayPopoverView.heightStorageKey)
+        return saved >= Double(DisplayPopoverView.minPopoverHeight) ? CGFloat(saved) : DisplayPopoverView.defaultPopoverHeight
+    }()
+    @State private var contentHeight: CGFloat = 0
+    @State private var scrollOffset: CGFloat = 0
+    @State private var isHoveringScrollbar = false
+    @State private var isScrolling = false
+    @State private var scrollHideTask: Task<Void, Never>?
+    @State private var scrollController = PopoverScrollController()
     @State private var showColorSpaceDropdown = false
     @State private var isNamingProfile = false
     @State private var profileName = ""
     @State private var showSavedFeedback = false
 
+    @State private var maxWindowBoundHeight: CGFloat = 680
+
+    private var effectiveViewportHeight: CGFloat {
+        let ceiling = maxAllowedHeight
+        let clamped = min(max(popoverHeight, Self.minPopoverHeight), ceiling)
+        if contentHeight > 1 {
+            return min(clamped, contentHeight)
+        }
+        return clamped
+    }
+
+    private var maxAllowedHeight: CGFloat {
+        let baseLimit = max(maxWindowBoundHeight, Self.minPopoverHeight)
+        if contentHeight > 1 {
+            return min(contentHeight, baseLimit)
+        }
+        return baseLimit
+    }
+
     var body: some View {
-        ViewThatFits(in: .vertical) {
-            contentBody
-            ScrollView(.vertical, showsIndicators: true) {
+        VStack(spacing: 0) {
+            PopoverResizeGrip(
+                currentHeight: effectiveViewportHeight,
+                minHeight: Self.minPopoverHeight,
+                maxHeight: maxAllowedHeight,
+                defaultHeight: Self.defaultPopoverHeight,
+                onWindowLimitChange: { limit in
+                    if abs(limit - maxWindowBoundHeight) > 1 {
+                        maxWindowBoundHeight = limit
+                        if popoverHeight > limit {
+                            popoverHeight = limit
+                        }
+                    }
+                },
+                onResize: { newHeight in
+                    popoverHeight = newHeight
+                },
+                onCommit: { finalHeight in
+                    popoverHeight = finalHeight
+                    UserDefaults.standard.set(Double(finalHeight), forKey: Self.heightStorageKey)
+                }
+            )
+            .frame(height: 16)
+            .help("Drag up or down to resize popover height (double-click to reset)")
+
+            ScrollView(.vertical, showsIndicators: false) {
                 contentBody
+                    .background(
+                        ScrollOverlayObserver(
+                            controller: scrollController,
+                            onScrollChange: { docHeight, viewHeight, offset in
+                                if abs(docHeight - contentHeight) > 0.5 {
+                                    let wasUnmeasured = contentHeight < 1
+                                    contentHeight = docHeight
+                                    if wasUnmeasured && docHeight > viewHeight + 2 {
+                                        revealScrollbarTemporarily()
+                                    }
+                                }
+                                if abs(offset - scrollOffset) > 0.5 {
+                                    scrollOffset = offset
+                                    revealScrollbarTemporarily()
+                                }
+                            },
+                            onHoverEdgeChange: { near in
+                                if near != isHoveringScrollbar {
+                                    withAnimation(.easeInOut(duration: 0.18)) {
+                                        isHoveringScrollbar = near
+                                    }
+                                }
+                            }
+                        )
+                    )
             }
-            .verticalScrollFade(top: 16, bottom: 18)
+            .scrollIndicators(.never)
+            .verticalScrollFade(top: 12, bottom: 16)
+            .frame(height: effectiveViewportHeight)
+            .overlay(alignment: .trailing) {
+                LiquidOverlayScrollbar(
+                    contentHeight: contentHeight,
+                    viewportHeight: effectiveViewportHeight,
+                    scrollOffset: scrollOffset,
+                    isScrolling: isScrolling,
+                    isHovering: isHoveringScrollbar,
+                    controller: scrollController,
+                    onDragEnded: { revealScrollbarTemporarily() }
+                )
+            }
         }
         .frame(minWidth: 345, idealWidth: 365, maxWidth: 385)
-        .frame(maxHeight: 680)
+        .onDisappear {
+            scrollHideTask?.cancel()
+            scrollHideTask = nil
+        }
+    }
+
+    private func revealScrollbarTemporarily() {
+        guard contentHeight > effectiveViewportHeight + 2 else { return }
+        if !isScrolling {
+            withAnimation(.easeOut(duration: 0.14)) {
+                isScrolling = true
+            }
+        }
+        scrollHideTask?.cancel()
+        scrollHideTask = Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(900))
+            guard !Task.isCancelled else { return }
+            withAnimation(.easeInOut(duration: 0.25)) {
+                isScrolling = false
+            }
+        }
     }
 
     private var contentBody: some View {
@@ -398,6 +512,28 @@ struct DisplayPopoverView: View {
                         label: { $0.label }
                     )
                     .help("Bicubic sharpens HD menus, Smooth softens scaled video, Pixel preserves crisp pixel art, and MetalFX uses Apple GPU spatial upscaling (up to 2×) for cleaner edges at higher GPU cost")
+                }
+
+                let isPixelFilter = display.scalingFilter == .pixel
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack {
+                        Text("Sharpness")
+                            .font(.caption)
+                            .foregroundStyle(DesignSurfaceTokens.secondaryText(for: colorScheme))
+                        Spacer()
+                        Text(isPixelFilter ? "Off" : (display.sharpness > 0.005 ? "\(Int((display.sharpness * 100).rounded()))%" : "Off"))
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle((!isPixelFilter && display.sharpness > 0.005) ? .primary : DesignSurfaceTokens.secondaryText(for: colorScheme))
+                            .frame(minWidth: 34, alignment: .trailing)
+                    }
+                    Slider(value: $display.sharpness, in: 0...1)
+                        .frame(maxWidth: .infinity)
+                        .transaction { $0.animation = nil }
+                        .disabled(isPixelFilter)
+                        .opacity(isPixelFilter ? 0.45 : 1.0)
+                        .help(isPixelFilter
+                              ? "Sharpness is disabled in Pixel mode to preserve exact nearest-neighbor pixels"
+                              : "Contrast-adaptive luma sharpening that restores crispness on soft or compressed feeds without edge halos")
                 }
 
                 VStack(alignment: .leading, spacing: 5) {
@@ -588,15 +724,16 @@ struct EffectsPopoverView: View {
     @State private var customAssetError: String?
 
     var body: some View {
-        ViewThatFits(in: .vertical) {
+        AdaptiveScrollContainer(
+            maxHeight: 600,
+            topFade: 16,
+            bottomFade: 18,
+            overflowTopPadding: 0,
+            overflowBottomPadding: 0
+        ) {
             contentBody
-            ScrollView(.vertical, showsIndicators: true) {
-                contentBody
-            }
-            .verticalScrollFade(top: 16, bottom: 18)
         }
         .frame(minWidth: 335, idealWidth: 355, maxWidth: 380)
-        .frame(maxHeight: 600)
     }
 
     private var contentBody: some View {
@@ -1008,6 +1145,7 @@ struct RecordingPopoverView: View {
     @Binding var recordingConfig: RecordingConfig
     @Binding var replayBufferEnabled: Bool
     @Binding var replayBufferSeconds: Int
+    var isReplaySuspendedForMemoryPressure: Bool = false
     let isRecording: Bool
     var isHDRSource: Bool = false
 
@@ -1147,6 +1285,15 @@ struct RecordingPopoverView: View {
                 .help("Continuously buffers rolling hardware-encoded segments with zero preview latency impact so you can clip the last \(replayBufferSeconds)s on demand")
 
                 if replayBufferEnabled {
+                    if isReplaySuspendedForMemoryPressure {
+                        HStack(spacing: 5) {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .font(.caption2)
+                            Text("Paused due to low system memory — resumes automatically")
+                                .font(.caption2)
+                        }
+                        .foregroundStyle(.orange)
+                    }
                     VStack(alignment: .leading, spacing: 5) {
                         Text("Replay Length")
                             .font(.caption)
@@ -1217,5 +1364,184 @@ struct RecordingPopoverView: View {
         }
         .frame(minWidth: 315, idealWidth: 340, maxWidth: 365)
         .padding(16)
+    }
+}
+
+/// Native AppKit top-edge vertical resize grip for popovers. Uses `resetCursorRects()` for
+/// leak-free `resizeUpDown` cursors and tracks `NSEvent.mouseLocation.y` in screen coordinates
+/// so dragging up and down remains rock-solid while the popover resizes underneath.
+private struct PopoverResizeGrip: NSViewRepresentable {
+    let currentHeight: CGFloat
+    let minHeight: CGFloat
+    let maxHeight: CGFloat
+    let defaultHeight: CGFloat
+    let onWindowLimitChange: (CGFloat) -> Void
+    let onResize: (CGFloat) -> Void
+    let onCommit: (CGFloat) -> Void
+
+    func makeNSView(context: Context) -> ResizeGripNSView {
+        let view = ResizeGripNSView()
+        update(view)
+        return view
+    }
+
+    func updateNSView(_ nsView: ResizeGripNSView, context: Context) {
+        update(nsView)
+    }
+
+    private func update(_ view: ResizeGripNSView) {
+        view.currentHeight = currentHeight
+        view.minHeight = minHeight
+        view.maxHeight = maxHeight
+        view.defaultHeight = defaultHeight
+        view.onWindowLimitChange = onWindowLimitChange
+        view.onResize = onResize
+        view.onCommit = onCommit
+    }
+
+    final class ResizeGripNSView: NSView {
+        var currentHeight: CGFloat = 440
+        var minHeight: CGFloat = 320
+        var maxHeight: CGFloat = 800
+        var defaultHeight: CGFloat = 440
+        var onWindowLimitChange: ((CGFloat) -> Void)?
+        var onResize: ((CGFloat) -> Void)?
+        var onCommit: ((CGFloat) -> Void)?
+
+        private var isHovered = false {
+            didSet { needsDisplay = true }
+        }
+        private var trackingArea: NSTrackingArea?
+        private nonisolated(unsafe) var windowObservers: [NSObjectProtocol] = []
+        private var dragStartMouseY: CGFloat?
+        private var dragStartHeight: CGFloat?
+        private var lastAppliedHeight: CGFloat?
+
+        override var isFlipped: Bool { true }
+
+        deinit {
+            for observer in windowObservers {
+                NotificationCenter.default.removeObserver(observer)
+            }
+        }
+
+        private func removeWindowObservers() {
+            for observer in windowObservers {
+                NotificationCenter.default.removeObserver(observer)
+            }
+            windowObservers.removeAll()
+        }
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            removeWindowObservers()
+            if let popoverWindow = window {
+                let nc = NotificationCenter.default
+                windowObservers.append(nc.addObserver(
+                    forName: NSWindow.didChangeScreenNotification,
+                    object: popoverWindow,
+                    queue: .main
+                ) { [weak self] _ in
+                    MainActor.assumeIsolated {
+                        self?.reportAvailableWindowHeight()
+                    }
+                })
+                if let parentWindow = popoverWindow.parent {
+                    windowObservers.append(nc.addObserver(
+                        forName: NSWindow.didResizeNotification,
+                        object: parentWindow,
+                        queue: .main
+                    ) { [weak self] _ in
+                        MainActor.assumeIsolated {
+                            self?.reportAvailableWindowHeight()
+                        }
+                    })
+                }
+                reportAvailableWindowHeight()
+            }
+        }
+
+        func reportAvailableWindowHeight() {
+            guard let popoverWindow = window else { return }
+            let screenTop = (popoverWindow.screen ?? NSScreen.main)?.visibleFrame.maxY ?? 1000
+            let parentTop = popoverWindow.parent?.frame.maxY ?? screenTop
+            // Keep the popover strictly inside the parent window & screen above the bottom control bar
+            // so NSPopover never flips sideways out of the frame.
+            let upperCeiling = min(parentTop - 44, screenTop - 24)
+            let available = max(upperCeiling - popoverWindow.frame.minY - 32, minHeight)
+            DispatchQueue.main.async { [weak self] in
+                self?.onWindowLimitChange?(available)
+            }
+        }
+
+        override func updateTrackingAreas() {
+            super.updateTrackingAreas()
+            if let existing = trackingArea {
+                removeTrackingArea(existing)
+            }
+            let area = NSTrackingArea(
+                rect: bounds,
+                options: [.mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect],
+                owner: self,
+                userInfo: nil
+            )
+            addTrackingArea(area)
+            trackingArea = area
+        }
+
+        override func resetCursorRects() {
+            addCursorRect(bounds, cursor: .resizeUpDown)
+        }
+
+        override func mouseEntered(with event: NSEvent) {
+            isHovered = true
+        }
+
+        override func mouseExited(with event: NSEvent) {
+            isHovered = false
+        }
+
+        override func draw(_ dirtyRect: NSRect) {
+            let pillWidth: CGFloat = 38
+            let pillHeight: CGFloat = 4
+            let pillRect = NSRect(
+                x: (bounds.width - pillWidth) * 0.5,
+                y: (bounds.height - pillHeight) * 0.5 + 1,
+                width: pillWidth,
+                height: pillHeight
+            )
+            let path = NSBezierPath(roundedRect: pillRect, xRadius: pillHeight * 0.5, yRadius: pillHeight * 0.5)
+            NSColor.secondaryLabelColor.withAlphaComponent(isHovered ? 0.65 : 0.30).setFill()
+            path.fill()
+        }
+
+        override func mouseDown(with event: NSEvent) {
+            reportAvailableWindowHeight()
+            if event.clickCount == 2 {
+                let reset = min(max(defaultHeight, minHeight), maxHeight)
+                onCommit?(reset)
+                return
+            }
+            dragStartMouseY = NSEvent.mouseLocation.y
+            dragStartHeight = currentHeight
+            lastAppliedHeight = currentHeight
+        }
+
+        override func mouseDragged(with event: NSEvent) {
+            guard let startY = dragStartMouseY, let startH = dragStartHeight else { return }
+            let deltaY = NSEvent.mouseLocation.y - startY
+            let clamped = min(max(startH + deltaY, minHeight), maxHeight)
+            lastAppliedHeight = clamped
+            onResize?(clamped)
+        }
+
+        override func mouseUp(with event: NSEvent) {
+            if let finalHeight = lastAppliedHeight {
+                onCommit?(finalHeight)
+            }
+            dragStartMouseY = nil
+            dragStartHeight = nil
+            lastAppliedHeight = nil
+        }
     }
 }

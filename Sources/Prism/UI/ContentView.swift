@@ -373,7 +373,18 @@ struct ContentView: View {
         .onChange(of: currentPreferences) { _, updated in
             settings.scheduleSave(updated)
         }
+        .onChange(of: settings.showHUD) { _, _ in
+            engine.collectAudioDiagnostics = settings.showHUD && settings.showDebugHUD
+        }
+        .onChange(of: settings.showDebugHUD) { _, _ in
+            engine.collectAudioDiagnostics = settings.showHUD && settings.showDebugHUD
+        }
         .task {
+            let engineRef = engine
+            profileStore.onPersistenceError = { [weak engineRef] message in
+                engineRef?.postNotice(message, source: .system, severity: .warning)
+            }
+            engine.collectAudioDiagnostics = settings.showHUD && settings.showDebugHUD
             engine.recordingConfig.colorSpaceMode = settings.display.colorSpaceMode
             reloadCustomEffectAssets()
             await engine.start()
@@ -924,6 +935,25 @@ private struct LatencyHUDView: View {
                             title: "Frames",
                             value: "\(s.totalFrames)",
                             valueColor: .white.opacity(0.75)
+                        )
+                    }
+
+                    let audioDiag = engine.audioDiagnostics
+                    HStack(spacing: 10) {
+                        metricLabel(
+                            title: "Audio Miss",
+                            value: "\(audioDiag.trylockMisses)",
+                            valueColor: audioDiag.trylockMisses > 0 ? .orange : .white.opacity(0.82)
+                        )
+                        metricLabel(
+                            title: "Underrun",
+                            value: "\(audioDiag.underruns)",
+                            valueColor: audioDiag.underruns > 0 ? .orange : .white.opacity(0.82)
+                        )
+                        metricLabel(
+                            title: "Drift Drop",
+                            value: "\(audioDiag.driftDrops)",
+                            valueColor: .white.opacity(0.82)
                         )
                     }
                 }

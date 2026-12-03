@@ -67,6 +67,7 @@ public struct SavedCaptureProfile: Identifiable, Codable, Equatable, Sendable {
         overscanY: Float = 0,
         deinterlaceMode: DeinterlaceMode,
         scalingFilter: ScalingFilter,
+        sharpness: Float = 0,
         colorRangeOverride: ColorRangeOverride,
         colorSpaceMode: ColorSpaceMode = .auto,
         compositeFilter: CompositeFilterMode = .off,
@@ -83,6 +84,7 @@ public struct SavedCaptureProfile: Identifiable, Codable, Equatable, Sendable {
                 scalingMode: scalingMode, aspectRatioOverride: aspectRatioOverride,
                 overscanX: overscanX, overscanY: overscanY,
                 deinterlaceMode: deinterlaceMode, scalingFilter: scalingFilter,
+                sharpness: sharpness,
                 colorRangeOverride: colorRangeOverride, colorSpaceMode: colorSpaceMode,
                 compositeFilter: compositeFilter, effects: effectSettings, vsyncEnabled: vsyncEnabled
             ),
@@ -107,9 +109,10 @@ public struct SavedCaptureProfile: Identifiable, Codable, Equatable, Sendable {
         formatSummary = (try? container.decodeIfPresent(String.self, forKey: .formatSummary)) ?? "Default"
         audioDeviceID = (try? container.decodeIfPresent(String.self, forKey: .audioDeviceID))
         audioOutputDeviceID = (try? container.decodeIfPresent(String.self, forKey: .audioOutputDeviceID))
-        volume = (try? container.decodeIfPresent(Float.self, forKey: .volume)) ?? 1.0
+        volume = DisplaySettings.finiteClamped(try? container.decodeIfPresent(Float.self, forKey: .volume), in: 0...2, default: 1.0)
         isMuted = (try? container.decodeIfPresent(Bool.self, forKey: .isMuted)) ?? false
-        audioDelayMs = (try? container.decodeIfPresent(Int.self, forKey: .audioDelayMs)) ?? 0
+        let decodedDelay = (try? container.decodeIfPresent(Int.self, forKey: .audioDelayMs)) ?? 0
+        audioDelayMs = min(max(decodedDelay, 0), 250)
         display = (try? DisplaySettings(from: decoder)) ?? DisplaySettings()
         createdAt = (try? container.decodeIfPresent(Date.self, forKey: .createdAt)) ?? Date(timeIntervalSince1970: 0)
     }
@@ -140,6 +143,9 @@ public struct SavedCaptureProfile: Identifiable, Codable, Equatable, Sendable {
             tags.append(String(format: "Overscan %.1f×%.1f%%", display.overscanX * 100, display.overscanY * 100))
         }
         tags.append(display.scalingFilter.label)
+        if display.sharpness > 0.005 {
+            tags.append(String(format: "Sharp %.0f%%", display.sharpness * 100))
+        }
         if display.colorRangeOverride != .auto {
             tags.append(display.colorRangeOverride.label)
         }
@@ -195,6 +201,8 @@ public final class CaptureProfileStore {
     /// Set when the presets file exists but couldn't be read or moved aside; saving then never
     /// overwrites it, so a temporary read failure can't wipe the user's presets.
     private var storageWriteBlocked = false
+    @ObservationIgnored public var onPersistenceError: ((String) -> Void)?
+    @ObservationIgnored private var hasReportedWriteBlocked = false
 
     public private(set) var profiles: [SavedCaptureProfile] = []
     /// Stored entries this version can't read (corrupt, or written by a newer version). They are kept
@@ -411,21 +419,38 @@ public final class CaptureProfileStore {
     }
 
     private func persist() {
-        guard let encoded = try? JSONEncoder().encode(profiles) else { return }
+        guard let encoded = try? JSONEncoder().encode(profiles) else {
+            onPersistenceError?("Capture presets could not be encoded for saving.")
+            return
+        }
 
         if let storageURL {
-            guard !storageWriteBlocked else { return }
-            guard let readable = (try? JSONSerialization.jsonObject(with: encoded)) as? [Any] else { return }
+            if storageWriteBlocked {
+                if !hasReportedWriteBlocked {
+                    hasReportedWriteBlocked = true
+                    onPersistenceError?("Presets file could not be read or backed up safely; changes will not overwrite it right now.")
+                }
+                return
+            }
+            guard let readable = (try? JSONSerialization.jsonObject(with: encoded)) as? [Any] else {
+                onPersistenceError?("Capture presets could not be serialized for saving.")
+                return
+            }
             let envelope: [String: Any] = [
                 "schemaVersion": Self.currentSchemaVersion,
                 "profiles": readable + unreadableEntries
             ]
             guard let fileData = try? JSONSerialization.data(withJSONObject: envelope, options: [.prettyPrinted, .sortedKeys]) else {
+                onPersistenceError?("Capture presets could not be serialized for saving.")
                 return
             }
             let dir = storageURL.deletingLastPathComponent()
-            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-            try? fileData.write(to: storageURL, options: .atomic)
+            do {
+                try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+                try fileData.write(to: storageURL, options: .atomic)
+            } catch {
+                onPersistenceError?("Could not save capture presets: \(error.localizedDescription)")
+            }
             return
         }
 

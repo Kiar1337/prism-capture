@@ -48,9 +48,10 @@ public struct AppPreferences: Equatable, Codable, Sendable {
         alwaysOnTop = (try? container.decodeIfPresent(Bool.self, forKey: .alwaysOnTop)) ?? false
         preventDisplaySleep = (try? container.decodeIfPresent(Bool.self, forKey: .preventDisplaySleep)) ?? true
         autoBandwidthAdaptation = (try? container.decodeIfPresent(Bool.self, forKey: .autoBandwidthAdaptation)) ?? true
-        volume = (try? container.decodeIfPresent(Float.self, forKey: .volume)) ?? 1.0
+        volume = DisplaySettings.finiteClamped(try? container.decodeIfPresent(Float.self, forKey: .volume), in: 0...2, default: 1.0)
         isMuted = (try? container.decodeIfPresent(Bool.self, forKey: .isMuted)) ?? false
-        audioDelayMs = (try? container.decodeIfPresent(Int.self, forKey: .audioDelayMs)) ?? 0
+        let decodedDelay = (try? container.decodeIfPresent(Int.self, forKey: .audioDelayMs)) ?? 0
+        audioDelayMs = min(max(decodedDelay, 0), 250)
         selectedOutputDeviceID = (try? container.decodeIfPresent(String.self, forKey: .selectedOutputDeviceID))
         display = (try? DisplaySettings(from: decoder)) ?? DisplaySettings()
         recordingConfig = (try? container.decodeIfPresent(RecordingConfig.self, forKey: .recordingConfig)) ?? RecordingConfig()
@@ -95,8 +96,10 @@ public enum AppPreferencesStore {
         return decoded
     }
 
-    public static func save(_ preferences: AppPreferences, to defaults: UserDefaults = .standard) {
-        guard let data = try? JSONEncoder().encode(preferences) else { return }
+    @discardableResult
+    public static func save(_ preferences: AppPreferences, to defaults: UserDefaults = .standard) -> Bool {
+        guard let data = try? JSONEncoder().encode(preferences) else { return false }
         defaults.set(data, forKey: storageKey)
+        return true
     }
 }

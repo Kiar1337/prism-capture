@@ -219,6 +219,7 @@ struct ControlBarView: View {
                             recordingConfig: $engine.recordingConfig,
                             replayBufferEnabled: $engine.replayBufferEnabled,
                             replayBufferSeconds: $engine.replayBufferSeconds,
+                            isReplaySuspendedForMemoryPressure: engine.isReplaySuspendedForMemoryPressure,
                             isRecording: engine.isRecording,
                             isHDRSource: engine.isHDRSignalDetected || engine.recordingConfig.colorSpaceMode.isHDR
                         )
@@ -407,7 +408,9 @@ private struct SourcePopoverButton: View, Equatable {
                                 .buttonStyle(.plain)
                             }
                         }
+                        .padding(.trailing, 14)
                     }
+                    .padding(.trailing, -14)
                 }
             }
             .frame(minWidth: 270, idealWidth: 290, maxWidth: 315)
