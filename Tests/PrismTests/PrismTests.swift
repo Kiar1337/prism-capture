@@ -3200,4 +3200,365 @@ struct PrismTests {
         engine.autoBandwidthAdaptation = true
         #expect(engine.autoBandwidthAdaptation == true)
     }
+
+    @Test("Bicubic chroma upsampling and contrast-adaptive sharpness persist and render cleanly")
+    func sharpnessAndBicubicChroma() throws {
+        // 1. DisplaySettings round-trip & clamping
+        let settings = DisplaySettings(
+            scalingFilter: .bicubic,
+            sharpness: 0.65
+        )
+        let data = try JSONEncoder().encode(settings)
+        let decoded = try JSONDecoder().decode(DisplaySettings.self, from: data)
+        #expect(abs(decoded.sharpness - 0.65) < 0.0001)
+
+        let clampedJSON = Data(#"{"sharpness": 3.5}"#.utf8)
+        let clamped = try JSONDecoder().decode(DisplaySettings.self, from: clampedJSON)
+        #expect(clamped.sharpness == 1.0)
+
+        // 2. MetalRenderer renders NV12 (Bicubic chroma + Sharpness) and BGRA (Sharpness)
+        let renderer = try #require(MetalRenderer())
+        let attrs: [String: Any] = [kCVPixelBufferIOSurfacePropertiesKey as String: [:]]
+
+        var nv12Buf: CVPixelBuffer?
+        #expect(CVPixelBufferCreate(
+            kCFAllocatorDefault, 160, 120,
+            kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+            attrs as CFDictionary, &nv12Buf
+        ) == kCVReturnSuccess)
+        let nv12 = try #require(nv12Buf)
+        CVPixelBufferLockBaseAddress(nv12, [])
+        if let yBase = CVPixelBufferGetBaseAddressOfPlane(nv12, 0),
+           let uvBase = CVPixelBufferGetBaseAddressOfPlane(nv12, 1) {
+            let yStride = CVPixelBufferGetBytesPerRowOfPlane(nv12, 0)
+            let uvStride = CVPixelBufferGetBytesPerRowOfPlane(nv12, 1)
+            for row in 0..<120 {
+                let yPtr = yBase.advanced(by: row * yStride).assumingMemoryBound(to: UInt8.self)
+                for col in 0..<160 {
+                    yPtr[col] = (col + row < 140) ? 200 : 40
+                }
+            }
+            for row in 0..<60 {
+                let uvPtr = uvBase.advanced(by: row * uvStride).assumingMemoryBound(to: UInt8.self)
+                for col in 0..<80 {
+                    uvPtr[col * 2] = 90
+                    uvPtr[col * 2 + 1] = (col < 40) ? 220 : 60
+                }
+            }
+        }
+        CVPixelBufferUnlockBaseAddress(nv12, [])
+
+        var bgraBuf: CVPixelBuffer?
+        #expect(CVPixelBufferCreate(
+            kCFAllocatorDefault, 160, 120,
+            kCVPixelFormatType_32BGRA,
+            attrs as CFDictionary, &bgraBuf
+        ) == kCVReturnSuccess)
+        let bgra = try #require(bgraBuf)
+        CVPixelBufferLockBaseAddress(bgra, [])
+        if let base = CVPixelBufferGetBaseAddress(bgra) {
+            let stride = CVPixelBufferGetBytesPerRow(bgra)
+            for row in 0..<120 {
+                let ptr = base.advanced(by: row * stride).assumingMemoryBound(to: UInt8.self)
+                for col in 0..<160 {
+                    let bright: UInt8 = (col > row) ? 240 : 20
+                    ptr[col * 4] = bright
+                    ptr[col * 4 + 1] = bright / 2
+                    ptr[col * 4 + 2] = 255 - bright / 2
+                    ptr[col * 4 + 3] = 255
+                }
+            }
+        }
+        CVPixelBufferUnlockBaseAddress(bgra, [])
+
+        var outBuf: CVPixelBuffer?
+        #expect(CVPixelBufferCreate(
+            kCFAllocatorDefault, 320, 240,
+            kCVPixelFormatType_32BGRA,
+            attrs as CFDictionary, &outBuf
+        ) == kCVReturnSuccess)
+        let dst = try #require(outBuf)
+
+        func readBGRA(_ pb: CVPixelBuffer) -> [UInt8] {
+            CVPixelBufferLockBaseAddress(pb, .readOnly)
+            defer { CVPixelBufferUnlockBaseAddress(pb, .readOnly) }
+            let w = CVPixelBufferGetWidth(pb)
+            let h = CVPixelBufferGetHeight(pb)
+            let stride = CVPixelBufferGetBytesPerRow(pb)
+            guard let base = CVPixelBufferGetBaseAddress(pb) else { return [] }
+            var out = [UInt8](repeating: 0, count: w * h * 4)
+            for row in 0..<h {
+                let src = base.advanced(by: row * stride).assumingMemoryBound(to: UInt8.self)
+                _ = out.withUnsafeMutableBufferPointer { dstPtr in
+                    memcpy(dstPtr.baseAddress!.advanced(by: row * w * 4), src, w * 4)
+                }
+            }
+            return out
+        }
+
+        // Compare sharpness 0 vs 0.75 on NV12: edge changes, flat regions unchanged, no halo beyond ±0.04.
+        renderer.apply(DisplaySettings(scalingFilter: .bicubic, sharpness: 0.0), edrHeadroom: 1.0)
+        #expect(renderer.renderOffscreenPixelBuffer(source: nv12, destination: dst))
+        let nv12BasePixels = readBGRA(dst)
+
+        renderer.apply(DisplaySettings(scalingFilter: .bicubic, sharpness: 0.75), edrHeadroom: 1.0)
+        #expect(renderer.renderOffscreenPixelBuffer(source: nv12, destination: dst))
+        let nv12SharpPixels = readBGRA(dst)
+
+        var edgeDiffCount = 0
+        for row in 20..<220 {
+            for col in 20..<300 {
+                let idx = (row * 320 + col) * 4
+                let dR = abs(Int(nv12SharpPixels[idx + 2]) - Int(nv12BasePixels[idx + 2]))
+                if abs(col - row) <= 8 && dR >= 3 {
+                    edgeDiffCount += 1
+                }
+            }
+        }
+        #expect(edgeDiffCount >= 10)
+
+        // Flat regions far from the diagonal edge and chroma split should be unchanged (within ±2/255).
+        for (row, col) in [(20, 280), (220, 20)] {
+            let idx = (row * 320 + col) * 4
+            for ch in 0..<3 {
+                #expect(abs(Int(nv12SharpPixels[idx + ch]) - Int(nv12BasePixels[idx + ch])) <= 2)
+            }
+        }
+
+        // BGRA sharpness 0 vs 0.60: edge changes, flat regions unchanged, and no channel halos beyond ±0.04 (+GPU tol).
+        renderer.apply(DisplaySettings(scalingFilter: .bicubic, sharpness: 0.0), edrHeadroom: 1.0)
+        #expect(renderer.renderOffscreenPixelBuffer(source: bgra, destination: dst))
+        let bgraBasePixels = readBGRA(dst)
+
+        renderer.apply(DisplaySettings(scalingFilter: .bicubic, sharpness: 0.60), edrHeadroom: 1.0)
+        #expect(renderer.renderOffscreenPixelBuffer(source: bgra, destination: dst))
+        let bgraSharpPixels = readBGRA(dst)
+
+        var bgraEdgeDiff = 0
+        for row in 20..<220 {
+            for col in 20..<300 {
+                let idx = (row * 320 + col) * 4
+                let dB = abs(Int(bgraSharpPixels[idx]) - Int(bgraBasePixels[idx]))
+                if abs(col - row) <= 8 && dB >= 3 {
+                    bgraEdgeDiff += 1
+                }
+            }
+        }
+        #expect(bgraEdgeDiff > 50)
+        for (row, col) in [(20, 280), (220, 20)] {
+            let idx = (row * 320 + col) * 4
+            for ch in 0..<3 {
+                #expect(abs(Int(bgraSharpPixels[idx + ch]) - Int(bgraBasePixels[idx + ch])) <= 2)
+            }
+        }
+        // Check halo bound along the diagonal edge: sharpened value stays within 3x3 base neighbor min/max ± (0.04 * 255 + 4).
+        let haloAllowance = Int((0.04 * 255.0).rounded()) + 4
+        for row in 40..<200 {
+            let col = row
+            var chMin = [255, 255, 255]
+            var chMax = [0, 0, 0]
+            for dr in -2...2 {
+                for dc in -2...2 {
+                    let nIdx = ((row + dr) * 320 + (col + dc)) * 4
+                    for ch in 0..<3 {
+                        chMin[ch] = min(chMin[ch], Int(bgraBasePixels[nIdx + ch]))
+                        chMax[ch] = max(chMax[ch], Int(bgraBasePixels[nIdx + ch]))
+                    }
+                }
+            }
+            let cIdx = (row * 320 + col) * 4
+            for ch in 0..<3 {
+                let v = Int(bgraSharpPixels[cIdx + ch])
+                #expect(v >= max(0, chMin[ch] - haloAllowance))
+                #expect(v <= min(255, chMax[ch] + haloAllowance))
+            }
+        }
+    }
+
+    @Test("Stage A NV12 chroma matches direct Pixel path when Pixel filter + Blend deinterlace is active")
+    func stageANV12PixelChromaParity() throws {
+        guard let renderer = MetalRenderer() else { return }
+
+        let attrs: [String: Any] = [kCVPixelBufferMetalCompatibilityKey as String: true]
+        var nv12Buf: CVPixelBuffer?
+        #expect(CVPixelBufferCreate(
+            kCFAllocatorDefault, 160, 120,
+            kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+            attrs as CFDictionary, &nv12Buf
+        ) == kCVReturnSuccess)
+        let nv12 = try #require(nv12Buf)
+        CVPixelBufferLockBaseAddress(nv12, [])
+        if let yBase = CVPixelBufferGetBaseAddressOfPlane(nv12, 0),
+           let uvBase = CVPixelBufferGetBaseAddressOfPlane(nv12, 1) {
+            let yStride = CVPixelBufferGetBytesPerRowOfPlane(nv12, 0)
+            let uvStride = CVPixelBufferGetBytesPerRowOfPlane(nv12, 1)
+            for row in 0..<120 {
+                let yPtr = yBase.advanced(by: row * yStride).assumingMemoryBound(to: UInt8.self)
+                for col in 0..<160 {
+                    yPtr[col] = 160
+                }
+            }
+            for row in 0..<60 {
+                let uvPtr = uvBase.advanced(by: row * uvStride).assumingMemoryBound(to: UInt8.self)
+                for col in 0..<80 {
+                    // Alternating vertical chroma stripes (identical across rows so Blend deinterlace is a no-op).
+                    let stripe = (col / 2) % 2 == 0
+                    uvPtr[col * 2] = stripe ? 60 : 210
+                    uvPtr[col * 2 + 1] = stripe ? 210 : 60
+                }
+            }
+        }
+        CVPixelBufferUnlockBaseAddress(nv12, [])
+
+        var outBuf: CVPixelBuffer?
+        #expect(CVPixelBufferCreate(
+            kCFAllocatorDefault, 160, 120,
+            kCVPixelFormatType_32BGRA,
+            attrs as CFDictionary, &outBuf
+        ) == kCVReturnSuccess)
+        let dst = try #require(outBuf)
+
+        func readBGRA(_ pb: CVPixelBuffer) -> [UInt8] {
+            CVPixelBufferLockBaseAddress(pb, .readOnly)
+            defer { CVPixelBufferUnlockBaseAddress(pb, .readOnly) }
+            let w = CVPixelBufferGetWidth(pb)
+            let h = CVPixelBufferGetHeight(pb)
+            let stride = CVPixelBufferGetBytesPerRow(pb)
+            guard let base = CVPixelBufferGetBaseAddress(pb) else { return [] }
+            var out = [UInt8](repeating: 0, count: w * h * 4)
+            for row in 0..<h {
+                let src = base.advanced(by: row * stride).assumingMemoryBound(to: UInt8.self)
+                _ = out.withUnsafeMutableBufferPointer { dstPtr in
+                    memcpy(dstPtr.baseAddress!.advanced(by: row * w * 4), src, w * 4)
+                }
+            }
+            return out
+        }
+
+        renderer.apply(DisplaySettings(deinterlaceMode: .off, scalingFilter: .pixel), edrHeadroom: 1.0)
+        #expect(renderer.renderOffscreenPixelBuffer(source: nv12, destination: dst))
+        let directPixels = readBGRA(dst)
+
+        renderer.apply(DisplaySettings(deinterlaceMode: .blend, scalingFilter: .pixel), edrHeadroom: 1.0)
+        #expect(renderer.renderOffscreenPixelBuffer(source: nv12, destination: dst))
+        let stageAPixels = readBGRA(dst)
+
+        var maxDiff = 0
+        for i in 0..<directPixels.count {
+            maxDiff = max(maxDiff, abs(Int(directPixels[i]) - Int(stageAPixels[i])))
+        }
+        #expect(maxDiff <= 1)
+    }
+
+    @Test("Persisted JSON floats and ints are clamped and normalized on decode")
+    func persistedSettingsClampOutOfRangeValues() throws {
+        let json = """
+        {
+            "overscanX": 9.0,
+            "overscanY": -2.0,
+            "sharpness": 5.0,
+            "volume": 9.0,
+            "audioDelayMs": 999,
+            "effectSettings": {
+                "scanlineIntensity": 40.0,
+                "pictureGamma": -1.0,
+                "pictureBrightness": 5.0,
+                "pictureContrast": 0.1,
+                "pictureSaturation": 10.0,
+                "rotationQuarterTurns": 5
+            }
+        }
+        """.data(using: .utf8)!
+
+        let prefs = try JSONDecoder().decode(AppPreferences.self, from: json)
+        #expect(prefs.display.overscanX == 0.15)
+        #expect(prefs.display.overscanY == 0.0)
+        #expect(prefs.display.sharpness == 1.0)
+        #expect(prefs.volume == 2.0)
+        #expect(prefs.audioDelayMs == 250)
+        #expect(prefs.display.effects.scanlineIntensity == 1.0)
+        #expect(prefs.display.effects.pictureGamma == 0.6)
+        #expect(prefs.display.effects.pictureBrightness == 0.5)
+        #expect(prefs.display.effects.pictureContrast == 0.5)
+        #expect(prefs.display.effects.pictureSaturation == 2.0)
+        #expect(prefs.display.effects.rotationQuarterTurns == 1)
+    }
+
+    @Test("Replay stale directory sweep removes dead old sessions and preserves live or recent ones")
+    func replayStaleDirectorySweep() throws {
+        let fm = FileManager.default
+        let tmpRoot = fm.temporaryDirectory.appendingPathComponent("PrismSweepTest-\(UUID().uuidString)", isDirectory: true)
+        let replayRoot = tmpRoot.appendingPathComponent("PrismReplay", isDirectory: true)
+        defer { try? fm.removeItem(at: tmpRoot) }
+
+        let deadOldDir = replayRoot.appendingPathComponent("dead-old", isDirectory: true)
+        let aliveOldDir = replayRoot.appendingPathComponent("alive-old", isDirectory: true)
+        let recentDir = replayRoot.appendingPathComponent("recent", isDirectory: true)
+        let oldExportDir = tmpRoot.appendingPathComponent("PrismReplayExport-old", isDirectory: true)
+
+        for dir in [deadOldDir, aliveOldDir, recentDir, oldExportDir] {
+            try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        }
+        // Write our own PID to aliveOldDir so liveness check keeps it even when aged.
+        try "\(ProcessInfo.processInfo.processIdentifier)".write(
+            to: aliveOldDir.appendingPathComponent("owner.pid"),
+            atomically: true,
+            encoding: .utf8
+        )
+        let twoHoursAgo = Date().addingTimeInterval(-7200)
+        for dir in [deadOldDir, aliveOldDir, oldExportDir] {
+            try fm.setAttributes([.modificationDate: twoHoursAgo], ofItemAtPath: dir.path)
+            if let children = try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil) {
+                for child in children {
+                    try fm.setAttributes([.modificationDate: twoHoursAgo], ofItemAtPath: child.path)
+                }
+            }
+        }
+
+        ReplayBufferManager.sweepStaleReplayDirectories(
+            excluding: nil,
+            maxAgeSeconds: 3600,
+            baseDirectory: tmpRoot
+        )
+
+        #expect(!fm.fileExists(atPath: deadOldDir.path))
+        #expect(!fm.fileExists(atPath: oldExportDir.path))
+        #expect(fm.fileExists(atPath: aliveOldDir.path))
+        #expect(fm.fileExists(atPath: recentDir.path))
+    }
+
+    @Test("Critical memory pressure suspends Instant Replay for session and auto-resumes after stable normal pressure")
+    @MainActor
+    func criticalMemoryPressureSuspendsAndResumesInstantReplay() async {
+        let engine = CaptureEngine()
+        engine.replayBufferEnabled = false
+        engine.handleMemoryPressureEvent(.critical)
+        #expect(!engine.isReplaySuspendedForMemoryPressure)
+        #expect(engine.notices.isEmpty)
+
+        // Critical pressure suspends replay without overwriting the saved preference.
+        engine.replayBufferEnabled = true
+        engine.handleMemoryPressureEvent(.critical)
+        #expect(engine.replayBufferEnabled)
+        #expect(engine.isReplaySuspendedForMemoryPressure)
+        #expect(engine.notices.contains { $0.source == .replay && $0.severity == .warning && $0.message.localizedCaseInsensitiveContains("memory pressure") })
+
+        // Pressing Save Instant Replay while paused posts an explanatory notice instead of doing nothing silently.
+        engine.clearNotices(for: .replay)
+        engine.saveInstantReplay()
+        #expect(engine.notices.contains { $0.source == .replay && $0.severity == .warning && $0.message.localizedCaseInsensitiveContains("paused") })
+
+        // A warning event during the normal recovery window cancels auto-resume.
+        engine.handleMemoryPressureEvent(.normal, recoveryDelay: .milliseconds(80))
+        engine.handleMemoryPressureEvent(.warning)
+        try? await Task.sleep(for: .milliseconds(120))
+        #expect(engine.isReplaySuspendedForMemoryPressure)
+
+        // Sustained normal pressure resumes Instant Replay and posts an info notice.
+        engine.handleMemoryPressureEvent(.normal, recoveryDelay: .milliseconds(40))
+        try? await Task.sleep(for: .milliseconds(100))
+        #expect(!engine.isReplaySuspendedForMemoryPressure)
+        #expect(engine.replayBufferEnabled)
+        #expect(engine.notices.contains { $0.source == .replay && $0.severity == .info && $0.message.localizedCaseInsensitiveContains("resumed") })
+    }
 }

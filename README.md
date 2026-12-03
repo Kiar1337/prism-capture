@@ -47,6 +47,11 @@ open Package.swift
 ```
 
 > **Note:** macOS treats UVC capture cards as camera and microphone devices. Grant **Camera** and **Microphone** access when prompted (or in *System Settings → Privacy & Security*).
+>
+> **Downloaded release builds:** Release archives are currently ad-hoc signed rather than notarized with an Apple Developer ID. If macOS reports that Prism.app is damaged or from an unidentified developer, clear the quarantine attribute before opening:
+> ```bash
+> xattr -dr com.apple.quarantine /Applications/Prism.app
+> ```
 
 ## Documentation
 

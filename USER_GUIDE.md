@@ -20,7 +20,7 @@ Prism Capture works with standard macOS UVC / UAC USB-C capture cards, Continuit
 ## Chapter 2: Saved Configurations (Presets)
 
 - **Saving a Preset:** While capturing, open **Display** in the floating control bar and click **Save Configuration…**. Name your preset (for example, `Console 1080p60` or `Retro 480i`) and press Return or click **Save**.
-- **What Is Saved:** Video device, resolution, frame rate, pixel format, audio input/output routing, mute state, monitoring gain, Audio Sync Delay, aspect ratio, Anamorphic mode, X/Y Overscan Trim, scaling mode, scaling filter, Composite Sharpness, color range, color space/HDR, deinterlacing mode, GPU effects (including custom `.cube` LUT and `.metal` shader references), and VSync state.
+- **What Is Saved:** Video device, resolution, frame rate, pixel format, audio input/output routing, mute state, monitoring gain, Audio Sync Delay, aspect ratio, Anamorphic mode, X/Y Overscan Trim, scaling mode, scaling filter, Sharpness, Composite Sharpness, color range, color space/HDR, deinterlacing mode, GPU effects (including custom `.cube` LUT and `.metal` shader references), and VSync state.
 - **Managing & Launching Presets:** Switch to **Presets** on the Home screen to search by name, device, format, or effect tags, filter between *All* and *Ready* (connected) presets, launch, rename, or delete.
 - **Automatic USB Port Matching:** Moving a capture card to a different USB-C port automatically rematches it by device name, USB vendor/product ID, and nearest USB port branch — even when multiple identical cards are plugged in. Presets are stored atomically in `~/Library/Application Support/Prism Capture/profiles.json`.
 
@@ -34,7 +34,8 @@ Open **Display** in the floating control bar:
 - **Anamorphic 4:3 → 16:9 (`0 frames`):** Crops baked-in 4:3-in-16:9 pillarbox bars, auto-scans for black overscan borders, and stretches the active image cleanly to 16:9 across live preview, screenshots, and processed recordings.
 - **Overscan Trim X / Y (`0 frames`):** Independent horizontal and vertical edge trim (`0.0%–15.0%`, off by default). Click **Auto** to measure black borders from the live feed, or adjust in `0.1%` steps. Scaling taps stay clamped inside the crop so black bars never bleed into edges.
 - **Scaling (`⌥⌘F`):** `Fit` (full image visible), `Fill` (edge-to-edge zoom), or `Integer` (exact `1×`/`2×`/`3×` pixel multiples for crisp retro pixel art).
-- **Filter (`0 frames`):** `Bicubic` (4×4 Catmull-Rom for sharp HD scaling), `Smooth` (bilinear), `Pixel` (nearest-neighbor for pixel art), or `MetalFX` (Apple GPU 2× spatial upscaling on supported Macs).
+- **Filter (`0 frames`):** `Bicubic` (4×4 Catmull-Rom luma & chroma upsampling for sharp HD scaling and clean colored text/UI edges), `Smooth` (bilinear), `Pixel` (nearest-neighbor for pixel art), or `MetalFX` (Apple GPU 2× spatial upscaling on supported Macs).
+- **Sharpness (`0 frames`):** `Off` or `1%–100%` contrast-adaptive luma sharpening that restores crispness on soft or compressed feeds without edge halos.
 - **Composite Sharpness (`0 frames`):** `Off`, `Mild`, or `Strong` clamped luma unsharp mask for soft composite and S-Video feeds without edge ringing.
 - **Deinterlacing (`0 frames`):** `Off`, `Blend` (3-tap vertical), or `Bob` (field line-doubling) for `480i` and `1080i` sources.
 - **Color Range (`0 frames`):** `Auto`, `Limited (16–235)`, or `Full (0–255)`.
