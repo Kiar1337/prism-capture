@@ -95,10 +95,24 @@ public final class CaptureEngine {
     public var replayBufferEnabled = false {
         didSet {
             if replayBufferEnabled != oldValue {
+                isReplaySuspendedForMemoryPressure = false
+                replayMemoryRecoveryTask?.cancel()
+                replayMemoryRecoveryTask = nil
                 syncReplayBufferState()
             }
         }
     }
+    public private(set) var isReplaySuspendedForMemoryPressure = false
+    /// Only polled while the Debug HUD is visible so the 10 Hz stats loop doesn't touch the
+    /// audio ring-buffer lock during normal capture.
+    public var collectAudioDiagnostics = false {
+        didSet {
+            if collectAudioDiagnostics && !oldValue {
+                audioDiagnostics = audioEngine.ringBufferDiagnostics
+            }
+        }
+    }
+    public private(set) var audioDiagnostics = AudioRingBuffer.Diagnostics(trylockMisses: 0, underruns: 0, driftDrops: 0)
     public var replayBufferSeconds: Int = 30 {
         didSet {
             let clamped = ReplayBufferManager.supportedDurations.contains(replayBufferSeconds) ? replayBufferSeconds : 30
@@ -156,9 +170,14 @@ public final class CaptureEngine {
 
     private var notificationTasks: [Task<Void, Never>] = []
     private var statsTask: Task<Void, Never>?
+    private var memoryPressureSource: DispatchSourceMemoryPressure?
+    private var replayMemoryRecoveryTask: Task<Void, Never>?
     private var latencyActivity: NSObjectProtocol?
     private var activeActivityOptions: ProcessInfo.ActivityOptions?
     private var sessionGeneration: UInt64 = 0
+    private var runtimeErrorRetryCount = 0
+    private var runtimeErrorRetryGeneration: UInt64 = 0
+    private var lastRuntimeErrorRestartDate: Date?
     private var userSelectedNoAudio = false
     private var diskSpaceCheckTickCounter = 0
     private var isDiskSpaceCheckInFlight = false
@@ -194,6 +213,7 @@ public final class CaptureEngine {
         refreshOutputDevices()
         startStatsLoop()
         observeDeviceNotifications()
+        observeMemoryPressure()
     }
 
     isolated deinit {
@@ -201,8 +221,69 @@ public final class CaptureEngine {
             task.cancel()
         }
         statsTask?.cancel()
+        replayMemoryRecoveryTask?.cancel()
+        memoryPressureSource?.cancel()
         if let latencyActivity {
             ProcessInfo.processInfo.endActivity(latencyActivity)
+        }
+    }
+
+    private func observeMemoryPressure() {
+        let source = DispatchSource.makeMemoryPressureSource(
+            eventMask: [.normal, .warning, .critical],
+            queue: .main
+        )
+        source.setEventHandler { [weak self, weak source] in
+            let event = source?.data ?? []
+            MainActor.assumeIsolated {
+                self?.handleMemoryPressureEvent(event)
+            }
+        }
+        source.resume()
+        memoryPressureSource = source
+    }
+
+    /// Handles macOS memory pressure transitions for Instant Replay:
+    /// - `.critical`: suspends Instant Replay for the current session without modifying the saved
+    ///   `replayBufferEnabled` preference, freeing in-memory PCM/segment buffers immediately.
+    /// - `.warning`: cancels any pending auto-resume stability timer.
+    /// - `.normal`: waits `recoveryDelay` (default 15 s) to confirm pressure has stabilized, then
+    ///   automatically resumes Instant Replay if still enabled.
+    public func handleMemoryPressureEvent(
+        _ event: DispatchSource.MemoryPressureEvent,
+        recoveryDelay: Duration = .seconds(15)
+    ) {
+        if event.contains(.critical) {
+            replayMemoryRecoveryTask?.cancel()
+            replayMemoryRecoveryTask = nil
+            guard replayBufferEnabled, !isReplaySuspendedForMemoryPressure else { return }
+            isReplaySuspendedForMemoryPressure = true
+            syncReplayBufferState()
+            postNotice(
+                "Instant Replay paused due to critical system memory pressure. It will resume automatically once memory recovers.",
+                source: .replay,
+                severity: .warning
+            )
+        } else if event.contains(.warning) {
+            replayMemoryRecoveryTask?.cancel()
+            replayMemoryRecoveryTask = nil
+        } else if event.contains(.normal) {
+            guard isReplaySuspendedForMemoryPressure, replayBufferEnabled, replayMemoryRecoveryTask == nil else {
+                return
+            }
+            replayMemoryRecoveryTask = Task { @MainActor [weak self] in
+                try? await Task.sleep(for: recoveryDelay)
+                guard !Task.isCancelled, let self else { return }
+                self.replayMemoryRecoveryTask = nil
+                guard self.isReplaySuspendedForMemoryPressure, self.replayBufferEnabled else { return }
+                self.isReplaySuspendedForMemoryPressure = false
+                self.syncReplayBufferState()
+                self.postNotice(
+                    "Instant Replay resumed after system memory returned to normal.",
+                    source: .replay,
+                    severity: .info
+                )
+            }
         }
     }
 
@@ -773,7 +854,7 @@ public final class CaptureEngine {
     }
 
     public func syncReplayBufferState(forceRestart: Bool = false) {
-        guard isRunning, replayBufferEnabled else {
+        guard isRunning, replayBufferEnabled, !isReplaySuspendedForMemoryPressure else {
             if isReplayBufferActive || replayBufferManager.isArmed {
                 isReplayBufferActive = false
                 replayBufferManager.stop()
@@ -802,6 +883,14 @@ public final class CaptureEngine {
     }
 
     public func saveInstantReplay() {
+        if isReplaySuspendedForMemoryPressure {
+            postNotice(
+                "Instant Replay is currently paused due to low system memory and will resume automatically once memory recovers.",
+                source: .replay,
+                severity: .warning
+            )
+            return
+        }
         guard isRunning, isReplayBufferActive, !isSavingReplay else { return }
         let targetDir = recordingConfig.effectiveDirectory
         isSavingReplay = true
@@ -1235,6 +1324,19 @@ public final class CaptureEngine {
                 } else {
                     self.diskSpaceCheckTickCounter = 0
                 }
+                if self.collectAudioDiagnostics {
+                    let ringDiag = self.audioEngine.ringBufferDiagnostics
+                    if ringDiag != self.audioDiagnostics {
+                        self.audioDiagnostics = ringDiag
+                    }
+                }
+                if self.runtimeErrorRetryCount > 0,
+                   newStats.totalFrames > 0,
+                   let restartDate = self.lastRuntimeErrorRestartDate,
+                   Date().timeIntervalSince(restartDate) >= 3.0 {
+                    self.runtimeErrorRetryCount = 0
+                    self.lastRuntimeErrorRestartDate = nil
+                }
                 self.evaluateBandwidthBottleneck(with: newStats)
             }
         }
@@ -1281,8 +1383,16 @@ public final class CaptureEngine {
             return
         }
 
-        // Check sustained FPS throttling (< 72% of target for 3.0 seconds)
-        if s.targetFPS >= 45, s.totalFrames > 60, s.fps > 0, s.fps < (s.targetFPS * 0.72) {
+        // Check sustained FPS throttling (< 72% of target for 3.0 seconds).
+        // Skip built-in, Continuity, and virtual cameras because they legitimately lower FPS
+        // in low light or match their host app's render cadence rather than hitting USB bandwidth limits.
+        let activeConnectionKind = selectedVideoDeviceID.flatMap { id in
+            videoDevices.first(where: { $0.id == id })?.connectionKind
+        }
+        let allowLowFPSFallback = activeConnectionKind != .builtInCamera
+            && activeConnectionKind != .continuityCamera
+            && activeConnectionKind != .virtualCamera
+        if allowLowFPSFallback, s.targetFPS >= 45, s.totalFrames > 60, s.fps > 0, s.fps < (s.targetFPS * 0.72) {
             lowFPSConsecutiveTicks += 1
         } else {
             lowFPSConsecutiveTicks = 0
@@ -1392,18 +1502,45 @@ public final class CaptureEngine {
             }
         }
         let runtimeErrorTask = Task { @MainActor [weak self] in
+            let maxRetryAttempts = 3
             for await note in NotificationCenter.default.notifications(named: AVCaptureSession.runtimeErrorNotification, object: videoSession) {
                 guard let self, let videoID = self.selectedVideoDeviceID,
-                      let videoDevice = self.rawVideoDevices[videoID] else { continue }
+                      self.rawVideoDevices[videoID] != nil else { continue }
                 let capturedError = (note.userInfo?[AVCaptureSessionErrorKey] as? NSError)?.localizedDescription
+                let activeGen = self.sessionGeneration
+                if self.runtimeErrorRetryGeneration != activeGen {
+                    self.runtimeErrorRetryGeneration = activeGen
+                    self.runtimeErrorRetryCount = 0
+                }
+                if self.runtimeErrorRetryCount >= maxRetryAttempts {
+                    self.isRunning = false
+                    if self.isRecording {
+                        self.stopRecording()
+                    }
+                    self.postNotice(
+                        "Capture stopped after \(maxRetryAttempts) recovery attempts: \(capturedError ?? "Video session stopped unexpectedly.")",
+                        source: .capture,
+                        severity: .error
+                    )
+                    continue
+                }
+                self.runtimeErrorRetryCount += 1
+                self.lastRuntimeErrorRestartDate = nil
+                self.latencyTracker.reset()
+                let backoffSeconds = 0.5 * pow(2.0, Double(self.runtimeErrorRetryCount - 1)) // 0.5 s, 1.0 s, 2.0 s
+                try? await Task.sleep(for: .seconds(backoffSeconds))
+                guard !Task.isCancelled,
+                      self.sessionGeneration == activeGen,
+                      self.selectedVideoDeviceID == videoID,
+                      let videoDevice = self.rawVideoDevices[videoID] else { continue }
+
                 let formatIndex = self.videoDevices
                     .first(where: { $0.id == videoID })?
                     .formats.first(where: { $0.id == self.selectedFormatID })?
                     .formatIndex
                 let session = self.session
                 let latencyTracker = self.latencyTracker
-                let activeGen = self.sessionGeneration
-                latencyTracker.reset()
+                self.lastRuntimeErrorRestartDate = Date()
                 self.sessionQueue.async { [weak self] in
                     if !session.isRunning {
                         session.startRunning()

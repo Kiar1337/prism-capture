@@ -703,9 +703,12 @@ public final class RecordingManager: @unchecked Sendable {
             code: -4,
             userInfo: [NSLocalizedDescriptionKey: "Recording aborted due to a media writer failure."]
         )
+        let partialURL = writer.outputURL
         isWriting = false
         activeLock.withLock { $0 = false }
         processedModeLock.withLock { $0 = false }
+        writer.cancelWriting()
+        try? FileManager.default.removeItem(at: partialURL)
         cleanupLocked(onlyIfWriterMatches: writer)
         onRecordingError?(error)
     }

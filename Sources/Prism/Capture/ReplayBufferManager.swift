@@ -1,5 +1,6 @@
 import AVFoundation
 import CoreMedia
+import Darwin
 import Foundation
 import os
 import VideoToolbox
@@ -77,6 +78,7 @@ public final class ReplayBufferManager: @unchecked Sendable {
     private var codec: RecordingCodec = .h264
     private var hasAudio: Bool = true
     private var isSavingReplay = false
+    private var hasSweptStaleDirectories = false
     /// Incremented on every teardown so in-flight segment finalizers or settle timers from a
     /// previous session cannot leak deleted segment URLs or state into a newer session.
     private var sessionGeneration: UInt64 = 0
@@ -154,12 +156,18 @@ public final class ReplayBufferManager: @unchecked Sendable {
         writerQueue.async { [weak self] in
             guard let self else { return }
             self.teardownLocked(removeDirectory: true)
+            if !self.hasSweptStaleDirectories {
+                self.hasSweptStaleDirectories = true
+                Self.sweepStaleReplayDirectories(excluding: nil)
+            }
 
             let dir = FileManager.default.temporaryDirectory
                 .appendingPathComponent("PrismReplay", isDirectory: true)
                 .appendingPathComponent(UUID().uuidString, isDirectory: true)
             do {
                 try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+                let pidURL = dir.appendingPathComponent("owner.pid")
+                try? "\(ProcessInfo.processInfo.processIdentifier)".write(to: pidURL, atomically: true, encoding: .utf8)
             } catch {
                 self.fastState.withLock { $0.isArmed = false }
                 return
@@ -617,6 +625,7 @@ public final class ReplayBufferManager: @unchecked Sendable {
 
     private func openNextSegmentLocked() {
         guard let sessionDir, let format = sourceFormat else { return }
+        try? FileManager.default.createDirectory(at: sessionDir, withIntermediateDirectories: true)
         segmentIndex += 1
         let url = sessionDir.appendingPathComponent(String(format: "seg-%05d.mp4", segmentIndex))
         try? FileManager.default.removeItem(at: url)
@@ -919,5 +928,71 @@ public final class ReplayBufferManager: @unchecked Sendable {
         let exportRange = CMTimeRange(start: trimStart, duration: CMTimeSubtract(cursor, trimStart))
         withExtendedLifetime((sharedAudioAsset, segmentAssets)) {}
         return (composition, exportRange)
+    }
+
+    /// Sweeps orphaned `$TMPDIR/PrismReplay/*` and `$TMPDIR/PrismReplayExport-*` directories left
+    /// behind by crashed sessions. Skips `excluding`, any directory whose `owner.pid` is still alive,
+    /// and any directory whose latest modification (directory or child file) is newer than `maxAgeSeconds`.
+    static func sweepStaleReplayDirectories(
+        excluding activeDir: URL?,
+        maxAgeSeconds: TimeInterval = 3600,
+        baseDirectory: URL = FileManager.default.temporaryDirectory
+    ) {
+        let fm = FileManager.default
+        let cutoff = Date().addingTimeInterval(-maxAgeSeconds)
+        let excludedPath = activeDir?.standardizedFileURL.path
+
+        func isOwnerAlive(in dir: URL) -> Bool {
+            let pidURL = dir.appendingPathComponent("owner.pid")
+            guard let text = try? String(contentsOf: pidURL, encoding: .utf8),
+                  let pid = pid_t(text.trimmingCharacters(in: .whitespacesAndNewlines)),
+                  pid > 0 else {
+                return false
+            }
+            if kill(pid, 0) == 0 {
+                return true
+            }
+            return errno == EPERM
+        }
+
+        func latestActivityDate(in dir: URL) -> Date? {
+            let keys: Set<URLResourceKey> = [.contentModificationDateKey]
+            var newest = (try? dir.resourceValues(forKeys: keys))?.contentModificationDate
+            if let children = try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: Array(keys), options: []) {
+                for child in children {
+                    if let mtime = (try? child.resourceValues(forKeys: keys))?.contentModificationDate {
+                        if newest == nil || mtime > newest! {
+                            newest = mtime
+                        }
+                    }
+                }
+            }
+            return newest
+        }
+
+        func consider(_ candidate: URL) {
+            if let excludedPath, candidate.standardizedFileURL.path == excludedPath {
+                return
+            }
+            if isOwnerAlive(in: candidate) {
+                return
+            }
+            guard let latest = latestActivityDate(in: candidate), latest < cutoff else {
+                return
+            }
+            try? fm.removeItem(at: candidate)
+        }
+
+        let replayRoot = baseDirectory.appendingPathComponent("PrismReplay", isDirectory: true)
+        if let sessions = try? fm.contentsOfDirectory(at: replayRoot, includingPropertiesForKeys: nil, options: []) {
+            for session in sessions {
+                consider(session)
+            }
+        }
+        if let tmpItems = try? fm.contentsOfDirectory(at: baseDirectory, includingPropertiesForKeys: nil, options: []) {
+            for item in tmpItems where item.lastPathComponent.hasPrefix("PrismReplayExport-") {
+                consider(item)
+            }
+        }
     }
 }

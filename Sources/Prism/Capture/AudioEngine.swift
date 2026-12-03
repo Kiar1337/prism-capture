@@ -13,6 +13,14 @@ import os
 /// The lock is an `os_unfair_lock` (which donates priority to its owner, unlike `NSLock`), and the
 /// writer's critical section is a bounded two-segment copy rather than a per-sample loop.
 public final class AudioRingBuffer: @unchecked Sendable {
+    public struct Diagnostics: Sendable, Equatable {
+        public let trylockMisses: UInt64
+        public let underruns: UInt64
+        public let driftDrops: UInt64
+    }
+
+    private static let trylockRetryBudgetNanoseconds: UInt64 = 100_000 // ~100 µs (<1% of a 10.7 ms quantum)
+
     private let capacityFrames: Int
     private let prebufferFrames: Int
     private let maxBufferedFrames: Int
@@ -26,13 +34,19 @@ public final class AudioRingBuffer: @unchecked Sendable {
     private var isPrimed = false
     /// De-zipped gain state for click-free volume drags & mute toggles (`< 0` = uninitialized).
     private var smoothedGain: Float = -1
+    private var underrunCount: UInt64 = 0
+    private var driftDropCount: UInt64 = 0
+    /// Updated only while holding `lockPtr` (flushed from `pendingTrylockMisses` on next acquired read).
+    private var trylockMissCount: UInt64 = 0
+    /// Reader-only counter on CoreAudio's render thread; never read from other threads.
+    private var pendingTrylockMisses: UInt64 = 0
     private let lockPtr: UnsafeMutablePointer<os_unfair_lock>
 
     public init(
         capacityFrames: Int = 32768,
         prebufferFrames: Int = 512,
-        maxBufferedFrames: Int = 1920,
-        targetClampFrames: Int = 768
+        maxBufferedFrames: Int = 2304,
+        targetClampFrames: Int = 1280
     ) {
         let safeCap = max(capacityFrames, 1)
         self.capacityFrames = safeCap
@@ -62,6 +76,17 @@ public final class AudioRingBuffer: @unchecked Sendable {
         return count
     }
 
+    public var diagnostics: Diagnostics {
+        lock()
+        let snapshot = Diagnostics(
+            trylockMisses: trylockMissCount,
+            underruns: underrunCount,
+            driftDrops: driftDropCount
+        )
+        unlock()
+        return snapshot
+    }
+
     public func setDelayFrames(_ frames: Int) {
         lock()
         defer { unlock() }
@@ -88,6 +113,9 @@ public final class AudioRingBuffer: @unchecked Sendable {
         availableFrames = 0
         isPrimed = false
         smoothedGain = -1
+        underrunCount = 0
+        driftDropCount = 0
+        trylockMissCount = 0
         unlock()
     }
 
@@ -112,6 +140,7 @@ public final class AudioRingBuffer: @unchecked Sendable {
         }
         readIndex = newReadIndex
         availableFrames -= drop
+        driftDropCount &+= 1
     }
 
     /// Transparent soft-knee peak limiter: bit-exact below `0.92` (-0.7 dBFS), smoothly saturating
@@ -170,12 +199,25 @@ public final class AudioRingBuffer: @unchecked Sendable {
         gain: Float
     ) -> Float {
         guard frameCount > 0 else { return 0 }
-        guard os_unfair_lock_trylock(lockPtr) else {
+        var acquired = os_unfair_lock_trylock(lockPtr)
+        if !acquired {
+            let deadline = DispatchTime.now().uptimeNanoseconds &+ Self.trylockRetryBudgetNanoseconds
+            while !acquired && DispatchTime.now().uptimeNanoseconds < deadline {
+                acquired = os_unfair_lock_trylock(lockPtr)
+            }
+        }
+        guard acquired else {
+            pendingTrylockMisses &+= 1
             left.update(repeating: 0, count: frameCount)
             right.update(repeating: 0, count: frameCount)
             return 0
         }
         defer { unlock() }
+
+        if pendingTrylockMisses > 0 {
+            trylockMissCount &+= pendingTrylockMisses
+            pendingTrylockMisses = 0
+        }
 
         guard isPrimed else {
             left.update(repeating: 0, count: frameCount)
@@ -235,6 +277,7 @@ public final class AudioRingBuffer: @unchecked Sendable {
             (left + toRead).update(repeating: 0, count: frameCount - toRead)
             (right + toRead).update(repeating: 0, count: frameCount - toRead)
             isPrimed = false
+            underrunCount &+= 1
         }
 
         availableFrames -= toRead
@@ -245,6 +288,9 @@ public final class AudioRingBuffer: @unchecked Sendable {
 /// Receives UAC / capture audio sample buffers and plays them with low latency through `AVAudioEngine`.
 public final class AudioEngine: NSObject, AVCaptureAudioDataOutputSampleBufferDelegate, @unchecked Sendable {
     private let ringBuffer = AudioRingBuffer()
+    public var ringBufferDiagnostics: AudioRingBuffer.Diagnostics {
+        ringBuffer.diagnostics
+    }
     private let engineLock = NSLock()
     private struct MonitorState: Sendable {
         var volume: Float = 1.0
