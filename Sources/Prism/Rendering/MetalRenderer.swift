@@ -51,6 +51,7 @@ public final class MetalRenderer: @unchecked Sendable {
         var lutDomainInvRangeR: Float
         var lutDomainInvRangeG: Float
         var lutDomainInvRangeB: Float
+        var sharpness: Float
     }
 
     private enum UnpackSourceKind: Hashable {
@@ -74,6 +75,7 @@ public final class MetalRenderer: @unchecked Sendable {
         let pixelFormat: MTLPixelFormat
         let deinterlaceMode: UInt32
         let compositeMode: UInt32
+        var filterMode: UInt32 = 0
     }
 
     private struct DisplayPipelineKey: Hashable {
@@ -84,6 +86,7 @@ public final class MetalRenderer: @unchecked Sendable {
         let crtScanlines: Bool
         let crtPhosphor: Bool
         let hasTransform: Bool
+        var hasSharpness: Bool = false
         /// Stage B samples bi-planar Y/CbCr planes directly (no Stage A RGB prepass).
         var directYUV: Bool = false
     }
@@ -297,20 +300,54 @@ public final class MetalRenderer: @unchecked Sendable {
         self.snapshotPath = RenderPath(queue: offscreenCommandQueue, textureCache: snapshotCache)
         self.recordingPath = RenderPath(queue: offscreenCommandQueue, textureCache: recordingCache)
 
-        // Pre-warm the common SDR pipelines so the first live frame has zero compile hitch.
-        for kind in [UnpackSourceKind.yuy2, .uyvy, .nv12] {
-            _ = unpackPipeline(for: UnpackPipelineKey(
-                sourceKind: kind, pixelFormat: .bgr10a2Unorm, deinterlaceMode: 0, compositeMode: 0
-            ))
-        }
-        for filter in [ScalingFilter.bicubic.rawValue, ScalingFilter.smooth.rawValue, ScalingFilter.pixel.rawValue] {
-            for direct in [false, true] {
-                _ = displayPipeline(for: DisplayPipelineKey(
-                    pixelFormat: .bgr10a2Unorm, filterMode: filter,
-                    hasColorConv: false, hasEffects: false,
-                    crtScanlines: false, crtPhosphor: false, hasTransform: false,
-                    directYUV: direct
+        // Pre-warm common SDR/HDR pipelines off the main thread so startup stays snappy
+        // and first-use transitions (Sharpness, P3/HDR color conversion, Smooth/Pixel NV12)
+        // avoid render-thread compile hitches.
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            guard let self else { return }
+            for kind in [UnpackSourceKind.yuy2, .uyvy, .nv12] {
+                _ = self.unpackPipeline(for: UnpackPipelineKey(
+                    sourceKind: kind, pixelFormat: .bgr10a2Unorm, deinterlaceMode: 0, compositeMode: 0, filterMode: 0
                 ))
+            }
+            for filter in [ScalingFilter.smooth.rawValue, ScalingFilter.pixel.rawValue] {
+                _ = self.unpackPipeline(for: UnpackPipelineKey(
+                    sourceKind: .nv12, pixelFormat: .bgr10a2Unorm, deinterlaceMode: 0, compositeMode: 0, filterMode: filter
+                ))
+            }
+            for filter in [ScalingFilter.bicubic.rawValue, ScalingFilter.smooth.rawValue, ScalingFilter.pixel.rawValue] {
+                for direct in [false, true] {
+                    _ = self.displayPipeline(for: DisplayPipelineKey(
+                        pixelFormat: .bgr10a2Unorm, filterMode: filter,
+                        hasColorConv: false, hasEffects: false,
+                        crtScanlines: false, crtPhosphor: false, hasTransform: false,
+                        directYUV: direct
+                    ))
+                }
+            }
+            // Pre-warm sharpened Bicubic/Smooth pipelines so dragging Sharpness from 0% has zero hitch.
+            for filter in [ScalingFilter.bicubic.rawValue, ScalingFilter.smooth.rawValue] {
+                for direct in [false, true] {
+                    _ = self.displayPipeline(for: DisplayPipelineKey(
+                        pixelFormat: .bgr10a2Unorm, filterMode: filter,
+                        hasColorConv: false, hasEffects: false,
+                        crtScanlines: false, crtPhosphor: false, hasTransform: false,
+                        hasSharpness: true, directYUV: direct
+                    ))
+                }
+            }
+            // Pre-warm color-converted SDR (Display P3) and HDR/EDR (rgba16Float) Bicubic pipelines.
+            for pixelFormat in [MTLPixelFormat.bgr10a2Unorm, .rgba16Float] {
+                for direct in [false, true] {
+                    for sharp in [false, true] {
+                        _ = self.displayPipeline(for: DisplayPipelineKey(
+                            pixelFormat: pixelFormat, filterMode: ScalingFilter.bicubic.rawValue,
+                            hasColorConv: true, hasEffects: false,
+                            crtScanlines: false, crtPhosphor: false, hasTransform: false,
+                            hasSharpness: sharp, directYUV: direct
+                        ))
+                    }
+                }
             }
         }
     }
@@ -361,7 +398,7 @@ public final class MetalRenderer: @unchecked Sendable {
         let constants = MTLFunctionConstantValues()
         var deinterlace = key.deinterlaceMode
         var composite = key.compositeMode
-        var filter: UInt32 = 0
+        var filter = key.filterMode
         var falseBool = false
         constants.setConstantValue(&deinterlace, type: .uint, index: 0)
         constants.setConstantValue(&composite, type: .uint, index: 1)
@@ -371,6 +408,7 @@ public final class MetalRenderer: @unchecked Sendable {
         constants.setConstantValue(&falseBool, type: .bool, index: 5)
         constants.setConstantValue(&falseBool, type: .bool, index: 6)
         constants.setConstantValue(&falseBool, type: .bool, index: 7)
+        constants.setConstantValue(&falseBool, type: .bool, index: 8)
 
         guard let fragFn = try? shaderLibrary.makeFunction(name: key.sourceKind.fragmentName, constantValues: constants) else {
             return nil
@@ -405,6 +443,7 @@ public final class MetalRenderer: @unchecked Sendable {
         var crtScanlines = key.crtScanlines
         var crtPhosphor = key.crtPhosphor
         var hasTransform = key.hasTransform
+        var hasSharpness = key.hasSharpness
         constants.setConstantValue(&zeroUint, type: .uint, index: 0)
         constants.setConstantValue(&zeroUint, type: .uint, index: 1)
         constants.setConstantValue(&filter, type: .uint, index: 2)
@@ -413,6 +452,7 @@ public final class MetalRenderer: @unchecked Sendable {
         constants.setConstantValue(&crtScanlines, type: .bool, index: 5)
         constants.setConstantValue(&crtPhosphor, type: .bool, index: 6)
         constants.setConstantValue(&hasTransform, type: .bool, index: 7)
+        constants.setConstantValue(&hasSharpness, type: .bool, index: 8)
 
         let fragmentName = key.directYUV ? "fragmentDisplayNV12" : "fragmentDisplayRGB"
         guard let fragFn = try? shaderLibrary.makeFunction(name: fragmentName, constantValues: constants) else {
@@ -453,6 +493,7 @@ public final class MetalRenderer: @unchecked Sendable {
         constants.setConstantValue(&falseBool, type: .bool, index: 5)
         constants.setConstantValue(&falseBool, type: .bool, index: 6)
         constants.setConstantValue(&falseBool, type: .bool, index: 7)
+        constants.setConstantValue(&falseBool, type: .bool, index: 8)
 
         guard let fragFn = try? shaderLibrary.makeFunction(name: "fragmentCRTHalation", constantValues: constants) else {
             return nil
@@ -1338,7 +1379,8 @@ public final class MetalRenderer: @unchecked Sendable {
         let halation = encodeHalationStage(source: source, plan: plan, sourceTexture: stageSource.texture,
                                            path: path, slot: slot, passState: &passState, frame: &frame)
 
-        guard let targetTexture = target.acquire() else {
+        guard let targetTexture = target.acquire(),
+              targetTexture.pixelFormat == target.pixelFormat else {
             return nil
         }
         frame.pinnedObjects.append(targetTexture)
@@ -1460,6 +1502,19 @@ public final class MetalRenderer: @unchecked Sendable {
         let metalFXOutputHeight = wantsMetalFX ? max(source.height, min(target.height, min(source.height * 2, maxMetalTextureDim))) : 0
         let useMetalFX = wantsMetalFX && (metalFXOutputWidth > source.width || metalFXOutputHeight > source.height)
 
+        // When MetalFX already upscaled the source, Stage B samples with hardware bilinear (.smooth)
+        // for zero double-sharpening and minimal Retina fragment cost. If MetalFX is selected on a
+        // 1:1 or downscaled target, fall back cleanly to Bicubic.
+        let stageBFilterMode: UInt32 = if useMetalFX {
+            ScalingFilter.smooth.rawValue
+        } else if display.scalingFilter == .metalFX {
+            ScalingFilter.bicubic.rawValue
+        } else {
+            display.scalingFilter.rawValue
+        }
+
+        let hasSharpness = display.sharpness > 0.001 && stageBFilterMode != ScalingFilter.pixel.rawValue
+
         // Bi-planar YUV is sampled straight from its planes unless deinterlacing, composite
         // sharpening, MetalFX upscaling, or the halation prepass need an RGB source texture.
         let useDirectYUV = Self.biPlanarYUVFormats.contains(source.pixelFormat)
@@ -1484,17 +1539,6 @@ public final class MetalRenderer: @unchecked Sendable {
             sdrGhostBlendPipeline
         }
 
-        // When MetalFX already upscaled the source, Stage B samples with hardware bilinear (.smooth)
-        // for zero double-sharpening and minimal Retina fragment cost. If MetalFX is selected on a
-        // 1:1 or downscaled target, fall back cleanly to Bicubic.
-        let stageBFilterMode: UInt32 = if useMetalFX {
-            ScalingFilter.smooth.rawValue
-        } else if display.scalingFilter == .metalFX {
-            ScalingFilter.bicubic.rawValue
-        } else {
-            display.scalingFilter.rawValue
-        }
-
         guard let displayPipe = displayPipeline(for: DisplayPipelineKey(
             pixelFormat: target.pixelFormat,
             filterMode: stageBFilterMode,
@@ -1503,6 +1547,7 @@ public final class MetalRenderer: @unchecked Sendable {
             crtScanlines: crtScanlines,
             crtPhosphor: crtPhosphor,
             hasTransform: effects.transformFlags != 0,
+            hasSharpness: hasSharpness,
             directYUV: useDirectYUV
         )) else {
             return nil
@@ -1583,7 +1628,8 @@ public final class MetalRenderer: @unchecked Sendable {
             lutDomainMinB: config.lutDomainMin.z,
             lutDomainInvRangeR: config.lutDomainInvRange.x,
             lutDomainInvRangeG: config.lutDomainInvRange.y,
-            lutDomainInvRangeB: config.lutDomainInvRange.z
+            lutDomainInvRangeB: config.lutDomainInvRange.z,
+            sharpness: display.sharpness
         )
     }
 
@@ -1686,12 +1732,16 @@ public final class MetalRenderer: @unchecked Sendable {
             return nil
         }
 
+        let unpackFilterMode: UInt32 = (sourceKind == .nv12 && config.display.compositeFilter == .off)
+            ? (config.display.scalingFilter == .metalFX ? ScalingFilter.bicubic.rawValue : config.display.scalingFilter.rawValue)
+            : 0
         guard let boundTextures,
               let unpackPipe = unpackPipeline(for: UnpackPipelineKey(
                   sourceKind: sourceKind,
                   pixelFormat: sourceRGBFormat,
                   deinterlaceMode: config.display.deinterlaceMode.rawValue,
-                  compositeMode: config.display.compositeFilter.rawValue
+                  compositeMode: config.display.compositeFilter.rawValue,
+                  filterMode: unpackFilterMode
               )) else {
             return nil
         }

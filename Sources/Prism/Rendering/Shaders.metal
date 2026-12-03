@@ -11,6 +11,7 @@ constant bool FC_HAS_EFFECTS      [[function_constant(4)]];  // Picture / 3D LUT
 constant bool FC_CRT_SCANLINES    [[function_constant(5)]];  // CRT electron-beam scanlines
 constant bool FC_CRT_PHOSPHOR     [[function_constant(6)]];  // CRT aperture grille + halation
 constant bool FC_HAS_TRANSFORM    [[function_constant(7)]];  // Rotate / Flip (TATE mode)
+constant bool FC_HAS_SHARPNESS    [[function_constant(8)]];  // Contrast-adaptive luma sharpness
 
 struct VertexOut {
     float4 position [[position]];
@@ -59,6 +60,7 @@ struct RenderUniforms {
     float lutDomainInvRangeR;   // 1.0 / (DOMAIN_MAX - DOMAIN_MIN) (default 1.0)
     float lutDomainInvRangeG;
     float lutDomainInvRangeB;
+    float sharpness;            // 0.0 ... 1.0 contrast-adaptive luma sharpness
 };
 
 inline float2 applyTransformUV(float2 uv, uint32_t transformFlags) {
@@ -349,9 +351,10 @@ inline half3 decodeNV12Pixel(texture2d<half, access::sample> yTex,
     half yVal = yTex.read(uint2(uint(sx), uint(sy))).r;
     constexpr sampler linearS(mag_filter::linear, min_filter::linear, address::clamp_to_edge);
     float2 coord = float2((float(sx) + 0.5) * invW, (float(sy) + 0.5) * invH);
-    half2 uv = uvTex.sample(linearS, coord).rg;
+    half2 uv;
 
     if (FC_COMPOSITE_MODE > 0u) {
+        uv = uvTex.sample(linearS, coord).rg;
         half yL = yTex.read(uint2(uint(max(sx - 1, 0)), uint(sy))).r;
         half yR = yTex.read(uint2(uint(min(sx + 1, maxX)), uint(sy))).r;
         half yU = yTex.read(uint2(uint(sx), uint(max(sy - 1, 0)))).r;
@@ -369,6 +372,59 @@ inline half3 decodeNV12Pixel(texture2d<half, access::sample> yTex,
         } else {
             uv = half(0.25) * uvL + half(0.50) * uv + half(0.25) * uvR;
         }
+    } else if (FC_FILTER_MODE == 0u) {
+        // 9-tap Catmull-Rom chroma reconstruction prevents blocky/blurred 4:2:0 color edges.
+        float cw = max(float(uvTex.get_width()), 1.0);
+        float ch = max(float(uvTex.get_height()), 1.0);
+        float cinvW = 1.0 / cw;
+        float cinvH = 1.0 / ch;
+        float2 halfTexel = float2(0.5 * cinvW, 0.5 * cinvH);
+        float2 uvMax = max(halfTexel, float2(1.0) - halfTexel);
+
+        float px = coord.x * cw - 0.5;
+        float py = coord.y * ch - 0.5;
+        float ix = floor(px);
+        float iy = floor(py);
+        float f = px - ix;
+        float f2 = f * f;
+        float f3 = f2 * f;
+        half4 wx = half4(
+            half(-0.5 * f + f2 - 0.5 * f3),
+            half(1.0 - 2.5 * f2 + 1.5 * f3),
+            half(0.5 * f + 2.0 * f2 - 1.5 * f3),
+            half(-0.5 * f2 + 0.5 * f3)
+        );
+        float g = py - iy;
+        float g2 = g * g;
+        float g3 = g2 * g;
+        half4 wy = half4(
+            half(-0.5 * g + g2 - 0.5 * g3),
+            half(1.0 - 2.5 * g2 + 1.5 * g3),
+            half(0.5 * g + 2.0 * g2 - 1.5 * g3),
+            half(-0.5 * g2 + 0.5 * g3)
+        );
+
+        half wx12 = wx.y + wx.z;
+        half wy12 = wy.y + wy.z;
+        float u0 = clamp((ix - 0.5) * cinvW, halfTexel.x, uvMax.x);
+        float u12 = clamp((ix + 0.5 + float(wx.z / wx12)) * cinvW, halfTexel.x, uvMax.x);
+        float u3 = clamp((ix + 2.5) * cinvW, halfTexel.x, uvMax.x);
+        float v0 = clamp((iy - 0.5) * cinvH, halfTexel.y, uvMax.y);
+        float v12 = clamp((iy + 0.5 + float(wy.z / wy12)) * cinvH, halfTexel.y, uvMax.y);
+        float v3 = clamp((iy + 2.5) * cinvH, halfTexel.y, uvMax.y);
+
+        half2 r0 = uvTex.sample(linearS, float2(u0,  v0 )).rg * wx.x
+                 + uvTex.sample(linearS, float2(u12, v0 )).rg * wx12
+                 + uvTex.sample(linearS, float2(u3,  v0 )).rg * wx.w;
+        half2 r1 = uvTex.sample(linearS, float2(u0,  v12)).rg * wx.x
+                 + uvTex.sample(linearS, float2(u12, v12)).rg * wx12
+                 + uvTex.sample(linearS, float2(u3,  v12)).rg * wx.w;
+        half2 r2 = uvTex.sample(linearS, float2(u0,  v3 )).rg * wx.x
+                 + uvTex.sample(linearS, float2(u12, v3 )).rg * wx12
+                 + uvTex.sample(linearS, float2(u3,  v3 )).rg * wx.w;
+        uv = clamp(r0 * wy.x + r1 * wy12 + r2 * wy.w, half(0.0), half(1.0));
+    } else {
+        uv = uvTex.sample(linearS, coord).rg;
     }
 
     return ycbcrToRGBHalf(yVal, uv.x, uv.y, fullRange, matrixMode);
@@ -559,6 +615,82 @@ inline half3 sampleRGBBicubicHalf(texture2d<half, access::sample> tex,
              + tex.sample(linearS, float2(u3,  v3 )).rgb * wx.w;
 
     return clamp(r0 * wy.x + r1 * wy12 + r2 * wy.w, half(0.0), half(1.0));
+}
+
+inline half2 sampleChromaBicubicHalf(texture2d<half, access::sample> tex,
+                                     float2 coord,
+                                     float2 uvOrigin,
+                                     float2 uvSize) {
+    constexpr sampler linearS(mag_filter::linear, min_filter::linear, address::clamp_to_edge);
+    float w = max(float(tex.get_width()), 1.0);
+    float h = max(float(tex.get_height()), 1.0);
+    float invW = 1.0 / w;
+    float invH = 1.0 / h;
+    float2 halfTexel = float2(0.5 * invW, 0.5 * invH);
+    float2 uvMin = uvOrigin + halfTexel;
+    float2 uvMax = max(uvMin, uvOrigin + uvSize - halfTexel);
+
+    float px = coord.x * w - 0.5;
+    float py = coord.y * h - 0.5;
+    float ix = floor(px);
+    float iy = floor(py);
+    half4 wx = catmullRomWeightsHalf(half(px - ix));
+    half4 wy = catmullRomWeightsHalf(half(py - iy));
+
+    half wx12 = wx.y + wx.z;
+    half wy12 = wy.y + wy.z;
+    float u0 = clamp((ix - 0.5) * invW, uvMin.x, uvMax.x);
+    float u12 = clamp((ix + 0.5 + float(wx.z / wx12)) * invW, uvMin.x, uvMax.x);
+    float u3 = clamp((ix + 2.5) * invW, uvMin.x, uvMax.x);
+    float v0 = clamp((iy - 0.5) * invH, uvMin.y, uvMax.y);
+    float v12 = clamp((iy + 0.5 + float(wy.z / wy12)) * invH, uvMin.y, uvMax.y);
+    float v3 = clamp((iy + 2.5) * invH, uvMin.y, uvMax.y);
+
+    half2 r0 = tex.sample(linearS, float2(u0,  v0 )).rg * wx.x
+             + tex.sample(linearS, float2(u12, v0 )).rg * wx12
+             + tex.sample(linearS, float2(u3,  v0 )).rg * wx.w;
+    half2 r1 = tex.sample(linearS, float2(u0,  v12)).rg * wx.x
+             + tex.sample(linearS, float2(u12, v12)).rg * wx12
+             + tex.sample(linearS, float2(u3,  v12)).rg * wx.w;
+    half2 r2 = tex.sample(linearS, float2(u0,  v3 )).rg * wx.x
+             + tex.sample(linearS, float2(u12, v3 )).rg * wx12
+             + tex.sample(linearS, float2(u3,  v3 )).rg * wx.w;
+
+    return clamp(r0 * wy.x + r1 * wy12 + r2 * wy.w, half(0.0), half(1.0));
+}
+
+inline half applyContrastAdaptiveSharpenLumaHalf(half yC,
+                                                 half yN,
+                                                 half yS,
+                                                 half yW,
+                                                 half yE,
+                                                 half sharpness) {
+    half yMin = min(yC, min(min(yN, yS), min(yW, yE)));
+    half yMax = max(yC, max(max(yN, yS), max(yW, yE)));
+    half headroom = sqrt(clamp(min(yMin, half(1.0) - yMax) / max(yMax, half(1e-4)), half(0.0), half(1.0)));
+    half gain = sharpness * half(0.90) * headroom;
+    half yAvg = half(0.25) * (yN + yS + yW + yE);
+    half sharpened = yC + (yC - yAvg) * gain;
+    return clamp(sharpened, max(half(0.0), yMin - half(0.04)), min(max(half(1.0), yMax), yMax + half(0.04)));
+}
+
+inline half3 applyContrastAdaptiveSharpenRGBHalf(texture2d<half, access::sample> tex,
+                                                 half3 rgbC,
+                                                 float2 coord,
+                                                 float2 uvMin,
+                                                 float2 uvMax,
+                                                 float2 invTexSize,
+                                                 half sharpness) {
+    constexpr sampler linearS(mag_filter::linear, min_filter::linear, address::clamp_to_edge);
+    const half3 lumaW = half3(0.2126, 0.7152, 0.0722);
+    half yC = dot(rgbC, lumaW);
+    half yN = dot(tex.sample(linearS, clamp(coord + float2(0.0, -invTexSize.y), uvMin, uvMax)).rgb, lumaW);
+    half yS = dot(tex.sample(linearS, clamp(coord + float2(0.0,  invTexSize.y), uvMin, uvMax)).rgb, lumaW);
+    half yW = dot(tex.sample(linearS, clamp(coord + float2(-invTexSize.x, 0.0), uvMin, uvMax)).rgb, lumaW);
+    half yE = dot(tex.sample(linearS, clamp(coord + float2( invTexSize.x, 0.0), uvMin, uvMax)).rgb, lumaW);
+    half yOut = applyContrastAdaptiveSharpenLumaHalf(yC, yN, yS, yW, yE, sharpness);
+    half upper = max(half(1.0), max(rgbC.r, max(rgbC.g, rgbC.b)));
+    return clamp(rgbC + (yOut - yC), half(0.0), upper);
 }
 
 inline half3 applyEffectsHalf(half3 color,
@@ -792,6 +924,12 @@ fragment half4 fragmentDisplayRGB(VertexOut in [[stage_in]],
                                   texture3d<half, access::sample> lutTex [[texture(2)]],
                                   constant RenderUniforms &uniforms [[buffer(0)]]) {
     float2 sampleUV = uniforms.uvOrigin + applyTransformUV(in.texCoord, uniforms.transformFlags) * uniforms.uvSize;
+    uint32_t texW = max(srcTex.get_width(), 1u);
+    uint32_t texH = max(srcTex.get_height(), 1u);
+    float2 invTexSize = float2(1.0 / float(texW), 1.0 / float(texH));
+    float2 halfTexel = 0.5 * invTexSize;
+    float2 uvMin = uniforms.uvOrigin + halfTexel;
+    float2 uvMax = max(uvMin, uniforms.uvOrigin + uniforms.uvSize - halfTexel);
 
     half3 rgb;
     if (FC_FILTER_MODE == 2u) {
@@ -799,14 +937,14 @@ fragment half4 fragmentDisplayRGB(VertexOut in [[stage_in]],
         rgb = srcTex.sample(nearestS, sampleUV).rgb;
     } else if (FC_FILTER_MODE == 1u) {
         constexpr sampler linearS(mag_filter::linear, min_filter::linear, address::clamp_to_edge);
-        float2 halfTexel = float2(0.5 / max(float(srcTex.get_width()), 1.0),
-                                  0.5 / max(float(srcTex.get_height()), 1.0));
-        float2 uvMin = uniforms.uvOrigin + halfTexel;
-        float2 uvMax = max(uvMin, uniforms.uvOrigin + uniforms.uvSize - halfTexel);
         rgb = srcTex.sample(linearS, clamp(sampleUV, uvMin, uvMax)).rgb;
     } else {
-        rgb = sampleRGBBicubicHalf(srcTex, sampleUV, uniforms.videoWidth, uniforms.videoHeight,
+        rgb = sampleRGBBicubicHalf(srcTex, sampleUV, texW, texH,
                                    uniforms.uvOrigin, uniforms.uvSize);
+    }
+
+    if (FC_HAS_SHARPNESS && uniforms.sharpness > 0.001) {
+        rgb = applyContrastAdaptiveSharpenRGBHalf(srcTex, rgb, sampleUV, uvMin, uvMax, invTexSize, half(clamp(uniforms.sharpness, 0.0, 1.0)));
     }
 
     half3 halationEnergy = half3(0.0);
@@ -897,11 +1035,19 @@ fragment half4 fragmentDisplayNV12(VertexOut in [[stage_in]],
     } else {
         yVal = sampleLumaBicubicHalf(yTex, sampleUV, uniforms.videoWidth, uniforms.videoHeight,
                                      uniforms.uvOrigin, uniforms.uvSize);
-        float2 halfChroma = float2(0.5 / max(float(uvTex.get_width()), 1.0),
-                                   0.5 / max(float(uvTex.get_height()), 1.0));
-        float2 uvMin = uniforms.uvOrigin + halfChroma;
-        float2 uvMax = max(uvMin, uniforms.uvOrigin + uniforms.uvSize - halfChroma);
-        cbcr = uvTex.sample(linearS, clamp(sampleUV, uvMin, uvMax)).rg;
+        cbcr = sampleChromaBicubicHalf(uvTex, sampleUV, uniforms.uvOrigin, uniforms.uvSize);
+    }
+    if (FC_HAS_SHARPNESS && uniforms.sharpness > 0.001) {
+        float2 invLuma = float2(1.0 / max(float(uniforms.videoWidth), 1.0),
+                                1.0 / max(float(uniforms.videoHeight), 1.0));
+        float2 halfLuma = 0.5 * invLuma;
+        float2 lumaMin = uniforms.uvOrigin + halfLuma;
+        float2 lumaMax = max(lumaMin, uniforms.uvOrigin + uniforms.uvSize - halfLuma);
+        half yN = yTex.sample(linearS, clamp(sampleUV + float2(0.0, -invLuma.y), lumaMin, lumaMax)).r;
+        half yS = yTex.sample(linearS, clamp(sampleUV + float2(0.0,  invLuma.y), lumaMin, lumaMax)).r;
+        half yW = yTex.sample(linearS, clamp(sampleUV + float2(-invLuma.x, 0.0), lumaMin, lumaMax)).r;
+        half yE = yTex.sample(linearS, clamp(sampleUV + float2( invLuma.x, 0.0), lumaMin, lumaMax)).r;
+        yVal = applyContrastAdaptiveSharpenLumaHalf(yVal, yN, yS, yW, yE, half(clamp(uniforms.sharpness, 0.0, 1.0)));
     }
     half3 rgb = ycbcrToRGBHalf(yVal, cbcr.x, cbcr.y, uniforms.isFullRange != 0u, uniforms.ycbcrMatrixMode);
 

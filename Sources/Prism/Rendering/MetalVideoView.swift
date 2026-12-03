@@ -44,9 +44,99 @@ public final class MetalCaptureNSView: NSView {
         return layer
     }
 
+    public weak var renderer: MetalRenderer?
+    private nonisolated(unsafe) var windowScreenObserver: NSObjectProtocol?
+    private nonisolated(unsafe) var screenParamsObserver: NSObjectProtocol?
+    private var edrRefreshTask: Task<Void, Never>?
+    private var isHDRActive = false
+
+    deinit {
+        if let observer = windowScreenObserver {
+            NotificationCenter.default.removeObserver(observer)
+        }
+        if let observer = screenParamsObserver {
+            NotificationCenter.default.removeObserver(observer)
+        }
+        edrRefreshTask?.cancel()
+    }
+
+    public override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        removeScreenObservers()
+        if let window {
+            windowScreenObserver = NotificationCenter.default.addObserver(
+                forName: NSWindow.didChangeScreenNotification,
+                object: window,
+                queue: .main
+            ) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    self?.refreshEDRHeadroom()
+                }
+            }
+            screenParamsObserver = NotificationCenter.default.addObserver(
+                forName: NSApplication.didChangeScreenParametersNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    self?.refreshEDRHeadroom()
+                }
+            }
+            refreshEDRHeadroom()
+        }
+        updateEDRRefreshTimer()
+    }
+
+    public func setHDRActive(_ active: Bool) {
+        guard isHDRActive != active else { return }
+        isHDRActive = active
+        updateEDRRefreshTimer()
+    }
+
+    public func currentEDRHeadroom() -> Float {
+        Float(
+            window?.screen?.maximumExtendedDynamicRangeColorComponentValue
+                ?? NSScreen.main?.maximumExtendedDynamicRangeColorComponentValue
+                ?? 1.0
+        )
+    }
+
+    public func refreshEDRHeadroom() {
+        renderer?.setEDRHeadroom(currentEDRHeadroom())
+    }
+
+    private func removeScreenObservers() {
+        if let observer = windowScreenObserver {
+            NotificationCenter.default.removeObserver(observer)
+            windowScreenObserver = nil
+        }
+        if let observer = screenParamsObserver {
+            NotificationCenter.default.removeObserver(observer)
+            screenParamsObserver = nil
+        }
+    }
+
+    private func updateEDRRefreshTimer() {
+        if isHDRActive && window != nil {
+            if edrRefreshTask == nil {
+                edrRefreshTask = Task { @MainActor [weak self] in
+                    while !Task.isCancelled {
+                        try? await Task.sleep(for: .seconds(1))
+                        guard !Task.isCancelled, let self else { break }
+                        self.refreshEDRHeadroom()
+                    }
+                }
+            }
+        } else {
+            edrRefreshTask?.cancel()
+            edrRefreshTask = nil
+        }
+    }
+
     public override func viewDidChangeBackingProperties() {
         super.viewDidChangeBackingProperties()
         updateDrawableSize()
+        refreshEDRHeadroom()
     }
 
     public override func layout() {
@@ -87,6 +177,7 @@ public struct MetalVideoView: NSViewRepresentable {
 
     public func makeNSView(context: Context) -> MetalCaptureNSView {
         let view = MetalCaptureNSView()
+        view.renderer = renderer
         if let layer = view.metalLayer {
             layer.displaySyncEnabled = display.vsyncEnabled
             renderer?.attach(metalLayer: layer)
@@ -97,6 +188,7 @@ public struct MetalVideoView: NSViewRepresentable {
     }
 
     public func updateNSView(_ nsView: MetalCaptureNSView, context: Context) {
+        nsView.renderer = renderer
         if let layer = nsView.metalLayer {
             if layer.displaySyncEnabled != display.vsyncEnabled {
                 layer.displaySyncEnabled = display.vsyncEnabled
@@ -108,17 +200,13 @@ public struct MetalVideoView: NSViewRepresentable {
     }
 
     private func applyRendererConfig(for view: MetalCaptureNSView) {
-        let headroom = Float(
-            view.window?.screen?.maximumExtendedDynamicRangeColorComponentValue
-                ?? NSScreen.main?.maximumExtendedDynamicRangeColorComponentValue
-                ?? 1.0
-        )
-        renderer?.apply(display, edrHeadroom: headroom)
+        renderer?.apply(display, edrHeadroom: view.currentEDRHeadroom())
     }
 
-    private func configureColorLayer(_ layer: CAMetalLayer, in view: NSView) {
+    private func configureColorLayer(_ layer: CAMetalLayer, in view: MetalCaptureNSView) {
         let colorSpaceMode = display.colorSpaceMode
         let useHDR = colorSpaceMode.isHDR || (colorSpaceMode == .auto && hdrSignalDetected)
+        view.setHDRActive(useHDR)
         let targetPixelFormat: MTLPixelFormat = useHDR ? .rgba16Float : .bgr10a2Unorm
         let targetColorSpaceName: CFString = if useHDR {
             CGColorSpace.extendedLinearDisplayP3
