@@ -156,11 +156,9 @@ public final class CaptureEngine {
     private let audioOutput = AVCaptureAudioDataOutput()
     private let videoDelegate: VideoSampleDelegate
 
-    private var rawVideoDevices: [String: AVCaptureDevice] = [:]
-    private var rawAudioDevices: [String: AVCaptureDevice] = [:]
-    /// Cached IOKit USB link info keyed by `AVCaptureDevice.uniqueID` (which encodes locationID + VID/PID).
-    private var usbLinkCache: [String: USBLinkInfo] = [:]
-    private var usbInspectionTask: Task<Void, Never>?
+    private let deviceDiscovery = CaptureDeviceDiscovery()
+    private var rawVideoDevices: [String: AVCaptureDevice] { deviceDiscovery.rawVideoDevices }
+    private var rawAudioDevices: [String: AVCaptureDevice] { deviceDiscovery.rawAudioDevices }
 
     private var notificationTasks: [Task<Void, Never>] = []
     private var statsTask: Task<Void, Never>?
@@ -317,7 +315,7 @@ public final class CaptureEngine {
         refreshDevices(autoSelectIfNeeded: false)
         // Wait for the initial off-main-thread IOKit link inspection so first-launch format
         // selection already knows each capture card's USB link budget without blocking the UI.
-        await usbInspectionTask?.value
+        await deviceDiscovery.awaitPendingUSBInspection()
     }
 
     private static func mapAuthorizationStatus(_ status: AVAuthorizationStatus) -> PermissionState {
@@ -330,125 +328,26 @@ public final class CaptureEngine {
     }
 
     public func refreshDevices(autoSelectIfNeeded: Bool = false) {
-        let videoDiscovery = AVCaptureDevice.DiscoverySession(
-            deviceTypes: [.external, .builtInWideAngleCamera, .continuityCamera],
-            mediaType: .video,
-            position: .unspecified
-        )
-
-        let audioDiscovery = AVCaptureDevice.DiscoverySession(
-            deviceTypes: [.microphone, .external],
-            mediaType: .audio,
-            position: .unspecified
-        )
-
-        var newRawVideo: [String: AVCaptureDevice] = [:]
-        var uncachedExternal: [(id: String, name: String)] = []
-        let mappedVideo: [VideoDeviceOption] = videoDiscovery.devices
-            .sorted { lhs, rhs in
-                let lhsExt = lhs.deviceType == .external
-                let rhsExt = rhs.deviceType == .external
-                if lhsExt != rhsExt { return lhsExt && !rhsExt }
-                return lhs.localizedName.localizedCaseInsensitiveCompare(rhs.localizedName) == .orderedAscending
+        let discovered = deviceDiscovery.discover(
+            extractFormats: Self.extractFormats(from:),
+            onUSBLinksUpdated: { [weak self] links in
+                guard let self else { return }
+                self.videoDevices = CaptureDeviceDiscovery.applyingUSBLinks(links, to: self.videoDevices)
             }
-            .map { device in
-                newRawVideo[device.uniqueID] = device
-                let isExt = device.deviceType == .external
-                let usbLink = isExt ? usbLinkCache[device.uniqueID] : nil
-                if isExt, usbLink == nil {
-                    uncachedExternal.append((id: device.uniqueID, name: device.localizedName))
-                }
-                let connectionKind: VideoConnectionKind
-                if device.deviceType == .continuityCamera {
-                    connectionKind = .continuityCamera
-                } else if device.localizedName.localizedCaseInsensitiveContains("virtual")
-                    || device.manufacturer.localizedCaseInsensitiveContains("obs")
-                    || device.manufacturer.localizedCaseInsensitiveContains("virtual") {
-                    connectionKind = .virtualCamera
-                } else if usbLink != nil {
-                    connectionKind = .usbCapture
-                } else if device.deviceType == .builtInWideAngleCamera {
-                    connectionKind = .builtInCamera
-                } else {
-                    connectionKind = isExt ? .externalOther : .builtInCamera
-                }
-                return VideoDeviceOption(
-                    id: device.uniqueID,
-                    localizedName: device.localizedName,
-                    manufacturer: device.manufacturer,
-                    isExternal: isExt,
-                    connectionKind: connectionKind,
-                    usbLink: usbLink,
-                    formats: Self.extractFormats(from: device)
-                )
-            }
-
-        // Prune disconnected devices from the USB link cache.
-        let connectedIDs = Set(newRawVideo.keys)
-        usbLinkCache = usbLinkCache.filter { connectedIDs.contains($0.key) }
-
-        var newRawAudio: [String: AVCaptureDevice] = [:]
-        let mappedAudio: [AudioDeviceOption] = audioDiscovery.devices.map { device in
-            newRawAudio[device.uniqueID] = device
-            return AudioDeviceOption(
-                id: device.uniqueID,
-                localizedName: device.localizedName,
-                manufacturer: device.manufacturer
-            )
-        }
-
-        self.rawVideoDevices = newRawVideo
-        self.rawAudioDevices = newRawAudio
+        )
+        let mappedVideo = discovered.videoDevices
+        let mappedAudio = discovered.audioDevices
         self.videoDevices = mappedVideo
         self.audioDevices = mappedAudio
 
-        // Inspect newly-seen external devices via IOKit off the main thread.
-        usbInspectionTask?.cancel()
-        if !uncachedExternal.isEmpty {
-            let pending = uncachedExternal
-            usbInspectionTask = Task { @MainActor [weak self] in
-                let discovered: [(id: String, link: USBLinkInfo?)] = await Task.detached(priority: .utility) {
-                    pending.map { item in
-                        (item.id, USBLinkInspector.inspectLinkSpeed(uniqueID: item.id, localizedName: item.name))
-                    }
-                }.value
-                guard !Task.isCancelled, let self else { return }
-                var updated = false
-                for entry in discovered {
-                    if let link = entry.link {
-                        self.usbLinkCache[entry.id] = link
-                        updated = true
-                    }
-                }
-                guard updated else { return }
-                self.videoDevices = self.videoDevices.map { option in
-                    guard let link = self.usbLinkCache[option.id], option.usbLink != link else {
-                        return option
-                    }
-                    let kind: VideoConnectionKind = (option.connectionKind == .externalOther) ? .usbCapture : option.connectionKind
-                    return VideoDeviceOption(
-                        id: option.id,
-                        localizedName: option.localizedName,
-                        manufacturer: option.manufacturer,
-                        isExternal: option.isExternal,
-                        connectionKind: kind,
-                        usbLink: link,
-                        formats: option.formats
-                    )
-                }
-            }
-        } else {
-            usbInspectionTask = nil
-        }
-
         // If the currently selected video device was unplugged, clear or switch
-        if let currentID = selectedVideoDeviceID, newRawVideo[currentID] == nil {
+        if let currentID = selectedVideoDeviceID, rawVideoDevices[currentID] == nil {
             selectedVideoDeviceID = nil
             selectedFormatID = nil
             stopSession()
         }
 
-        if let currentAudioID = selectedAudioDeviceID, newRawAudio[currentAudioID] == nil {
+        if let currentAudioID = selectedAudioDeviceID, rawAudioDevices[currentAudioID] == nil {
             selectedAudioDeviceID = nil
             reconfigureAudio(deviceID: nil)
             if isReplayBufferActive && replayStartedWithAudio {
