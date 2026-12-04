@@ -12,6 +12,7 @@ final class CaptureDeviceDiscovery {
 
     private(set) var rawVideoDevices: [String: AVCaptureDevice] = [:]
     private(set) var rawAudioDevices: [String: AVCaptureDevice] = [:]
+    /// Cached IOKit USB link info keyed by `AVCaptureDevice.uniqueID` (which encodes locationID + VID/PID).
     private var usbLinkCache: [String: USBLinkInfo] = [:]
     private var usbInspectionTask: Task<Void, Never>?
 

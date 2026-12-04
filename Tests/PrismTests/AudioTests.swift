@@ -390,8 +390,11 @@ extension PrismTests {
             }
         }
     }
+}
 
-    @Test("AudioRingBuffer defaults to 1536/1920 for lowest latency and conceals slow-clock drift without clicks", .timeLimit(.minutes(5)))
+@Suite("Prism Audio Long-Running Simulation Tests", .timeLimit(.minutes(5)))
+struct AudioSimulationTests {
+    @Test("AudioRingBuffer defaults to 1536/1920 for lowest latency and conceals slow-clock drift without clicks")
     func audioRingBufferSlowClockRewindConcealment() {
         // Verify R2 defaults: maxBufferedFrames = 1920, targetClampFrames = 1536.
         do {
@@ -503,7 +506,9 @@ extension PrismTests {
             }
         }
     }
+}
 
+extension PrismTests {
     @Test("AudioRingBuffer rewinds at most once on stall and never rewinds across clear()")
     func audioRingBufferRewindStallAndClearGuards() {
         let readFrames = 512

@@ -16,7 +16,7 @@ import QuartzCore
 ///   `customEffectPipeline`, `customEffectOffscreenPipeline`, `ghostingResetGeneration`,
 ///   `colorResetGeneration`, `_detectedHDRSignal`, `_detectedHDRTransfer`, `_detectedDisplayP3Primaries`.
 /// - `pipelineCacheLock` (`OSAllocatedUnfairLock`): guards `unpackPipelineCache`,
-///   `displayPipelineCache`, `halationPipelineCache`.
+///   `displayPipelineCache`, `halationPipelineCache`, `loggedPipelineFailures`.
 /// - `presentStateLock` (`OSAllocatedUnfairLock`): guards pending-present count, last commit time,
 ///   VSync skip count, and active render path label.
 /// - `snapshotPath.lock` (`NSLock`): guards `snapshotTexture` and `snapshotPath` mutable state.
@@ -136,6 +136,7 @@ public final class MetalRenderer: @unchecked Sendable {
     private var unpackPipelineCache: [UnpackPipelineKey: MTLRenderPipelineState] = [:]
     private var displayPipelineCache: [DisplayPipelineKey: MTLRenderPipelineState] = [:]
     private var halationPipelineCache: [HalationPipelineKey: MTLRenderPipelineState] = [:]
+    private var loggedPipelineFailures: Set<String> = []
     private let sdrGhostBlendPipeline: MTLRenderPipelineState
     private let offscreenGhostBlendPipeline: MTLRenderPipelineState
     private let hdrGhostBlendPipeline: MTLRenderPipelineState
@@ -407,6 +408,16 @@ public final class MetalRenderer: @unchecked Sendable {
         return device.makeDefaultLibrary()
     }
 
+    private func logPipelineFailureOnce(key: String, stage: String, name: String, error: Error) {
+        pipelineCacheLock.lock()
+        let isFirst = loggedPipelineFailures.insert(key).inserted
+        pipelineCacheLock.unlock()
+        guard isFirst else { return }
+        PrismLog.render.error(
+            "\(stage, privacy: .public) failed (\(name, privacy: .public)): \(error.localizedDescription, privacy: .private)"
+        )
+    }
+
     private func unpackPipeline(for key: UnpackPipelineKey) -> MTLRenderPipelineState? {
         pipelineCacheLock.lock()
         if let cached = unpackPipelineCache[key] {
@@ -434,8 +445,11 @@ public final class MetalRenderer: @unchecked Sendable {
         do {
             fragFn = try shaderLibrary.makeFunction(name: key.sourceKind.fragmentName, constantValues: constants)
         } catch {
-            PrismLog.render.error(
-                "Unpack shader function build failed (\(key.sourceKind.fragmentName, privacy: .public)): \(error.localizedDescription, privacy: .private)"
+            logPipelineFailureOnce(
+                key: "unpack-fn:\(key)",
+                stage: "Unpack shader function build",
+                name: key.sourceKind.fragmentName,
+                error: error
             )
             return nil
         }
@@ -447,8 +461,11 @@ public final class MetalRenderer: @unchecked Sendable {
         do {
             built = try device.makeRenderPipelineState(descriptor: desc)
         } catch {
-            PrismLog.render.error(
-                "Unpack pipeline compile failed (\(key.sourceKind.fragmentName, privacy: .public)): \(error.localizedDescription, privacy: .private)"
+            logPipelineFailureOnce(
+                key: "unpack-pso:\(key)",
+                stage: "Unpack pipeline compile",
+                name: key.sourceKind.fragmentName,
+                error: error
             )
             return nil
         }
@@ -491,8 +508,11 @@ public final class MetalRenderer: @unchecked Sendable {
         do {
             fragFn = try shaderLibrary.makeFunction(name: fragmentName, constantValues: constants)
         } catch {
-            PrismLog.render.error(
-                "Display shader function build failed (\(fragmentName, privacy: .public)): \(error.localizedDescription, privacy: .private)"
+            logPipelineFailureOnce(
+                key: "display-fn:\(key)",
+                stage: "Display shader function build",
+                name: fragmentName,
+                error: error
             )
             return nil
         }
@@ -504,8 +524,11 @@ public final class MetalRenderer: @unchecked Sendable {
         do {
             built = try device.makeRenderPipelineState(descriptor: desc)
         } catch {
-            PrismLog.render.error(
-                "Display pipeline compile failed (\(fragmentName, privacy: .public)): \(error.localizedDescription, privacy: .private)"
+            logPipelineFailureOnce(
+                key: "display-pso:\(key)",
+                stage: "Display pipeline compile",
+                name: fragmentName,
+                error: error
             )
             return nil
         }
@@ -543,7 +566,12 @@ public final class MetalRenderer: @unchecked Sendable {
         do {
             fragFn = try shaderLibrary.makeFunction(name: "fragmentCRTHalation", constantValues: constants)
         } catch {
-            PrismLog.render.error("Halation shader function build failed: \(error.localizedDescription, privacy: .private)")
+            logPipelineFailureOnce(
+                key: "halation-fn:\(key)",
+                stage: "Halation shader function build",
+                name: "fragmentCRTHalation",
+                error: error
+            )
             return nil
         }
         let desc = MTLRenderPipelineDescriptor()
@@ -554,7 +582,12 @@ public final class MetalRenderer: @unchecked Sendable {
         do {
             built = try device.makeRenderPipelineState(descriptor: desc)
         } catch {
-            PrismLog.render.error("Halation pipeline compile failed: \(error.localizedDescription, privacy: .private)")
+            logPipelineFailureOnce(
+                key: "halation-pso:\(key)",
+                stage: "Halation pipeline compile",
+                name: "fragmentCRTHalation",
+                error: error
+            )
             return nil
         }
 
