@@ -174,7 +174,36 @@ if [ -d "$BIN_PATH/${APP_NAME}_${APP_NAME}.bundle" ]; then
     cp -R "$BIN_PATH/${APP_NAME}_${APP_NAME}.bundle" "$RESOURCES_DIR/"
 fi
 
-# Ad-hoc sign so macOS TCC (Camera/Microphone permissions) works cleanly
-codesign --force --deep --sign - "$APP_BUNDLE"
+# Sign inside-out (nested resource bundle first, then app bundle) without deprecated --deep.
+# When PRISM_SIGN_IDENTITY is set, sign with Hardened Runtime, secure timestamp, and entitlements;
+# otherwise fall back to ad-hoc signing for local development and CI.
+RESOURCE_BUNDLE="$RESOURCES_DIR/${APP_NAME}_${APP_NAME}.bundle"
+ENTITLEMENTS_FILE="$ROOT_DIR/Prism.entitlements"
+
+if [ -n "${PRISM_SIGN_IDENTITY:-}" ]; then
+    echo "Signing $APP_BUNDLE with identity: $PRISM_SIGN_IDENTITY"
+    if [ -d "$RESOURCE_BUNDLE" ]; then
+        codesign --force --timestamp --sign "$PRISM_SIGN_IDENTITY" "$RESOURCE_BUNDLE"
+    fi
+    codesign --force --options runtime --timestamp \
+        --entitlements "$ENTITLEMENTS_FILE" \
+        --sign "$PRISM_SIGN_IDENTITY" \
+        "$APP_BUNDLE"
+
+    if [ -n "${PRISM_NOTARY_PROFILE:-}" ]; then
+        NOTARY_ZIP="$BUILD_DIR/${APP_NAME}-notary.zip"
+        rm -f "$NOTARY_ZIP"
+        echo "Submitting $APP_BUNDLE for notarization (profile: $PRISM_NOTARY_PROFILE)..."
+        ditto -c -k --keepParent "$APP_BUNDLE" "$NOTARY_ZIP"
+        xcrun notarytool submit "$NOTARY_ZIP" --keychain-profile "$PRISM_NOTARY_PROFILE" --wait
+        rm -f "$NOTARY_ZIP"
+        xcrun stapler staple "$APP_BUNDLE"
+    fi
+else
+    if [ -d "$RESOURCE_BUNDLE" ]; then
+        codesign --force --sign - "$RESOURCE_BUNDLE"
+    fi
+    codesign --force --sign - "$APP_BUNDLE"
+fi
 
 echo "Built $APP_BUNDLE"
