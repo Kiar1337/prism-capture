@@ -9,6 +9,22 @@ import QuartzCore
 
 /// Zero-copy Metal capture renderer supporting 10-bit HDR/EDR, multi-pass GPU effects,
 /// offscreen processed snapshots, and hardware-encoded processed video output.
+///
+/// Synchronization:
+/// - `configLock` (`OSAllocatedUnfairLock`): guards `metalLayer`, `display`, `edrHeadroom`,
+///   `customLUTTexture`, `customLUTSize`, `customLUTDomainMin`, `customLUTDomainInvRange`,
+///   `customEffectPipeline`, `customEffectOffscreenPipeline`, `ghostingResetGeneration`,
+///   `colorResetGeneration`, `_detectedHDRSignal`, `_detectedHDRTransfer`, `_detectedDisplayP3Primaries`.
+/// - `pipelineCacheLock` (`OSAllocatedUnfairLock`): guards `unpackPipelineCache`,
+///   `displayPipelineCache`, `halationPipelineCache`.
+/// - `presentStateLock` (`OSAllocatedUnfairLock`): guards pending-present count, last commit time,
+///   VSync skip count, and active render path label.
+/// - `snapshotPath.lock` (`NSLock`): guards `snapshotTexture` and `snapshotPath` mutable state.
+/// - `recordingPath.lock` (`NSLock`): guards `recordingPath` mutable state.
+/// - Preview render thread (`com.prism.metal.render`) only: `previewPath` mutable state,
+///   `renderedColorResetGeneration`, `lastMatrixWidth`, `lastMatrixHeight`, `lastMatrixPixelFormat`,
+///   `colorAttachmentCheckCounter`, `lastObservedMatrixMode`, `lastObservedPrimariesMode`,
+///   `lastObservedTransferMode`.
 public final class MetalRenderer: @unchecked Sendable {
     private struct RenderUniforms {
         var scale: SIMD2<Float>
@@ -128,7 +144,11 @@ public final class MetalRenderer: @unchecked Sendable {
     private let dummyHalationTexture: MTLTexture
     /// Everything one output (preview, snapshot or recording) keeps between frames: its command
     /// queue, its render pass descriptors, its scratch/history textures, and its ghosting generation.
-    /// Snapshot and recording paths are used under `lock`; the preview path only from the render thread.
+    ///
+    /// Synchronization:
+    /// - `snapshotPath` and `recordingPath`: `lock` (`NSLock`) guards `passState`, `ghostingGeneration`,
+    ///   `textureCache`, and the reusable `MTLRenderPassDescriptor` instances.
+    /// - `previewPath`: accessed exclusively from the serial `com.prism.metal.render` queue (no lock).
     private final class RenderPath: @unchecked Sendable {
         let queue: MTLCommandQueue
         /// Dedicated CoreVideo texture cache per path (`CVMetalTextureCache` is not thread-safe).

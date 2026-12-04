@@ -13,6 +13,15 @@ import VideoToolbox
 /// without a decoder glitch (an audible tick) at every join. Instead the raw PCM of the last
 /// buffered window is kept, and saving encodes it once as a single continuous track, then joins
 /// the video segments by passthrough (no video re-encoding).
+///
+/// Synchronization:
+/// - `fastState`, `audioIssueLock`, `activeExportCountLock` (`OSAllocatedUnfairLock`): guard
+///   cross-thread arming/backlog state, `lastSaveAudioIssue`, and in-flight export counts.
+/// - `writerQueue` (serial `DispatchQueue`): guards `sessionDir`, `activeWriter`, `activeVideoInput`,
+///   `activeSegmentURL`, `activeSegmentStartPTS`, `lastVideoPTS`, `lastVideoDuration`, `segmentIndex`,
+///   `completedSegments`, `sourceFormat`, `audioHistory`, `targetDurationSeconds`, `bitrateMbps`,
+///   `codec`, `hasAudio`, `isSavingReplay`, `hasSweptStaleDirectories`, `sessionGeneration`.
+/// - Immutable after `init`: `segmentDurationSeconds`.
 public final class ReplayBufferManager: @unchecked Sendable {
     public static let supportedDurations: [Int] = [15, 30, 60]
     public static let defaultSegmentDurationSeconds: Double = 5.0
@@ -337,6 +346,7 @@ public final class ReplayBufferManager: @unchecked Sendable {
         to outputDirectory: URL,
         completion: @escaping @Sendable (Result<URL, Error>) -> Void
     ) {
+        dispatchPrecondition(condition: .onQueue(writerQueue))
         let targetSecs = Double(targetDurationSeconds)
         let chosen = Self.selectRecentSegments(from: completedSegments, targetDurationSeconds: targetSecs)
         guard let first = chosen.first, let last = chosen.last else {
@@ -500,6 +510,7 @@ public final class ReplayBufferManager: @unchecked Sendable {
     }
 
     private func appendAudioHistoryLocked(_ buffer: CMSampleBuffer) {
+        dispatchPrecondition(condition: .onQueue(writerQueue))
         let pts = CMSampleBufferGetPresentationTimeStamp(buffer)
         if let last = audioHistory.last, pts <= CMSampleBufferGetPresentationTimeStamp(last) {
             return
@@ -597,6 +608,7 @@ public final class ReplayBufferManager: @unchecked Sendable {
     }
 
     private func handleVideoSampleLocked(_ sampleBuffer: CMSampleBuffer) {
+        dispatchPrecondition(condition: .onQueue(writerQueue))
         let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
         guard pts.isValid else { return }
 
@@ -643,6 +655,7 @@ public final class ReplayBufferManager: @unchecked Sendable {
     }
 
     private func openNextSegmentLocked() {
+        dispatchPrecondition(condition: .onQueue(writerQueue))
         guard let sessionDir, let format = sourceFormat else { return }
         try? FileManager.default.createDirectory(at: sessionDir, withIntermediateDirectories: true)
         segmentIndex += 1
@@ -686,6 +699,7 @@ public final class ReplayBufferManager: @unchecked Sendable {
     /// Ends the active segment exactly at `boundary`, opens the next one, and calls `completion`
     /// once the finished segment is on disk (or immediately if there was nothing to finish).
     private func rotateActiveSegmentLocked(boundary: CMTime, completion: (@Sendable () -> Void)?) {
+        dispatchPrecondition(condition: .onQueue(writerQueue))
         guard let writer = activeWriter, let segURL = activeSegmentURL,
               writer.status == .writing, activeSegmentStartPTS.isValid, lastVideoPTS.isValid,
               boundary.isValid,
@@ -736,6 +750,7 @@ public final class ReplayBufferManager: @unchecked Sendable {
     }
 
     private func pruneOldSegmentsLocked() {
+        dispatchPrecondition(condition: .onQueue(writerQueue))
         // Keep enough completed segments to cover targetDurationSeconds + 1 extra safety segment.
         let maxBuffered = Double(targetDurationSeconds) + segmentDurationSeconds
         var total = completedSegments.reduce(0.0) { $0 + $1.durationSeconds }
@@ -747,6 +762,7 @@ public final class ReplayBufferManager: @unchecked Sendable {
     }
 
     private func teardownActiveWriterOnlyLocked() {
+        dispatchPrecondition(condition: .onQueue(writerQueue))
         activeWriter?.cancelWriting()
         if let url = activeSegmentURL {
             try? FileManager.default.removeItem(at: url)
@@ -759,6 +775,7 @@ public final class ReplayBufferManager: @unchecked Sendable {
     }
 
     private func teardownLocked(removeDirectory: Bool) {
+        dispatchPrecondition(condition: .onQueue(writerQueue))
         sessionGeneration &+= 1
         isSavingReplay = false
         teardownActiveWriterOnlyLocked()

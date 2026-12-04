@@ -9,9 +9,17 @@ import os
 /// Low-latency stereo circular buffer with jitter prebuffering and smooth drift clamping.
 ///
 /// The reader is CoreAudio's real-time render thread, so it never blocks: it takes the lock with
-/// `os_unfair_lock_trylock` and outputs silence for that one cycle if the writer happens to hold it.
-/// The lock is an `os_unfair_lock` (which donates priority to its owner, unlike `NSLock`), and the
-/// writer's critical section is a bounded two-segment copy rather than a per-sample loop.
+/// `os_unfair_lock_trylock` (with a bounded 100 µs retry) and outputs silence for that one cycle
+/// if the writer happens to hold it. The lock is an `os_unfair_lock` (which donates priority to
+/// its owner, unlike `NSLock`), and the writer's critical section is a bounded two-segment copy.
+///
+/// Synchronization:
+/// - `lockPtr` (`os_unfair_lock`): guards `storage`, `writeIndex`, `readIndex`, `availableFrames`,
+///   `extraDelayFrames`, `isPrimed`, `smoothedGain`, `underrunCount`, `driftDropCount`,
+///   `rewindCount`, `trylockMissCount`, `framesPlayedSinceClear`, `framesWrittenSinceRewind`,
+///   `lastRawLeft`, `lastRawRight`.
+/// - Real-time reader thread only: `pendingTrylockMisses` (flushed into `trylockMissCount` under
+///   `lockPtr` on the next acquired read).
 public final class AudioRingBuffer: @unchecked Sendable {
     public struct Diagnostics: Sendable, Equatable {
         public let trylockMisses: UInt64
@@ -363,6 +371,21 @@ public final class AudioRingBuffer: @unchecked Sendable {
 }
 
 /// Receives UAC / capture audio sample buffers and plays them with low latency through `AVAudioEngine`.
+///
+/// Synchronization:
+/// - `monitorState` (`OSAllocatedUnfairLock`): guards `volume`, `isMuted`, `audioDelayMs`, `peakLevel`
+///   (real-time render callback only uses `withLockIfAvailable`).
+/// - `fastStartState` (`OSAllocatedUnfairLock`): guards `isRunning`, `activeSampleRate`, `delayDirty`
+///   for the `captureOutput` steady-state fast path.
+/// - `engineLock` (`NSLock`): guards `audioEngine`, `sourceNode`, `activeSampleRate`,
+///   `activeOutputDeviceID`, `activeOutputHardwareSampleRate`, `desiredSampleRate`,
+///   `selectedOutputDeviceUID`, `shouldBeRunning`, `isRebuildScheduled`, `isRebuildInProgress`,
+///   `needsPostBuildRebuild`, `buildingSampleRate`, `startupRetryCount`, `rebuildBackoffUntil`,
+///   `consecutiveFailedBuilds`, `appliedDelayFrames`, `configObserver`, `defaultOutputListenerBlock`,
+///   `devicesListenerBlock`, `onOutputConfigurationChanged`.
+/// - Capture audio queue (`com.prism.capture.audio`) only: `scratchStereo`, `ablStorage`.
+/// - Configured before capture starts / read on `com.prism.capture.audio`: `recordingManager`,
+///   `replayBufferManager`, `sourceAudioSession`.
 public final class AudioEngine: NSObject, AVCaptureAudioDataOutputSampleBufferDelegate, @unchecked Sendable {
     private let ringBuffer = AudioRingBuffer()
     public var ringBufferDiagnostics: AudioRingBuffer.Diagnostics {

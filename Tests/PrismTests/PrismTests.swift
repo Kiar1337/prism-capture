@@ -3562,7 +3562,7 @@ struct PrismTests {
         #expect(engine.notices.contains { $0.source == .replay && $0.severity == .info && $0.message.localizedCaseInsensitiveContains("resumed") })
     }
 
-    @Test("AudioRingBuffer defaults to 1536/1920 for lowest latency and conceals slow-clock drift without clicks")
+    @Test("AudioRingBuffer defaults to 1536/1920 for lowest latency and conceals slow-clock drift without clicks", .timeLimit(.minutes(5)))
     func audioRingBufferSlowClockRewindConcealment() {
         // Verify R2 defaults: maxBufferedFrames = 1920, targetClampFrames = 1536.
         do {

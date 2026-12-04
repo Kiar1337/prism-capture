@@ -163,6 +163,14 @@ public struct RecordingConfig: Equatable, Codable, Sendable {
 
 /// Records incoming video and audio sample buffers using hardware-accelerated encoding
 /// on a dedicated utility queue so the live Metal preview never blocks.
+///
+/// Synchronization:
+/// - `activeLock`, `processedModeLock`, `sessionBusyLock`, `pendingVideoFrames`, `droppedVideoFrames`
+///   (`OSAllocatedUnfairLock`): guard their respective cross-thread flags and counters.
+/// - `writeQueue` (serial `DispatchQueue`): guards `assetWriter`, `videoInput`, `pixelBufferAdaptor`,
+///   `audioInput`, `isWriting`, `isFinalizing`, `sessionStarted`, `currentOutputURL`,
+///   `pendingStopCompletions`, `lastAppendedVideoPTS`.
+/// - Configured at init/setup before capture starts: `onRecordingError`.
 public final class RecordingManager: @unchecked Sendable {
     // userInitiated (below the userInteractive capture/render queues) so the writer is not starved
     // under load and falls behind, which is what lets frames pile up.
@@ -659,6 +667,7 @@ public final class RecordingManager: @unchecked Sendable {
 
     /// Appends a GPU-rendered frame. Runs on the writer queue.
     private func appendRenderedFrameLocked(_ pixelBuffer: CVPixelBuffer, at pts: CMTime, writer: AVAssetWriter) {
+        dispatchPrecondition(condition: .onQueue(writeQueue))
         guard self.isWriting,
               self.assetWriter === writer,
               writer.status == .writing,
@@ -707,6 +716,7 @@ public final class RecordingManager: @unchecked Sendable {
     }
 
     private func handleWriterFailureLocked(_ writer: AVAssetWriter) {
+        dispatchPrecondition(condition: .onQueue(writeQueue))
         let error = writer.error ?? NSError(
             domain: "com.prism.recording",
             code: -4,
@@ -805,6 +815,7 @@ public final class RecordingManager: @unchecked Sendable {
     }
 
     private func cleanupLocked(onlyIfWriterMatches writer: AVAssetWriter) {
+        dispatchPrecondition(condition: .onQueue(writeQueue))
         guard assetWriter === writer else { return }
         assetWriter = nil
         videoInput = nil

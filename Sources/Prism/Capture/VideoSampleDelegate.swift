@@ -10,6 +10,14 @@ import os
 ///
 /// Hands frames immediately to a dedicated `.userInteractive` Metal render thread via a 1-slot
 /// latest-frame mailbox so `videoQueue` never stalls on GPU encoding or `CAMetalLayer.nextDrawable()`.
+///
+/// Synchronization:
+/// - `stateLock` (`OSAllocatedUnfairLock`): guards `isFrozen`, `needsFreezePixelBuffer`,
+///   `frozenPixelBuffer`, `pendingScreenshots`, `pendingOverscanRequests`, `startupFramesToInspect`.
+/// - `mailboxLock` (`OSAllocatedUnfairLock`): guards `pendingRenderBuffer` (written on `videoQueue`,
+///   consumed on `renderQueue`).
+/// - Immutable after `init`: `session`, `renderer`, `latencyTracker`, `recordingManager`,
+///   `replayBufferManager`, `ciContext`, `snapshotQueue`, `renderQueue`, `renderTrigger`.
 final class VideoSampleDelegate: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, @unchecked Sendable {
     private struct ScreenshotRequest {
         let includeEffects: Bool
