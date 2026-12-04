@@ -17,9 +17,12 @@ public final class AudioRingBuffer: @unchecked Sendable {
         public let trylockMisses: UInt64
         public let underruns: UInt64
         public let driftDrops: UInt64
+        public let rewindCount: UInt64
     }
 
     private static let trylockRetryBudgetNanoseconds: UInt64 = 100_000 // ~100 µs (<1% of a 10.7 ms quantum)
+    private static let rewindFrames = 512
+    private static let rewindCrossfadeFrames = 32
 
     private let capacityFrames: Int
     private let prebufferFrames: Int
@@ -36,6 +39,14 @@ public final class AudioRingBuffer: @unchecked Sendable {
     private var smoothedGain: Float = -1
     private var underrunCount: UInt64 = 0
     private var driftDropCount: UInt64 = 0
+    private var rewindCount: UInt64 = 0
+    /// Frames played since the last `clear()`, capped at `rewindFrames`; prevents replaying stale storage.
+    private var framesPlayedSinceClear = 0
+    /// New frames written since the last rewind, capped at `rewindFrames`; prevents looping on a stalled source.
+    private var framesWrittenSinceRewind = 0
+    /// Last raw (pre-gain) stereo sample played; held during rewind crossfade when no unread frames remain.
+    private var lastRawLeft: Float = 0
+    private var lastRawRight: Float = 0
     /// Updated only while holding `lockPtr` (flushed from `pendingTrylockMisses` on next acquired read).
     private var trylockMissCount: UInt64 = 0
     /// Reader-only counter on CoreAudio's render thread; never read from other threads.
@@ -45,8 +56,9 @@ public final class AudioRingBuffer: @unchecked Sendable {
     public init(
         capacityFrames: Int = 32768,
         prebufferFrames: Int = 512,
-        maxBufferedFrames: Int = 2304,
-        targetClampFrames: Int = 1280
+        // 1536/1920 chosen for lowest latency (AUDIT_2026-12-02 P9, AUDIT_2026-12-03 R2)
+        maxBufferedFrames: Int = 1920,
+        targetClampFrames: Int = 1536
     ) {
         let safeCap = max(capacityFrames, 1)
         self.capacityFrames = safeCap
@@ -81,7 +93,8 @@ public final class AudioRingBuffer: @unchecked Sendable {
         let snapshot = Diagnostics(
             trylockMisses: trylockMissCount,
             underruns: underrunCount,
-            driftDrops: driftDropCount
+            driftDrops: driftDropCount,
+            rewindCount: rewindCount
         )
         unlock()
         return snapshot
@@ -115,7 +128,12 @@ public final class AudioRingBuffer: @unchecked Sendable {
         smoothedGain = -1
         underrunCount = 0
         driftDropCount = 0
+        rewindCount = 0
         trylockMissCount = 0
+        framesPlayedSinceClear = 0
+        framesWrittenSinceRewind = 0
+        lastRawLeft = 0
+        lastRawRight = 0
         unlock()
     }
 
@@ -178,6 +196,9 @@ public final class AudioRingBuffer: @unchecked Sendable {
             readIndex = (readIndex + overflow) % capacityFrames
         }
         availableFrames = min(availableFrames + count, capacityFrames)
+        if framesWrittenSinceRewind < Self.rewindFrames {
+            framesWrittenSinceRewind = min(Self.rewindFrames, framesWrittenSinceRewind + count)
+        }
 
         if !isPrimed && availableFrames >= prebufferFrames + extraDelayFrames {
             isPrimed = true
@@ -225,6 +246,51 @@ public final class AudioRingBuffer: @unchecked Sendable {
             return 0
         }
 
+        // Slow-clock rewind concealment: replay the last 512 frames with a 32-frame crossfade
+        // instead of underrunning and re-priming. Guarded so a stalled source rewinds at most
+        // once and stale storage from before `clear()` is never replayed.
+        if availableFrames < frameCount,
+           capacityFrames >= Self.rewindFrames,
+           availableFrames + Self.rewindFrames <= capacityFrames,
+           framesPlayedSinceClear >= Self.rewindFrames,
+           framesWrittenSinceRewind >= Self.rewindFrames {
+            let oldReadIndex = readIndex
+            let unread = availableFrames
+            let newReadIndex = (readIndex - Self.rewindFrames + capacityFrames) % capacityFrames
+            let fadeCount = Self.rewindCrossfadeFrames
+            let holdL: Float
+            let holdR: Float
+            if unread > 0 {
+                let lastUnreadIdx = ((oldReadIndex + unread - 1) % capacityFrames) * 2
+                holdL = storage[lastUnreadIdx]
+                holdR = storage[lastUnreadIdx + 1]
+            } else {
+                holdL = lastRawLeft
+                holdR = lastRawRight
+            }
+            for i in 0..<fadeCount {
+                let fromL: Float
+                let fromR: Float
+                if i < unread {
+                    let oldIdx = ((oldReadIndex + i) % capacityFrames) * 2
+                    fromL = storage[oldIdx]
+                    fromR = storage[oldIdx + 1]
+                } else {
+                    fromL = holdL
+                    fromR = holdR
+                }
+                let newIdx = ((newReadIndex + i) % capacityFrames) * 2
+                let t = Float(i) / Float(fadeCount)
+                let oneMinusT = 1.0 - t
+                storage[newIdx] = fromL * oneMinusT + storage[newIdx] * t
+                storage[newIdx + 1] = fromR * oneMinusT + storage[newIdx + 1] * t
+            }
+            readIndex = newReadIndex
+            availableFrames += Self.rewindFrames
+            framesWrittenSinceRewind = 0
+            rewindCount &+= 1
+        }
+
         let toRead = min(frameCount, availableFrames)
         if smoothedGain < 0 {
             smoothedGain = gain
@@ -265,6 +331,15 @@ public final class AudioRingBuffer: @unchecked Sendable {
         }
         smoothedGain = abs(gain - curGain) < 0.0001 ? gain : curGain
 
+        if toRead > 0 {
+            let lastIdx = ((readIndex - 1 + capacityFrames) % capacityFrames) * 2
+            lastRawLeft = storage[lastIdx]
+            lastRawRight = storage[lastIdx + 1]
+            if framesPlayedSinceClear < Self.rewindFrames {
+                framesPlayedSinceClear = min(Self.rewindFrames, framesPlayedSinceClear + toRead)
+            }
+        }
+
         if toRead < frameCount {
             // Smoothly fade out the last few read samples to prevent an underrun click
             let fadeTail = min(16, toRead)
@@ -276,6 +351,8 @@ public final class AudioRingBuffer: @unchecked Sendable {
             }
             (left + toRead).update(repeating: 0, count: frameCount - toRead)
             (right + toRead).update(repeating: 0, count: frameCount - toRead)
+            lastRawLeft = 0
+            lastRawRight = 0
             isPrimed = false
             underrunCount &+= 1
         }

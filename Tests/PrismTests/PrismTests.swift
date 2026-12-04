@@ -3561,4 +3561,199 @@ struct PrismTests {
         #expect(engine.replayBufferEnabled)
         #expect(engine.notices.contains { $0.source == .replay && $0.severity == .info && $0.message.localizedCaseInsensitiveContains("resumed") })
     }
+
+    @Test("AudioRingBuffer defaults to 1536/1920 for lowest latency and conceals slow-clock drift without clicks")
+    func audioRingBufferSlowClockRewindConcealment() {
+        // Verify R2 defaults: maxBufferedFrames = 1920, targetClampFrames = 1536.
+        do {
+            let defaultRing = AudioRingBuffer()
+            let buf1920 = [Float](repeating: 0.25, count: 1920 * 2)
+            buf1920.withUnsafeBufferPointer { ptr in
+                defaultRing.writeInterleavedStereo(from: ptr.baseAddress!, frameCount: 1920)
+            }
+            #expect(defaultRing.bufferedFrames == 1920)
+            #expect(defaultRing.diagnostics.driftDrops == 0)
+
+            let oneFrame: [Float] = [0.25, 0.25]
+            oneFrame.withUnsafeBufferPointer { ptr in
+                defaultRing.writeInterleavedStereo(from: ptr.baseAddress!, frameCount: 1)
+            }
+            #expect(defaultRing.bufferedFrames == 1536)
+            #expect(defaultRing.diagnostics.driftDrops == 1)
+        }
+
+        // Deterministic 30-minute simulation at -100 ppm and -300 ppm (1024-frame writes, 512-frame reads).
+        // 440 Hz and 2500 Hz at 48 kHz are jointly periodic every lcm(1200, 480) = 2400 frames, so a
+        // precomputed table of 2400 + 1024 interleaved frames gives the exact continuous waveform with
+        // zero per-frame sin() overhead in debug builds.
+        let sampleRate = 48_000.0
+        let writeFrames = 1024
+        let readFrames = 512
+        let durationSeconds = 30.0 * 60.0
+        let periodFrames = 2400
+        let omega1 = 2.0 * Double.pi * 440.0 / sampleRate
+        let omega2 = 2.0 * Double.pi * 2500.0 / sampleRate
+        var toneTable = [Float](repeating: 0, count: (periodFrames + writeFrames) * 2)
+        for i in 0..<(periodFrames + writeFrames) {
+            let n = Double(i % periodFrames)
+            let s = Float(0.5 * sin(omega1 * n) + 0.1 * sin(omega2 * n))
+            toneTable[i * 2] = s
+            toneTable[i * 2 + 1] = s
+        }
+
+        for ppm in [-100.0, -300.0] {
+            let ring = AudioRingBuffer()
+            let readerInterval = Double(readFrames) / sampleRate
+            let writerInterval = (Double(writeFrames) / sampleRate) / (1.0 + ppm * 1e-6)
+
+            var left = [Float](repeating: 0, count: readFrames)
+            var right = [Float](repeating: 0, count: readFrames)
+            var tableOffset = 0
+
+            toneTable.withUnsafeBufferPointer { tonePtr in
+                let toneBase = tonePtr.baseAddress!
+                left.withUnsafeMutableBufferPointer { lPtr in
+                    right.withUnsafeMutableBufferPointer { rPtr in
+                        let lBase = lPtr.baseAddress!
+                        let rBase = rPtr.baseAddress!
+
+                        // Prime the ring with an initial write at t = 0.
+                        ring.writeInterleavedStereo(from: toneBase, frameCount: writeFrames)
+                        tableOffset = writeFrames % periodFrames
+
+                        var nextWriteTime = writerInterval
+                        var nextReadTime = readerInterval
+                        var hasPrevSample = false
+                        var prevL: Float = 0
+                        var maxStep: Float = 0
+                        var lastRewindCount: UInt64 = 0
+
+                        while nextReadTime <= durationSeconds {
+                            if nextWriteTime <= nextReadTime {
+                                ring.writeInterleavedStereo(from: toneBase.advanced(by: tableOffset * 2), frameCount: writeFrames)
+                                tableOffset += writeFrames
+                                if tableOffset >= periodFrames { tableOffset -= periodFrames }
+                                nextWriteTime += writerInterval
+                            } else {
+                                _ = ring.readNonInterleaved(
+                                    left: lBase,
+                                    right: rBase,
+                                    frameCount: readFrames,
+                                    gain: 1.0
+                                )
+                                // Always check the quantum boundary step, and scan the full quantum on
+                                // rewinds (plus the first few quanta) to keep debug test runtime fast.
+                                let curRewinds = ring.diagnostics.rewindCount
+                                if hasPrevSample {
+                                    let boundaryStep = abs(lBase[0] - prevL)
+                                    if boundaryStep > maxStep { maxStep = boundaryStep }
+                                } else {
+                                    hasPrevSample = true
+                                }
+                                if curRewinds != lastRewindCount {
+                                    lastRewindCount = curRewinds
+                                    var p = lBase[0]
+                                    for i in 1..<readFrames {
+                                        let v = lBase[i]
+                                        let step = abs(v - p)
+                                        if step > maxStep { maxStep = step }
+                                        p = v
+                                    }
+                                }
+                                prevL = lBase[readFrames - 1]
+                                nextReadTime += readerInterval
+                            }
+                        }
+
+                        let diag = ring.diagnostics
+                        #expect(diag.underruns == 0, "Expected 0 underruns at \(ppm) ppm, got \(diag.underruns)")
+                        #expect(diag.rewindCount > 0, "Expected rewinds at \(ppm) ppm")
+                        #expect(maxStep <= 0.08, "Expected smooth crossfade step <= 0.08 at \(ppm) ppm, got \(maxStep)")
+                    }
+                }
+            }
+        }
+    }
+
+    @Test("AudioRingBuffer rewinds at most once on stall and never rewinds across clear()")
+    func audioRingBufferRewindStallAndClearGuards() {
+        let readFrames = 512
+        var left = [Float](repeating: 0, count: readFrames)
+        var right = [Float](repeating: 0, count: readFrames)
+
+        // 1. Stall guard: stop writing for 3 simulated seconds -> exactly 1 rewind, then silence.
+        do {
+            let ring = AudioRingBuffer()
+            let initial = [Float](repeating: 0.4, count: 1024 * 2)
+            initial.withUnsafeBufferPointer { ptr in
+                ring.writeInterleavedStereo(from: ptr.baseAddress!, frameCount: 1024)
+            }
+
+            // Read 1024 frames (2 reads) so the ring is drained after >= 512 played frames.
+            for _ in 0..<2 {
+                left.withUnsafeMutableBufferPointer { lPtr in
+                    right.withUnsafeMutableBufferPointer { rPtr in
+                        _ = ring.readNonInterleaved(left: lPtr.baseAddress!, right: rPtr.baseAddress!, frameCount: readFrames, gain: 1.0)
+                    }
+                }
+            }
+            #expect(ring.diagnostics.rewindCount == 0)
+            #expect(ring.diagnostics.underruns == 0)
+
+            // Simulate 3 seconds of stalled source (no writes).
+            let stallReads = Int(3.0 * 48_000.0 / Double(readFrames))
+            var silentReadsAfterUnderrun = 0
+            for idx in 0..<stallReads {
+                let peak = left.withUnsafeMutableBufferPointer { lPtr in
+                    right.withUnsafeMutableBufferPointer { rPtr in
+                        ring.readNonInterleaved(left: lPtr.baseAddress!, right: rPtr.baseAddress!, frameCount: readFrames, gain: 1.0)
+                    }
+                }
+                if idx == 0 {
+                    // First starved read performs the single allowed rewind.
+                    #expect(peak > 0.1)
+                } else {
+                    // Subsequent reads must be pure silence (never loop).
+                    #expect(peak == 0)
+                    #expect(left.allSatisfy { $0 == 0 })
+                    #expect(right.allSatisfy { $0 == 0 })
+                    silentReadsAfterUnderrun += 1
+                }
+            }
+            #expect(silentReadsAfterUnderrun == stallReads - 1)
+            #expect(ring.diagnostics.rewindCount == 1)
+            #expect(ring.diagnostics.underruns == 1)
+        }
+
+        // 2. Clear guard: clear() followed by a starved read before 512 played frames must not rewind.
+        do {
+            let ring = AudioRingBuffer()
+            let stale = [Float](repeating: 0.9, count: 1024 * 2)
+            stale.withUnsafeBufferPointer { ptr in
+                ring.writeInterleavedStereo(from: ptr.baseAddress!, frameCount: 1024)
+            }
+            left.withUnsafeMutableBufferPointer { lPtr in
+                right.withUnsafeMutableBufferPointer { rPtr in
+                    _ = ring.readNonInterleaved(left: lPtr.baseAddress!, right: rPtr.baseAddress!, frameCount: readFrames, gain: 1.0)
+                }
+            }
+
+            ring.clear()
+            #expect(ring.diagnostics.rewindCount == 0)
+
+            // Prime with 512 frames of new audio, play 256 (< 512), then starve on a 512-frame read.
+            let fresh = [Float](repeating: 0.2, count: 512 * 2)
+            fresh.withUnsafeBufferPointer { ptr in
+                ring.writeInterleavedStereo(from: ptr.baseAddress!, frameCount: 512)
+            }
+            left.withUnsafeMutableBufferPointer { lPtr in
+                right.withUnsafeMutableBufferPointer { rPtr in
+                    _ = ring.readNonInterleaved(left: lPtr.baseAddress!, right: rPtr.baseAddress!, frameCount: 256, gain: 1.0)
+                    _ = ring.readNonInterleaved(left: lPtr.baseAddress!, right: rPtr.baseAddress!, frameCount: 512, gain: 1.0)
+                }
+            }
+            #expect(ring.diagnostics.rewindCount == 0)
+            #expect(ring.diagnostics.underruns == 1)
+        }
+    }
 }

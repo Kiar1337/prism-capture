@@ -955,6 +955,11 @@ private struct LatencyHUDView: View {
                             value: "\(audioDiag.driftDrops)",
                             valueColor: .white.opacity(0.82)
                         )
+                        metricLabel(
+                            title: "Rewind",
+                            value: "\(audioDiag.rewindCount)",
+                            valueColor: .white.opacity(0.82)
+                        )
                     }
                 }
                 .font(.system(.caption2, design: .monospaced))

@@ -112,7 +112,7 @@ public final class CaptureEngine {
             }
         }
     }
-    public private(set) var audioDiagnostics = AudioRingBuffer.Diagnostics(trylockMisses: 0, underruns: 0, driftDrops: 0)
+    public private(set) var audioDiagnostics = AudioRingBuffer.Diagnostics(trylockMisses: 0, underruns: 0, driftDrops: 0, rewindCount: 0)
     public var replayBufferSeconds: Int = 30 {
         didSet {
             let clamped = ReplayBufferManager.supportedDurations.contains(replayBufferSeconds) ? replayBufferSeconds : 30
