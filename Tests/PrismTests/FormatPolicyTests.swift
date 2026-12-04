@@ -1,0 +1,267 @@
+import AppKit
+import AVFoundation
+import CoreAudio
+import CoreMedia
+import CoreVideo
+import Testing
+import UniformTypeIdentifiers
+@testable import Prism
+
+extension PrismTests {
+    @Test("FourCC formatting and native pixel format preference")
+    func pixelFormatSelection() {
+        #expect(PixelFormatClassifier.fourCCString(kCVPixelFormatType_422YpCbCr8) == "2vuy")
+        #expect(PixelFormatClassifier.fourCCString(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange) == "420v")
+
+        let available: [OSType] = [
+            kCVPixelFormatType_32BGRA,
+            kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+            kCVPixelFormatType_422YpCbCr8
+        ]
+
+        // Should keep native 2vuy when supported
+        let pickedNative = PixelFormatClassifier.preferredPixelFormat(
+            nativeSubType: kCVPixelFormatType_422YpCbCr8,
+            available: available
+        )
+        #expect(pickedNative == kCVPixelFormatType_422YpCbCr8)
+
+        // When native is compressed (e.g. MJPEG 'dmb1'), should pick NV12 (420v) over 2vuy
+        let pickedFallback = PixelFormatClassifier.preferredPixelFormat(
+            nativeSubType: 0x646D6231,
+            available: available
+        )
+        #expect(pickedFallback == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange)
+    }
+
+    @Test("Lowest-latency format picker prefers 60fps uncompressed")
+    @MainActor
+    func formatPickerPrefersHighFPSUncompressed() {
+        let formats = [
+            VideoFormatOption(
+                id: "4k30",
+                formatIndex: 0,
+                width: 3840,
+                height: 2160,
+                mediaSubType: kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+                pixelFormatName: "420v",
+                maxFPS: 30,
+                minFPS: 30
+            ),
+            VideoFormatOption(
+                id: "1080p60-420v-mjpeg",
+                formatIndex: 1,
+                width: 1920,
+                height: 1080,
+                mediaSubType: kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+                pixelFormatName: "420v",
+                maxFPS: 60,
+                minFPS: 60,
+                isDecompressedFromCompressed: true
+            ),
+            VideoFormatOption(
+                id: "1080p60-2vuy",
+                formatIndex: 2,
+                width: 1920,
+                height: 1080,
+                mediaSubType: kCVPixelFormatType_422YpCbCr8,
+                pixelFormatName: "2vuy",
+                maxFPS: 60,
+                minFPS: 60
+            )
+        ]
+
+        let best = CaptureEngine.pickLowestLatencyFormat(from: formats)
+        #expect(best?.id == "1080p60-2vuy")
+        #expect(formats[1].displayName == "1920×1080 • 60 fps • MJPEG")
+    }
+
+    @Test("USBLinkInspector parses AVCaptureDevice uniqueID and speed tiers")
+    func usbLinkParsingAndSpeedTiers() {
+        let parsed = USBLinkInspector.parseAVCaptureUniqueID("0x14200000046d085e")
+        #expect(parsed?.locationID == 0x14200000)
+        #expect(parsed?.vendorID == 0x046d)
+        #expect(parsed?.productID == 0x085e)
+        #expect(USBLinkInspector.parseAVCaptureUniqueID("FaceTimeHD") == nil)
+
+        let usb2 = USBLinkInfo.from(rawSpeed: 2)
+        #expect(usb2.isBottleneckedFor1080p60)
+        #expect(usb2.label == "USB 2.0 • 480 Mbps")
+
+        let usb3 = USBLinkInfo.from(rawSpeed: 3)
+        #expect(!usb3.isBottleneckedFor1080p60)
+        #expect(usb3.label == "USB 3.0 • 5 Gbps")
+    }
+
+    @MainActor
+    @Test("Bottleneck adaptation respects USB link budget and steps down cleanly")
+    func bandwidthBottleneckSelectionAndFallback() {
+        let raw1080 = VideoFormatOption(
+            id: "1080p60-yuvs",
+            formatIndex: 0,
+            width: 1920,
+            height: 1080,
+            mediaSubType: kCVPixelFormatType_422YpCbCr8_yuvs,
+            pixelFormatName: "yuvs",
+            maxFPS: 60,
+            minFPS: 60
+        )
+        let mjpeg1080 = VideoFormatOption(
+            id: "1080p60-420v-mjpeg",
+            formatIndex: 1,
+            width: 1920,
+            height: 1080,
+            mediaSubType: kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+            pixelFormatName: "420v",
+            maxFPS: 60,
+            minFPS: 60,
+            isDecompressedFromCompressed: true
+        )
+        let raw720 = VideoFormatOption(
+            id: "720p60-yuvs",
+            formatIndex: 2,
+            width: 1280,
+            height: 720,
+            mediaSubType: kCVPixelFormatType_422YpCbCr8_yuvs,
+            pixelFormatName: "yuvs",
+            maxFPS: 60,
+            minFPS: 60
+        )
+
+        let formats = [raw1080, mjpeg1080, raw720]
+        let usb2 = USBLinkInfo.from(rawSpeed: 2) // 480 Mbps (~320 Mbps payload ceiling)
+        let usb3 = USBLinkInfo.from(rawSpeed: 4) // 10 Gbps
+
+        // USB 3.1 chooses raw 1080p60 yuvs
+        let chosenUSB3 = CaptureEngine.pickLowestLatencyFormat(from: formats, usbLink: usb3)
+        #expect(chosenUSB3?.id == raw1080.id)
+
+        // USB 2.0 avoids choking on 1.99 Gbps yuvs and selects 1080p60 MJPEG (~186 Mbps)
+        let chosenUSB2 = CaptureEngine.pickLowestLatencyFormat(from: formats, usbLink: usb2)
+        #expect(chosenUSB2?.id == mjpeg1080.id)
+
+        // Failsafe manual override ignores link budget when respectLinkBudget == false
+        let forced = CaptureEngine.pickLowestLatencyFormat(from: formats, usbLink: usb2, respectLinkBudget: false)
+        #expect(forced?.id == raw1080.id)
+
+        // Live runtime bottleneck fallback steps down from raw 1080p60 yuvs -> 1080p60 MJPEG
+        let fallback = CaptureEngine.pickBottleneckFallbackFormat(from: formats, current: raw1080)
+        #expect(fallback?.id == mjpeg1080.id)
+    }
+
+    @Test("Generic compressed codec labels, bandwidth scaling, and v210 10-bit fallback")
+    func genericCompressedAndTenBitDetection() {
+        let mjpegFmt = VideoFormatOption(
+            id: "mjpeg",
+            formatIndex: 0,
+            width: 1920,
+            height: 1080,
+            mediaSubType: kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+            pixelFormatName: "420v",
+            maxFPS: 60,
+            minFPS: 60,
+            isDecompressedFromCompressed: true,
+            decompressedSourceFourCC: "dmb1"
+        )
+        let h264Fmt = VideoFormatOption(
+            id: "avc1",
+            formatIndex: 1,
+            width: 1920,
+            height: 1080,
+            mediaSubType: kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+            pixelFormatName: "420v",
+            maxFPS: 60,
+            minFPS: 60,
+            isDecompressedFromCompressed: true,
+            decompressedSourceFourCC: "avc1"
+        )
+        let hevcFmt = VideoFormatOption(
+            id: "hvc1",
+            formatIndex: 2,
+            width: 1920,
+            height: 1080,
+            mediaSubType: kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+            pixelFormatName: "420v",
+            maxFPS: 60,
+            minFPS: 60,
+            isDecompressedFromCompressed: true,
+            decompressedSourceFourCC: "hvc1"
+        )
+
+        #expect(mjpegFmt.compressedCodecLabel == "MJPEG")
+        #expect(h264Fmt.compressedCodecLabel == "H.264")
+        #expect(hevcFmt.compressedCodecLabel == "HEVC")
+        #expect(mjpegFmt.shortResolutionLabel == "1080p")
+        #expect(mjpegFmt.codecOrPixelLabel == "MJPEG")
+        #expect(mjpegFmt.displayName == "1920×1080 • 60 fps • MJPEG")
+        #expect(h264Fmt.displayName == "1920×1080 • 60 fps • H.264")
+        #expect(hevcFmt.displayName == "1920×1080 • 60 fps • HEVC")
+        let nearWholeFPS = VideoFormatOption(
+            id: "uvc60",
+            formatIndex: 3,
+            width: 1920,
+            height: 1080,
+            mediaSubType: kCVPixelFormatType_422YpCbCr8_yuvs,
+            pixelFormatName: "yuvs",
+            maxFPS: 60.00024,
+            minFPS: 60.0
+        )
+        #expect(nearWholeFPS.displayName == "1920×1080 • 60 fps • yuvs")
+        let ntscFPS = VideoFormatOption(
+            id: "ntsc60",
+            formatIndex: 4,
+            width: 1920,
+            height: 1080,
+            mediaSubType: kCVPixelFormatType_422YpCbCr8_yuvs,
+            pixelFormatName: "yuvs",
+            maxFPS: 59.94,
+            minFPS: 59.94
+        )
+        #expect(ntscFPS.displayName == "1920×1080 • 59.94 fps • yuvs")
+        #expect(mjpegFmt.estimatedBandwidthMbps > h264Fmt.estimatedBandwidthMbps)
+        #expect(h264Fmt.estimatedBandwidthMbps > hevcFmt.estimatedBandwidthMbps)
+
+        // v210 10-bit format should prefer 10-bit bi-planar zero-copy output over 8-bit formats
+        #expect(PixelFormatClassifier.is10BitFormat(kCVPixelFormatType_422YpCbCr10))
+        let pickedTenBit = PixelFormatClassifier.preferredPixelFormat(
+            nativeSubType: kCVPixelFormatType_422YpCbCr10,
+            available: [
+                kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
+                kCVPixelFormatType_422YpCbCr10BiPlanarVideoRange,
+                kCVPixelFormatType_32BGRA
+            ]
+        )
+        #expect(pickedTenBit == kCVPixelFormatType_422YpCbCr10BiPlanarVideoRange)
+    }
+
+    @Test("Startup YUV filter detects all-zero green-flash buffers and accepts valid black YUV frames")
+    func uninitializedYUVStartupGreenFrameDetection() throws {
+        var zeroYuvsBuf: CVPixelBuffer?
+        #expect(CVPixelBufferCreate(kCFAllocatorDefault, 64, 64, kCVPixelFormatType_422YpCbCr8_yuvs, nil, &zeroYuvsBuf) == kCVReturnSuccess)
+        let zeroYuvs = try #require(zeroYuvsBuf)
+
+        CVPixelBufferLockBaseAddress(zeroYuvs, [])
+        let base = try #require(CVPixelBufferGetBaseAddress(zeroYuvs)).assumingMemoryBound(to: UInt8.self)
+        let bpr = CVPixelBufferGetBytesPerRow(zeroYuvs)
+        memset(base, 0, bpr * 64)
+        CVPixelBufferUnlockBaseAddress(zeroYuvs, [])
+
+        // All-zero YUVS (Y=0, U=0, V=0 -> decodes to bright green) must be flagged as uninitialized
+        #expect(CaptureEngine.isUninitializedYUVFrame(zeroYuvs))
+
+        // Fill with valid video-range black: Y=16, U=128, V=128
+        CVPixelBufferLockBaseAddress(zeroYuvs, [])
+        for y in 0..<64 {
+            let row = base.advanced(by: y * bpr)
+            for x in 0..<(64 / 2) {
+                row[x * 4 + 0] = 16
+                row[x * 4 + 1] = 128
+                row[x * 4 + 2] = 16
+                row[x * 4 + 3] = 128
+            }
+        }
+        CVPixelBufferUnlockBaseAddress(zeroYuvs, [])
+
+        #expect(!CaptureEngine.isUninitializedYUVFrame(zeroYuvs))
+    }
+}

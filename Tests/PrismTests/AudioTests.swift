@@ -1,0 +1,588 @@
+import AppKit
+import AVFoundation
+import CoreAudio
+import CoreMedia
+import CoreVideo
+import Testing
+import UniformTypeIdentifiers
+@testable import Prism
+
+extension PrismTests {
+    @Test("Audio device auto-matching pairs USB-C capture card audio")
+    @MainActor
+    func audioDeviceMatching() {
+        let video = VideoDeviceOption(
+            id: "cam-link-video",
+            localizedName: "Elgato Cam Link 4K",
+            manufacturer: "Elgato",
+            isExternal: true,
+            usbLink: USBLinkInfo.from(rawSpeed: 3),
+            formats: []
+        )
+        let audioDevices = [
+            AudioDeviceOption(id: "builtin-mic", localizedName: "MacBook Pro Microphone", manufacturer: "Apple"),
+            AudioDeviceOption(id: "cam-link-audio", localizedName: "Cam Link 4K Audio", manufacturer: "Elgato")
+        ]
+
+        let matched = CaptureEngine.matchAudioDevice(for: video, in: audioDevices)
+        #expect(matched?.id == "cam-link-audio")
+    }
+
+    @Test("AudioRingBuffer clamps drift and reads stereo frames cleanly")
+    func audioRingBufferDriftClamping() {
+        let ring = AudioRingBuffer(
+            capacityFrames: 2048,
+            prebufferFrames: 10,
+            maxBufferedFrames: 512,
+            targetClampFrames: 128
+        )
+        let inputFrames = 600
+        let interleaved = (0..<(inputFrames * 2)).map { Float($0 % 2 == 0 ? 0.5 : -0.5) }
+
+        interleaved.withUnsafeBufferPointer { ptr in
+            ring.writeInterleavedStereo(from: ptr.baseAddress!, frameCount: inputFrames)
+        }
+
+        // Since 600 > maxBufferedFrames (512), it should clamp down to 128 frames
+        #expect(ring.bufferedFrames == 128)
+
+        var left = [Float](repeating: 0, count: 64)
+        var right = [Float](repeating: 0, count: 64)
+        let peak = left.withUnsafeMutableBufferPointer { lPtr in
+            right.withUnsafeMutableBufferPointer { rPtr in
+                ring.readNonInterleaved(
+                    left: lPtr.baseAddress!,
+                    right: rPtr.baseAddress!,
+                    frameCount: 64,
+                    gain: 1.0
+                )
+            }
+        }
+
+        #expect(ring.bufferedFrames == 64)
+        #expect(abs(peak - 0.5) < 0.001)
+        #expect(abs(left[0] - 0.5) < 0.001) // Crossfaded drift clamp preserves continuous amplitude without dipping to silence
+        #expect(abs(left[32] - 0.5) < 0.001)
+        #expect(abs(right[32] + 0.5) < 0.001)
+    }
+
+    @Test("Audio auto-matching excludes USB headsets/microphones and matches card vendor")
+    @MainActor
+    func audioDeviceMatchingSafety() {
+        let genericCapture = VideoDeviceOption(
+            id: "vid-1",
+            localizedName: "UltraHD Video Grabber",
+            manufacturer: "Elgato Systems",
+            isExternal: true,
+            usbLink: USBLinkInfo(speedTier: .superSpeed, label: "USB 3.0", isBottleneckedFor1080p60: false),
+            formats: []
+        )
+
+        let usbHeadset = AudioDeviceOption(
+            id: "aud-headset",
+            localizedName: "USB Gaming Headset Microphone",
+            manufacturer: "Logitech"
+        )
+        let vendorAudio = AudioDeviceOption(
+            id: "aud-elgato",
+            localizedName: "Digital HDMI Input",
+            manufacturer: "Elgato Systems"
+        )
+
+        let matched = CaptureEngine.matchAudioDevice(for: genericCapture, in: [usbHeadset, vendorAudio])
+        #expect(matched?.id == "aud-elgato")
+
+        // When only a USB headset/mic exists, generic external video fallback must not latch onto it
+        let noMatch = CaptureEngine.matchAudioDevice(for: genericCapture, in: [usbHeadset])
+        #expect(noMatch == nil)
+    }
+
+    @Test("Audio auto-matching prefers the same USB device and never a same-brand microphone")
+    @MainActor
+    func audioMatchingPrefersSameUSBDevice() {
+        let camLink = VideoDeviceOption(
+            id: "0x142000000fd9007b",
+            localizedName: "Elgato Cam Link 4K",
+            manufacturer: "Elgato",
+            isExternal: true,
+            usbLink: nil,
+            formats: []
+        )
+        let wave = AudioDeviceOption(id: "AppleUSBAudioEngine:Elgato:Wave:3:0x21100000:1", localizedName: "Elgato Wave:3", manufacturer: "Elgato")
+        let brandMic = AudioDeviceOption(id: "brand-mic", localizedName: "Elgato Microphone", manufacturer: "Elgato")
+        let cardAudio = AudioDeviceOption(id: "AppleUSBAudioEngine:Elgato:Cam Link 4K:0x14200000:2", localizedName: "Cam Link 4K", manufacturer: "Elgato")
+
+        // Same locationID wins even though the microphones are listed first.
+        #expect(CaptureEngine.matchAudioDevice(for: camLink, in: [wave, brandMic, cardAudio])?.id == cardAudio.id)
+        // With only microphones from the same brand, nothing is matched.
+        #expect(CaptureEngine.matchAudioDevice(for: camLink, in: [wave, brandMic]) == nil)
+    }
+
+    @Test("PCM audio conversion handles packed/container Int24, mono Int16, bounds checks, and big-endian rejection")
+    func pcmAudioConversionFormatsAndBounds() {
+        var out: [Float] = []
+
+        // 1) Packed 24-bit little-endian interleaved stereo (-0.5 on L = -4194304 = 0xC00000, +0.25 on R = +2097152 = 0x200000)
+        var packedBytes: [UInt8] = [
+            0x00, 0x00, 0xC0, // L0
+            0x00, 0x00, 0x20, // R0
+            0x00, 0x00, 0x40, // L1 (+0.5)
+            0xFF, 0xFF, 0x7F  // R1 (~+1.0)
+        ]
+        let packedASBD = AudioStreamBasicDescription(
+            mSampleRate: 48000,
+            mFormatID: kAudioFormatLinearPCM,
+            mFormatFlags: kAudioFormatFlagIsSignedInteger | kAudioFormatFlagIsPacked,
+            mBytesPerPacket: 6,
+            mFramesPerPacket: 1,
+            mBytesPerFrame: 6,
+            mChannelsPerFrame: 2,
+            mBitsPerChannel: 24,
+            mReserved: 0
+        )
+        let okPacked = packedBytes.withUnsafeMutableBytes { raw -> Bool in
+            var list = AudioBufferList(
+                mNumberBuffers: 1,
+                mBuffers: AudioBuffer(mNumberChannels: 2, mDataByteSize: UInt32(raw.count), mData: raw.baseAddress)
+            )
+            return withUnsafeMutablePointer(to: &list) { ptr in
+                AudioEngine.convertPCMToStereoFloat(
+                    abl: UnsafeMutableAudioBufferListPointer(ptr),
+                    asbd: packedASBD,
+                    frameCount: 2,
+                    into: &out
+                )
+            }
+        }
+        #expect(okPacked)
+        #expect(abs(out[0] - (-0.5)) < 0.001)
+        #expect(abs(out[1] - 0.25) < 0.001)
+        #expect(abs(out[2] - 0.5) < 0.001)
+        #expect(out[3] > 0.999 && out[3] <= 1.0)
+
+        // 2) Undersized buffer rejected safely without out-of-bounds read
+        let rejectedShort = packedBytes.withUnsafeMutableBytes { raw -> Bool in
+            var list = AudioBufferList(
+                mNumberBuffers: 1,
+                mBuffers: AudioBuffer(mNumberChannels: 2, mDataByteSize: 6, mData: raw.baseAddress)
+            )
+            return withUnsafeMutablePointer(to: &list) { ptr in
+                AudioEngine.convertPCMToStereoFloat(
+                    abl: UnsafeMutableAudioBufferListPointer(ptr),
+                    asbd: packedASBD,
+                    frameCount: 2,
+                    into: &out
+                )
+            }
+        }
+        #expect(!rejectedShort)
+
+        // 3) 24-bit aligned-low inside 32-bit container (mono -> stereo duplication)
+        var int24Container: [Int32] = [-4_194_304, 2_097_152]
+        let containerASBD = AudioStreamBasicDescription(
+            mSampleRate: 48000,
+            mFormatID: kAudioFormatLinearPCM,
+            mFormatFlags: kAudioFormatFlagIsSignedInteger,
+            mBytesPerPacket: 4,
+            mFramesPerPacket: 1,
+            mBytesPerFrame: 4,
+            mChannelsPerFrame: 1,
+            mBitsPerChannel: 24,
+            mReserved: 0
+        )
+        let okContainer = int24Container.withUnsafeMutableBytes { raw -> Bool in
+            var list = AudioBufferList(
+                mNumberBuffers: 1,
+                mBuffers: AudioBuffer(mNumberChannels: 1, mDataByteSize: UInt32(raw.count), mData: raw.baseAddress)
+            )
+            return withUnsafeMutablePointer(to: &list) { ptr in
+                AudioEngine.convertPCMToStereoFloat(
+                    abl: UnsafeMutableAudioBufferListPointer(ptr),
+                    asbd: containerASBD,
+                    frameCount: 2,
+                    into: &out
+                )
+            }
+        }
+        #expect(okContainer)
+        #expect(abs(out[0] - (-0.5)) < 0.001 && abs(out[1] - (-0.5)) < 0.001)
+        #expect(abs(out[2] - 0.25) < 0.001 && abs(out[3] - 0.25) < 0.001)
+
+        // 4) Big-endian LPCM rejected cleanly
+        var bigEndianASBD = packedASBD
+        bigEndianASBD.mFormatFlags |= kAudioFormatFlagIsBigEndian
+        let okBE = packedBytes.withUnsafeMutableBytes { raw -> Bool in
+            var list = AudioBufferList(
+                mNumberBuffers: 1,
+                mBuffers: AudioBuffer(mNumberChannels: 2, mDataByteSize: UInt32(raw.count), mData: raw.baseAddress)
+            )
+            return withUnsafeMutablePointer(to: &list) { ptr in
+                AudioEngine.convertPCMToStereoFloat(
+                    abl: UnsafeMutableAudioBufferListPointer(ptr),
+                    asbd: bigEndianASBD,
+                    frameCount: 2,
+                    into: &out
+                )
+            }
+        }
+        #expect(!okBE)
+    }
+
+    @Test("AudioRingBuffer honors configurable sync delay frames and persists audioDelayMs")
+    func audioSyncDelayOffset() throws {
+        let ring = AudioRingBuffer(
+            capacityFrames: 8192,
+            prebufferFrames: 64,
+            maxBufferedFrames: 512,
+            targetClampFrames: 128
+        )
+        ring.setDelayFrames(256) // effective prebuffer = 320 frames
+
+        let chunk = [Float](repeating: 0.4, count: 128 * 2)
+        chunk.withUnsafeBufferPointer { ptr in
+            ring.writeInterleavedStereo(from: ptr.baseAddress!, frameCount: 128)
+        }
+
+        // Only 128 frames written (< 320 effective prebuffer) -> output stays silent while priming
+        var left = [Float](repeating: 1, count: 64)
+        var right = [Float](repeating: 1, count: 64)
+        let silentPeak = left.withUnsafeMutableBufferPointer { lPtr in
+            right.withUnsafeMutableBufferPointer { rPtr in
+                ring.readNonInterleaved(left: lPtr.baseAddress!, right: rPtr.baseAddress!, frameCount: 64, gain: 1.0)
+            }
+        }
+        #expect(silentPeak == 0)
+
+        // Write 256 more frames (total 384 >= 320) -> now primed and plays smoothly
+        chunk.withUnsafeBufferPointer { ptr in
+            ring.writeInterleavedStereo(from: ptr.baseAddress!, frameCount: 128)
+            ring.writeInterleavedStereo(from: ptr.baseAddress!, frameCount: 128)
+        }
+        let activePeak = left.withUnsafeMutableBufferPointer { lPtr in
+            right.withUnsafeMutableBufferPointer { rPtr in
+                ring.readNonInterleaved(left: lPtr.baseAddress!, right: rPtr.baseAddress!, frameCount: 64, gain: 1.0)
+            }
+        }
+        #expect(abs(activePeak - 0.4) < 0.001)
+
+        // Preferences persistence round-trip
+        var prefs = AppPreferences()
+        prefs.audioDelayMs = 45
+        prefs.display.scalingMode = .integer
+        let encoded = try JSONEncoder().encode(prefs)
+        let decoded = try JSONDecoder().decode(AppPreferences.self, from: encoded)
+        #expect(decoded.audioDelayMs == 45)
+        #expect(decoded.display.scalingMode == .integer)
+    }
+
+    @Test("Battle: AudioRingBuffer & PCM converter survive NaN/Inf poisoning, overflow frameCounts, and concurrent stress")
+    func battleAudioPoisoningAndConcurrency() async {
+        // 1. NaN, +Inf, -Inf, and huge amplitude samples at muted (0.0), unity (1.0), and 200% boost (2.0)
+        let ring = AudioRingBuffer(capacityFrames: 4096, prebufferFrames: 64, maxBufferedFrames: 1024, targetClampFrames: 256)
+        var poisoned = [Float](repeating: 0, count: 512 * 2)
+        for i in 0..<512 {
+            switch i % 6 {
+            case 0: poisoned[i * 2] = .nan; poisoned[i * 2 + 1] = .signalingNaN
+            case 1: poisoned[i * 2] = .infinity; poisoned[i * 2 + 1] = -.infinity
+            case 2: poisoned[i * 2] = 1e20; poisoned[i * 2 + 1] = -1e20
+            case 3: poisoned[i * 2] = .leastNonzeroMagnitude; poisoned[i * 2 + 1] = -.leastNonzeroMagnitude
+            case 4: poisoned[i * 2] = 0.99; poisoned[i * 2 + 1] = -0.99
+            default: poisoned[i * 2] = 0.5; poisoned[i * 2 + 1] = -0.5
+            }
+        }
+
+        for gain: Float in [0.0, 1.0, 2.0] {
+            ring.clear()
+            poisoned.withUnsafeBufferPointer { ptr in
+                ring.writeInterleavedStereo(from: ptr.baseAddress!, frameCount: 512)
+            }
+            var left = [Float](repeating: .nan, count: 256)
+            var right = [Float](repeating: .nan, count: 256)
+            let peak = ring.readNonInterleaved(left: &left, right: &right, frameCount: 256, gain: gain)
+            #expect(peak.isFinite && peak >= 0 && peak <= 1.0)
+            for i in 0..<256 {
+                #expect(left[i].isFinite && abs(left[i]) <= 1.0)
+                #expect(right[i].isFinite && abs(right[i]) <= 1.0)
+            }
+        }
+
+        // 2. Degenerate ring buffer config clamps cleanly without crashing
+        let tinyRing = AudioRingBuffer(capacityFrames: 0, prebufferFrames: 999, maxBufferedFrames: 999, targetClampFrames: 999)
+        var oneFrame: [Float] = [0.5, -0.5]
+        tinyRing.writeInterleavedStereo(from: &oneFrame, frameCount: 1)
+        var outL: [Float] = [0]
+        var outR: [Float] = [0]
+        _ = tinyRing.readNonInterleaved(left: &outL, right: &outR, frameCount: 1, gain: 1.0)
+        #expect(outL[0].isFinite && outR[0].isFinite)
+
+        // 3. Malformed PCM inputs (overflowing frameCount, zero channels, truncated byte size) must not OOM or crash
+        var tinyPCM: [Int16] = [100, -100, 200, -200]
+        var dest: [Float] = []
+        tinyPCM.withUnsafeMutableBytes { raw in
+            var list = AudioBufferList(
+                mNumberBuffers: 1,
+                mBuffers: AudioBuffer(mNumberChannels: 2, mDataByteSize: UInt32(raw.count), mData: raw.baseAddress)
+            )
+            let abl = UnsafeMutableAudioBufferListPointer(&list)
+            var asbd = AudioStreamBasicDescription(
+                mSampleRate: 48000,
+                mFormatID: kAudioFormatLinearPCM,
+                mFormatFlags: kAudioFormatFlagIsSignedInteger | kAudioFormatFlagIsPacked,
+                mBytesPerPacket: 4,
+                mFramesPerPacket: 1,
+                mBytesPerFrame: 4,
+                mChannelsPerFrame: 2,
+                mBitsPerChannel: 16,
+                mReserved: 0
+            )
+            // Overflowing / absurd frameCount must fail bounds check BEFORE allocating `dest`
+            #expect(!AudioEngine.convertPCMToStereoFloat(abl: abl, asbd: asbd, frameCount: Int.max / 2, into: &dest))
+            #expect(dest.isEmpty)
+            #expect(!AudioEngine.convertPCMToStereoFloat(abl: abl, asbd: asbd, frameCount: 100_000, into: &dest))
+            #expect(dest.isEmpty)
+            // Zero channels rejected
+            asbd.mChannelsPerFrame = 0
+            #expect(!AudioEngine.convertPCMToStereoFloat(abl: abl, asbd: asbd, frameCount: 1, into: &dest))
+        }
+
+        // 4. AudioEngine non-finite volume clamping
+        let audioEngine = AudioEngine()
+        audioEngine.volume = .nan
+        #expect(audioEngine.volume == 1.0)
+        audioEngine.volume = .infinity
+        #expect(audioEngine.volume == 1.0)
+        audioEngine.volume = -10.0
+        #expect(audioEngine.volume == 0.0)
+        audioEngine.volume = 5.0
+        #expect(audioEngine.volume == 2.0)
+
+        // 5. Concurrent writer + reader + delay-changer stress test
+        let stressRing = AudioRingBuffer()
+        await withTaskGroup(of: Bool.self) { group in
+            group.addTask {
+                let chunk = [Float](repeating: 0.25, count: 256 * 2)
+                for _ in 0..<400 {
+                    chunk.withUnsafeBufferPointer { ptr in
+                        stressRing.writeInterleavedStereo(from: ptr.baseAddress!, frameCount: 256)
+                    }
+                }
+                return true
+            }
+            group.addTask {
+                var l = [Float](repeating: 0, count: 256)
+                var r = [Float](repeating: 0, count: 256)
+                for i in 0..<400 {
+                    let g: Float = (i % 7 == 0) ? 0.0 : 1.5
+                    let p = stressRing.readNonInterleaved(left: &l, right: &r, frameCount: 256, gain: g)
+                    if !p.isFinite { return false }
+                }
+                return true
+            }
+            group.addTask {
+                for i in 0..<100 {
+                    stressRing.setDelayFrames((i % 5) * 2400)
+                    if i % 25 == 0 { stressRing.clear() }
+                }
+                return true
+            }
+            for await ok in group {
+                #expect(ok)
+            }
+        }
+    }
+
+    @Test("AudioRingBuffer defaults to 1536/1920 for lowest latency and conceals slow-clock drift without clicks", .timeLimit(.minutes(5)))
+    func audioRingBufferSlowClockRewindConcealment() {
+        // Verify R2 defaults: maxBufferedFrames = 1920, targetClampFrames = 1536.
+        do {
+            let defaultRing = AudioRingBuffer()
+            let buf1920 = [Float](repeating: 0.25, count: 1920 * 2)
+            buf1920.withUnsafeBufferPointer { ptr in
+                defaultRing.writeInterleavedStereo(from: ptr.baseAddress!, frameCount: 1920)
+            }
+            #expect(defaultRing.bufferedFrames == 1920)
+            #expect(defaultRing.diagnostics.driftDrops == 0)
+
+            let oneFrame: [Float] = [0.25, 0.25]
+            oneFrame.withUnsafeBufferPointer { ptr in
+                defaultRing.writeInterleavedStereo(from: ptr.baseAddress!, frameCount: 1)
+            }
+            #expect(defaultRing.bufferedFrames == 1536)
+            #expect(defaultRing.diagnostics.driftDrops == 1)
+        }
+
+        // Deterministic 30-minute simulation at -100 ppm and -300 ppm (1024-frame writes, 512-frame reads).
+        // 440 Hz and 2500 Hz at 48 kHz are jointly periodic every lcm(1200, 480) = 2400 frames, so a
+        // precomputed table of 2400 + 1024 interleaved frames gives the exact continuous waveform with
+        // zero per-frame sin() overhead in debug builds.
+        let sampleRate = 48_000.0
+        let writeFrames = 1024
+        let readFrames = 512
+        let durationSeconds = 30.0 * 60.0
+        let periodFrames = 2400
+        let omega1 = 2.0 * Double.pi * 440.0 / sampleRate
+        let omega2 = 2.0 * Double.pi * 2500.0 / sampleRate
+        var toneTable = [Float](repeating: 0, count: (periodFrames + writeFrames) * 2)
+        for i in 0..<(periodFrames + writeFrames) {
+            let n = Double(i % periodFrames)
+            let s = Float(0.5 * sin(omega1 * n) + 0.1 * sin(omega2 * n))
+            toneTable[i * 2] = s
+            toneTable[i * 2 + 1] = s
+        }
+
+        for ppm in [-100.0, -300.0] {
+            let ring = AudioRingBuffer()
+            let readerInterval = Double(readFrames) / sampleRate
+            let writerInterval = (Double(writeFrames) / sampleRate) / (1.0 + ppm * 1e-6)
+
+            var left = [Float](repeating: 0, count: readFrames)
+            var right = [Float](repeating: 0, count: readFrames)
+            var tableOffset = 0
+
+            toneTable.withUnsafeBufferPointer { tonePtr in
+                let toneBase = tonePtr.baseAddress!
+                left.withUnsafeMutableBufferPointer { lPtr in
+                    right.withUnsafeMutableBufferPointer { rPtr in
+                        let lBase = lPtr.baseAddress!
+                        let rBase = rPtr.baseAddress!
+
+                        // Prime the ring with an initial write at t = 0.
+                        ring.writeInterleavedStereo(from: toneBase, frameCount: writeFrames)
+                        tableOffset = writeFrames % periodFrames
+
+                        var nextWriteTime = writerInterval
+                        var nextReadTime = readerInterval
+                        var hasPrevSample = false
+                        var prevL: Float = 0
+                        var maxStep: Float = 0
+                        var lastRewindCount: UInt64 = 0
+
+                        while nextReadTime <= durationSeconds {
+                            if nextWriteTime <= nextReadTime {
+                                ring.writeInterleavedStereo(from: toneBase.advanced(by: tableOffset * 2), frameCount: writeFrames)
+                                tableOffset += writeFrames
+                                if tableOffset >= periodFrames { tableOffset -= periodFrames }
+                                nextWriteTime += writerInterval
+                            } else {
+                                _ = ring.readNonInterleaved(
+                                    left: lBase,
+                                    right: rBase,
+                                    frameCount: readFrames,
+                                    gain: 1.0
+                                )
+                                // Always check the quantum boundary step, and scan the full quantum on
+                                // rewinds (plus the first few quanta) to keep debug test runtime fast.
+                                let curRewinds = ring.diagnostics.rewindCount
+                                if hasPrevSample {
+                                    let boundaryStep = abs(lBase[0] - prevL)
+                                    if boundaryStep > maxStep { maxStep = boundaryStep }
+                                } else {
+                                    hasPrevSample = true
+                                }
+                                if curRewinds != lastRewindCount {
+                                    lastRewindCount = curRewinds
+                                    var p = lBase[0]
+                                    for i in 1..<readFrames {
+                                        let v = lBase[i]
+                                        let step = abs(v - p)
+                                        if step > maxStep { maxStep = step }
+                                        p = v
+                                    }
+                                }
+                                prevL = lBase[readFrames - 1]
+                                nextReadTime += readerInterval
+                            }
+                        }
+
+                        let diag = ring.diagnostics
+                        #expect(diag.underruns == 0, "Expected 0 underruns at \(ppm) ppm, got \(diag.underruns)")
+                        #expect(diag.rewindCount > 0, "Expected rewinds at \(ppm) ppm")
+                        #expect(maxStep <= 0.08, "Expected smooth crossfade step <= 0.08 at \(ppm) ppm, got \(maxStep)")
+                    }
+                }
+            }
+        }
+    }
+
+    @Test("AudioRingBuffer rewinds at most once on stall and never rewinds across clear()")
+    func audioRingBufferRewindStallAndClearGuards() {
+        let readFrames = 512
+        var left = [Float](repeating: 0, count: readFrames)
+        var right = [Float](repeating: 0, count: readFrames)
+
+        // 1. Stall guard: stop writing for 3 simulated seconds -> exactly 1 rewind, then silence.
+        do {
+            let ring = AudioRingBuffer()
+            let initial = [Float](repeating: 0.4, count: 1024 * 2)
+            initial.withUnsafeBufferPointer { ptr in
+                ring.writeInterleavedStereo(from: ptr.baseAddress!, frameCount: 1024)
+            }
+
+            // Read 1024 frames (2 reads) so the ring is drained after >= 512 played frames.
+            for _ in 0..<2 {
+                left.withUnsafeMutableBufferPointer { lPtr in
+                    right.withUnsafeMutableBufferPointer { rPtr in
+                        _ = ring.readNonInterleaved(left: lPtr.baseAddress!, right: rPtr.baseAddress!, frameCount: readFrames, gain: 1.0)
+                    }
+                }
+            }
+            #expect(ring.diagnostics.rewindCount == 0)
+            #expect(ring.diagnostics.underruns == 0)
+
+            // Simulate 3 seconds of stalled source (no writes).
+            let stallReads = Int(3.0 * 48_000.0 / Double(readFrames))
+            var silentReadsAfterUnderrun = 0
+            for idx in 0..<stallReads {
+                let peak = left.withUnsafeMutableBufferPointer { lPtr in
+                    right.withUnsafeMutableBufferPointer { rPtr in
+                        ring.readNonInterleaved(left: lPtr.baseAddress!, right: rPtr.baseAddress!, frameCount: readFrames, gain: 1.0)
+                    }
+                }
+                if idx == 0 {
+                    // First starved read performs the single allowed rewind.
+                    #expect(peak > 0.1)
+                } else {
+                    // Subsequent reads must be pure silence (never loop).
+                    #expect(peak == 0)
+                    #expect(left.allSatisfy { $0 == 0 })
+                    #expect(right.allSatisfy { $0 == 0 })
+                    silentReadsAfterUnderrun += 1
+                }
+            }
+            #expect(silentReadsAfterUnderrun == stallReads - 1)
+            #expect(ring.diagnostics.rewindCount == 1)
+            #expect(ring.diagnostics.underruns == 1)
+        }
+
+        // 2. Clear guard: clear() followed by a starved read before 512 played frames must not rewind.
+        do {
+            let ring = AudioRingBuffer()
+            let stale = [Float](repeating: 0.9, count: 1024 * 2)
+            stale.withUnsafeBufferPointer { ptr in
+                ring.writeInterleavedStereo(from: ptr.baseAddress!, frameCount: 1024)
+            }
+            left.withUnsafeMutableBufferPointer { lPtr in
+                right.withUnsafeMutableBufferPointer { rPtr in
+                    _ = ring.readNonInterleaved(left: lPtr.baseAddress!, right: rPtr.baseAddress!, frameCount: readFrames, gain: 1.0)
+                }
+            }
+
+            ring.clear()
+            #expect(ring.diagnostics.rewindCount == 0)
+
+            // Prime with 512 frames of new audio, play 256 (< 512), then starve on a 512-frame read.
+            let fresh = [Float](repeating: 0.2, count: 512 * 2)
+            fresh.withUnsafeBufferPointer { ptr in
+                ring.writeInterleavedStereo(from: ptr.baseAddress!, frameCount: 512)
+            }
+            left.withUnsafeMutableBufferPointer { lPtr in
+                right.withUnsafeMutableBufferPointer { rPtr in
+                    _ = ring.readNonInterleaved(left: lPtr.baseAddress!, right: rPtr.baseAddress!, frameCount: 256, gain: 1.0)
+                    _ = ring.readNonInterleaved(left: lPtr.baseAddress!, right: rPtr.baseAddress!, frameCount: 512, gain: 1.0)
+                }
+            }
+            #expect(ring.diagnostics.rewindCount == 0)
+            #expect(ring.diagnostics.underruns == 1)
+        }
+    }
+}
