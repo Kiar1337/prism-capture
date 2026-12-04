@@ -181,7 +181,7 @@ RESOURCE_BUNDLE="$RESOURCES_DIR/${APP_NAME}_${APP_NAME}.bundle"
 ENTITLEMENTS_FILE="$ROOT_DIR/Prism.entitlements"
 
 if [ -n "${PRISM_SIGN_IDENTITY:-}" ]; then
-    echo "Signing $APP_BUNDLE with identity: $PRISM_SIGN_IDENTITY"
+    echo "Signing $APP_BUNDLE with configured identity"
     if [ -d "$RESOURCE_BUNDLE" ]; then
         codesign --force --timestamp --sign "$PRISM_SIGN_IDENTITY" "$RESOURCE_BUNDLE"
     fi

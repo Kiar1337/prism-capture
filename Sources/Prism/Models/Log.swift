@@ -15,4 +15,5 @@ enum PrismLog {
     static let replay = Logger(subsystem: subsystem, category: "replay")
     static let render = Logger(subsystem: subsystem, category: "render")
     static let persistence = Logger(subsystem: subsystem, category: "persistence")
+    static let lifecycle = Logger(subsystem: subsystem, category: "lifecycle")
 }

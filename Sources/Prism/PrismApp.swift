@@ -1,19 +1,43 @@
 import AppKit
 import SwiftUI
 
+@MainActor
 final class PrismAppDelegate: NSObject, NSApplicationDelegate {
     weak var captureEngine: CaptureEngine?
     weak var settingsModel: SettingsModel?
+    private var userHasActivatedApp = false
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        if NSApp.isActive {
+            userHasActivatedApp = true
+        }
         DispatchQueue.main.async {
             NSHelpManager.shared.registerBooks(in: .main)
             Self.pruneRedundantMenus()
         }
     }
 
-    @MainActor
+    func applicationDidBecomeActive(_ notification: Notification) {
+        userHasActivatedApp = true
+    }
+
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        if let req = QuitRequestPolicy.currentQuitRequest() {
+            PrismLog.lifecycle.notice(
+                "Quit AppleEvent from pid \(req.senderPID ?? -1, privacy: .public) path \(req.senderPath ?? "unknown", privacy: .public) quitReason=\(req.hasQuitReason, privacy: .public)"
+            )
+            if QuitRequestPolicy.shouldDecline(
+                eventClass: req.eventClass,
+                eventID: req.eventID,
+                senderExecutablePath: req.senderPath,
+                senderIsAppleLinkd: req.senderIsAppleLinkd,
+                hasQuitReason: req.hasQuitReason,
+                userHasActivatedApp: userHasActivatedApp
+            ) {
+                PrismLog.lifecycle.notice("Declined Quit AppleEvent from linkd idle-lease cleanup")
+                return .terminateCancel
+            }
+        }
         guard let engine = captureEngine else {
             return .terminateNow
         }
