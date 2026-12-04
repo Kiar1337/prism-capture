@@ -70,7 +70,8 @@
     <ul>
         <li>Prism continuously rolls short hardware-encoded temporary video segments alongside raw PCM audio in memory.</li>
         <li>Press <kbd>&#8679;&#8984;L</kbd> (or click the Replay button in the control bar) to save the last 15, 30, or 60 seconds immediately.</li>
-        <li>Video segments are joined by lossless passthrough (no re-encoding), and buffered PCM audio is encoded once as a single continuous AAC track so there are zero audible clicks at segment boundaries.</li>
+        <li>Video segments are joined without re-encoding, and buffered PCM audio is encoded once as a single continuous AAC track so there are zero audible clicks at segment boundaries.</li>
+        <li><strong>Disk Use:</strong> While Instant Replay is on, Prism continuously writes temporary video (~9 GB per hour at 20 Mbps, scaling with bitrate), but only keeps the chosen replay length plus one 5-second segment on disk at a time.</li>
     </ul>
 
     <h2>Save Folder &amp; Safety Guards</h2>

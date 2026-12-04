@@ -86,7 +86,7 @@ All capture encoding runs asynchronously on dedicated offscreen GPU and media wr
   - **ProRes 422** (`.mov`, 24-bit LPCM) — edit-ready mezzanine quality.
   - **Target Bitrate:** `12`, `20`, `35`, `50 Mbps`, or **Custom** (`1–150 Mbps`) for H.264 and HEVC.
   - **Apply Filters & Color (Recordings):** Independent toggle from screenshots; renders GPU effects/aspect offscreen into recordings (encoding HDR as BT.2020 PQ) or records untouched raw frames. Bounded backlog with `Rec Drops` reported in the HUD.
-- **Instant Replay (`⌘⇧L`):** Enable **Instant Replay Buffer** in the Capture popover (`⌄`), *Capture* menu, or Settings (`⌘,`) for `15s`, `30s`, or `60s`. Press `⌘⇧L` to save via lossless video passthrough and one seamless continuous AAC audio track with zero audible join clicks.
+- **Instant Replay (`⌘⇧L`):** Enable **Instant Replay Buffer** in the Capture popover (`⌄`), *Capture* menu, or Settings (`⌘,`) for `15s`, `30s`, or `60s`. Press `⌘⇧L` to save: video segments are joined without re-encoding, alongside one seamless continuous AAC audio track with zero audible join clicks. While Instant Replay is enabled, Prism continuously writes temporary video (~9 GB per hour at the default 20 Mbps, scaling with bitrate), keeping only the chosen replay length plus one 5-second segment on disk at a time.
 - **Save Folder & Safety Guards:** Defaults to `~/Movies/Prism Capture`. Prism checks free disk space before recording, monitors free space during recording, and cleanly finalizes active recordings if disk space drops below `128 MB`, capture is interrupted, or you quit (`⌘Q`). Click **Show** on any save toast to reveal the file in Finder.
 
 ---

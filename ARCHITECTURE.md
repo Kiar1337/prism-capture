@@ -126,7 +126,7 @@ flowchart TD
     RES --> RES1["prismcapture.icon/ (Liquid Glass icon.json + artwork)"]
     RES --> RES2["Help/ (Apple Help Book HTML, CSS & sidebar script)"]
 
-    TESTS --> T1["PrismTests.swift (59 unit, GPU & battle tests)"]
+    TESTS --> T1["PrismTests.swift (Unit, GPU & battle tests)"]
 
     META --> B1["Package.swift (Swift 6 manifest, zero dependencies)"]
     META --> B2["build_app.sh (Release build, actool, metallib, hiutil, codesign)"]

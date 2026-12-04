@@ -16,7 +16,7 @@ Zero third-party dependencies — Apple system frameworks only.
 - **Scaling & Signal Controls:** Fit, Fill, and Integer scaling; Bicubic (Catmull-Rom), Smooth, Pixel, and Apple MetalFX (up to 2×) filters; zero-delay Blend/Bob deinterlacing; Anamorphic 4:3 → 16:9 with automatic black-bar Overscan Trim; optional VSync and Automatic Latency Compensator.
 - **Composable GPU Effects:** Linear-light CRT Scanlines & Phosphor optics, LCD Grid, LCD Ghosting (+1 frame), Monochrome, Vivid, Picture adjustments, 90° TATE Rotation/Flip, `.cube` 3D LUTs, and custom `.metal` shaders.
 - **Low-Latency Audio Routing:** Dedicated audio capture session with a non-blocking real-time ring buffer, automatic USB capture audio matching, selectable output device, `0–200%` monitoring gain, and `0–250 ms` audio sync delay.
-- **Recording, Instant Replay & Stills:** Hardware-accelerated H.264, HEVC (10-bit HDR), and ProRes 422 recording (`⌘⇧R`); `15s`/`30s`/`60s` Instant Replay buffer (`⌘⇧L`) with lossless video passthrough; PNG/JPEG/HEIC screenshots (`⌘S`) and clipboard copy (`⌘⇧C`), with optional baked-in filters.
+- **Recording, Instant Replay & Stills:** Hardware-accelerated H.264, HEVC (10-bit HDR), and ProRes 422 recording (`⌘⇧R`); `15s`/`30s`/`60s` Instant Replay buffer (`⌘⇧L`) where segments are joined without re-encoding; PNG/JPEG/HEIC screenshots (`⌘S`) and clipboard copy (`⌘⇧C`), with optional baked-in filters.
 - **Presets & Telemetry:** Saved per-device presets that follow capture cards across USB ports, IOKit USB link speed inspection (USB 1.0–USB4), and an optional Telemetry / Debug HUD (`⌘I`).
 
 ## Requirements
