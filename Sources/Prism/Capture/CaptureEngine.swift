@@ -62,8 +62,7 @@ public final class CaptureEngine {
     public var autoBandwidthAdaptation = true {
         didSet {
             guard autoBandwidthAdaptation != oldValue else { return }
-            autoFallbackAttempts = 0
-            resetBottleneckMonitors()
+            bandwidthMonitor.resetAll()
             if !autoBandwidthAdaptation {
                 bottleneckStatusMessage = nil
             }
@@ -135,12 +134,7 @@ public final class CaptureEngine {
     private let recordingManager = RecordingManager()
     private let replayBufferManager = ReplayBufferManager()
     private var recordingStartDate: Date?
-    private var sessionStartDate: Date?
-    private var lowFPSConsecutiveTicks = 0
-    private var dropWindowStartDate: Date?
-    private var dropWindowStartDrops = 0
-    private var dropWindowStartFrames = 0
-    private var autoFallbackAttempts = 0
+    private var bandwidthMonitor = BandwidthMonitor()
 
     private let session = AVCaptureSession()
     /// Dedicated audio-only capture session so USB audio crystal drift never slaves or stalls
@@ -522,8 +516,7 @@ public final class CaptureEngine {
         }
         isVideoFrozen = false
         selectedVideoDeviceID = id
-        autoFallbackAttempts = 0
-        resetBottleneckMonitors()
+        bandwidthMonitor.resetAll()
 
         let chosenFormat: VideoFormatOption?
         if let formatID, let manualFormat = deviceInfo.formats.first(where: { $0.id == formatID }) {
@@ -591,7 +584,7 @@ public final class CaptureEngine {
         if isManualOverride {
             bottleneckStatusMessage = nil
         }
-        resetBottleneckMonitors()
+        bandwidthMonitor.resetWindow()
         selectedFormatID = id
         configureAndStartSession(
             videoDeviceID: videoID,
@@ -997,8 +990,7 @@ public final class CaptureEngine {
         isDisplayP3SignalDetected = false
         bottleneckStatusMessage = nil
         isFormatManuallyOverridden = false
-        autoFallbackAttempts = 0
-        resetBottleneckMonitors()
+        bandwidthMonitor.resetAll()
         updateCaptureActivity(isCapturing: false)
         let session = self.session
         let audioSession = self.audioSession
@@ -1384,67 +1376,18 @@ public final class CaptureEngine {
         }
     }
 
-    private func resetBottleneckMonitors() {
-        sessionStartDate = Date()
-        lowFPSConsecutiveTicks = 0
-        dropWindowStartDate = nil
-        dropWindowStartDrops = 0
-        dropWindowStartFrames = 0
-    }
-
     private func evaluateBandwidthBottleneck(with s: LatencySnapshot) {
         guard isRunning,
               !isRecording,
               autoBandwidthAdaptation,
-              !isFormatManuallyOverridden,
-              autoFallbackAttempts < 2,
-              let start = sessionStartDate,
-              Date().timeIntervalSince(start) >= 2.0 else {
+              !isFormatManuallyOverridden else {
             return
         }
-
-        // Check sustained FPS throttling (< 72% of target for 3.0 seconds).
-        // Skip built-in, Continuity, and virtual cameras because they legitimately lower FPS
-        // in low light or match their host app's render cadence rather than hitting USB bandwidth limits.
         let activeConnectionKind = selectedVideoDeviceID.flatMap { id in
             videoDevices.first(where: { $0.id == id })?.connectionKind
         }
-        let allowLowFPSFallback = activeConnectionKind != .builtInCamera
-            && activeConnectionKind != .continuityCamera
-            && activeConnectionKind != .virtualCamera
-        if allowLowFPSFallback, s.targetFPS >= 45, s.totalFrames > 60, s.fps > 0, s.fps < (s.targetFPS * 0.72) {
-            lowFPSConsecutiveTicks += 1
-        } else {
-            lowFPSConsecutiveTicks = 0
-        }
-
-        if lowFPSConsecutiveTicks >= 30 {
-            attemptBandwidthFallback(
-                reason: String(format: "Low capture rate (%.1f / %.0f FPS)", s.fps, s.targetFPS)
-            )
-            return
-        }
-
-        // Check sustained drop surge over a 3.0-second sliding window
-        let now = Date()
-        if let wStart = dropWindowStartDate {
-            if now.timeIntervalSince(wStart) >= 3.0 {
-                let deltaDrops = s.droppedFrames - dropWindowStartDrops
-                let deltaFrames = s.totalFrames - dropWindowStartFrames
-                let totalInWindow = deltaDrops + deltaFrames
-                let dropRatio = totalInWindow > 0 ? Double(deltaDrops) / Double(totalInWindow) : 0
-                if deltaDrops >= 12 && dropRatio > 0.12 {
-                    attemptBandwidthFallback(reason: "\(deltaDrops) dropped frames detected")
-                    return
-                }
-                dropWindowStartDate = now
-                dropWindowStartDrops = s.droppedFrames
-                dropWindowStartFrames = s.totalFrames
-            }
-        } else {
-            dropWindowStartDate = now
-            dropWindowStartDrops = s.droppedFrames
-            dropWindowStartFrames = s.totalFrames
+        if let reason = bandwidthMonitor.evaluate(snapshot: s, connectionKind: activeConnectionKind) {
+            attemptBandwidthFallback(reason: reason)
         }
     }
 
@@ -1456,9 +1399,9 @@ public final class CaptureEngine {
             return
         }
 
-        autoFallbackAttempts += 1
+        let attempt = bandwidthMonitor.recordFallbackAttempt()
         PrismLog.capture.warning(
-            "Bandwidth fallback #\(self.autoFallbackAttempts): reason=\(reason, privacy: .public) -> \(fallback.displayName, privacy: .public) (\(fallback.bandwidthLabel, privacy: .public))"
+            "Bandwidth fallback #\(attempt): reason=\(reason, privacy: .public) -> \(fallback.displayName, privacy: .public) (\(fallback.bandwidthLabel, privacy: .public))"
         )
         bottleneckStatusMessage = "\(reason) — switched to \(fallback.displayName) (~\(fallback.bandwidthLabel))"
         selectFormatInternal(id: fallback.id, isManualOverride: false)
@@ -1644,7 +1587,7 @@ public final class CaptureEngine {
             isReplayBufferActive = false
             replayBufferManager.stop()
         }
-        resetBottleneckMonitors()
+        bandwidthMonitor.resetWindow()
         let formatIndex = deviceInfo.formats.first(where: { $0.id == selectedFormatID })?.formatIndex
         configureAndStartSession(
             videoDeviceID: videoID,
