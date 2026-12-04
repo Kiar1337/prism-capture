@@ -169,6 +169,9 @@ public final class ReplayBufferManager: @unchecked Sendable {
                 let pidURL = dir.appendingPathComponent("owner.pid")
                 try? "\(ProcessInfo.processInfo.processIdentifier)".write(to: pidURL, atomically: true, encoding: .utf8)
             } catch {
+                PrismLog.replay.error(
+                    "Instant Replay failed to create session directory: error=\(error.localizedDescription, privacy: .private) path=\(dir.path, privacy: .private)"
+                )
                 self.fastState.withLock { $0.isArmed = false }
                 return
             }
@@ -181,6 +184,9 @@ public final class ReplayBufferManager: @unchecked Sendable {
             self.segmentIndex = 0
             self.completedSegments.removeAll()
             self.sourceFormat = nil
+            PrismLog.replay.info(
+                "Instant Replay started: codec=\(selectedCodec.rawValue, privacy: .public) \(width)x\(height) bitrate=\(selectedBitrate)Mbps duration=\(clampedDuration)s audio=\(includeAudio)"
+            )
             // The first segment opens on the first frame, sized from that frame.
         }
     }
@@ -192,6 +198,9 @@ public final class ReplayBufferManager: @unchecked Sendable {
             state.pendingVideoFrames = 0
         }
         writerQueue.async { [weak self] in
+            if self?.sessionDir != nil {
+                PrismLog.replay.info("Instant Replay stopped")
+            }
             self?.teardownLocked(removeDirectory: true)
             completion?()
         }
@@ -401,8 +410,18 @@ public final class ReplayBufferManager: @unchecked Sendable {
                     maxDurationSeconds: targetSecs,
                     outputURL: outputURL
                 )
+                if let finalAudioIssue {
+                    PrismLog.replay.warning(
+                        "Instant Replay exported without audio (\(finalAudioIssue, privacy: .private)): path=\(outputURL.path, privacy: .private)"
+                    )
+                } else {
+                    PrismLog.replay.info("Instant Replay exported: path=\(outputURL.path, privacy: .private)")
+                }
                 completion(.success(outputURL))
             } catch {
+                PrismLog.replay.error(
+                    "Instant Replay export failed: error=\(error.localizedDescription, privacy: .private) path=\(outputURL.path, privacy: .private)"
+                )
                 completion(.failure(error))
             }
         }

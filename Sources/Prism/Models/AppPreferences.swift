@@ -90,6 +90,7 @@ public enum AppPreferencesStore {
         guard let decoded = try? JSONDecoder().decode(AppPreferences.self, from: data) else {
             // Fields decode individually, so this only happens for data that isn't a JSON object.
             // Keep a copy before the next save replaces it.
+            PrismLog.persistence.warning("AppPreferences JSON unreadable; backing up raw data and falling back to defaults")
             defaults.set(data, forKey: "\(storageKey).unreadable-\(Int(Date().timeIntervalSince1970))")
             return AppPreferences()
         }
@@ -98,7 +99,10 @@ public enum AppPreferencesStore {
 
     @discardableResult
     public static func save(_ preferences: AppPreferences, to defaults: UserDefaults = .standard) -> Bool {
-        guard let data = try? JSONEncoder().encode(preferences) else { return false }
+        guard let data = try? JSONEncoder().encode(preferences) else {
+            PrismLog.persistence.error("Failed to encode AppPreferences for saving")
+            return false
+        }
         defaults.set(data, forKey: storageKey)
         return true
     }

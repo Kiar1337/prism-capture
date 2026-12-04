@@ -258,6 +258,7 @@ public final class CaptureEngine {
             replayMemoryRecoveryTask = nil
             guard replayBufferEnabled, !isReplaySuspendedForMemoryPressure else { return }
             isReplaySuspendedForMemoryPressure = true
+            PrismLog.capture.warning("Instant Replay paused due to critical memory pressure")
             syncReplayBufferState()
             postNotice(
                 "Instant Replay paused due to critical system memory pressure. It will resume automatically once memory recovers.",
@@ -277,6 +278,7 @@ public final class CaptureEngine {
                 self.replayMemoryRecoveryTask = nil
                 guard self.isReplaySuspendedForMemoryPressure, self.replayBufferEnabled else { return }
                 self.isReplaySuspendedForMemoryPressure = false
+                PrismLog.capture.info("Instant Replay resumed after memory pressure returned to normal")
                 self.syncReplayBufferState()
                 self.postNotice(
                     "Instant Replay resumed after system memory returned to normal.",
@@ -1143,6 +1145,19 @@ public final class CaptureEngine {
                 )
 
                 let running = session.isRunning
+                let activeFormatDesc = videoDevice.activeFormat.formatDescription
+                let dims = CMVideoFormatDescriptionGetDimensions(activeFormatDesc)
+                let pixFmt = PixelFormatClassifier.fourCCString(preferredFmt)
+                let deviceName = videoDevice.localizedName
+                if running {
+                    PrismLog.capture.info(
+                        "Capture session started: device=\(deviceName, privacy: .private) \(dims.width)x\(dims.height) @ \(finalTargetFPS, format: .fixed(precision: 2)) fps pixelFormat=\(pixFmt, privacy: .public)"
+                    )
+                } else {
+                    PrismLog.capture.error(
+                        "Capture session did not enter running state: device=\(deviceName, privacy: .private)"
+                    )
+                }
                 Task { @MainActor [weak self] in
                     guard let self,
                           self.sessionGeneration == activeGen,
@@ -1159,6 +1174,10 @@ public final class CaptureEngine {
                     session.commitConfiguration()
                 }
                 let msg = error.localizedDescription
+                let deviceName = videoDevice.localizedName
+                PrismLog.capture.error(
+                    "Capture session setup failed: device=\(deviceName, privacy: .private) error=\(msg, privacy: .private)"
+                )
                 Task { @MainActor [weak self] in
                     guard let self, self.sessionGeneration == activeGen else { return }
                     self.postNotice("Capture setup failed: \(msg)", source: .capture, severity: .error)
@@ -1357,6 +1376,7 @@ public final class CaptureEngine {
                 guard let self else { return }
                 self.isDiskSpaceCheckInFlight = false
                 if !hasSpace && self.isRecording {
+                    PrismLog.recording.warning("Stopping recording due to critically low disk space (< 128 MB free) at \(saveDir.path, privacy: .private)")
                     self.stopRecording()
                     self.postNotice("Recording stopped: destination disk is critically low on space (< 128 MB free).", source: .recording, severity: .warning)
                 }
@@ -1437,6 +1457,9 @@ public final class CaptureEngine {
         }
 
         autoFallbackAttempts += 1
+        PrismLog.capture.warning(
+            "Bandwidth fallback #\(self.autoFallbackAttempts): reason=\(reason, privacy: .public) -> \(fallback.displayName, privacy: .public) (\(fallback.bandwidthLabel, privacy: .public))"
+        )
         bottleneckStatusMessage = "\(reason) — switched to \(fallback.displayName) (~\(fallback.bandwidthLabel))"
         selectFormatInternal(id: fallback.id, isManualOverride: false)
     }
@@ -1445,12 +1468,16 @@ public final class CaptureEngine {
 
     private func observeDeviceNotifications() {
         let connectedTask = Task { @MainActor [weak self] in
-            for await _ in NotificationCenter.default.notifications(named: AVCaptureDevice.wasConnectedNotification) {
+            for await note in NotificationCenter.default.notifications(named: AVCaptureDevice.wasConnectedNotification) {
+                let name = (note.object as? AVCaptureDevice)?.localizedName ?? "unknown"
+                PrismLog.capture.info("Capture device connected: \(name, privacy: .private)")
                 self?.refreshDevices(autoSelectIfNeeded: false)
             }
         }
         let disconnectedTask = Task { @MainActor [weak self] in
-            for await _ in NotificationCenter.default.notifications(named: AVCaptureDevice.wasDisconnectedNotification) {
+            for await note in NotificationCenter.default.notifications(named: AVCaptureDevice.wasDisconnectedNotification) {
+                let name = (note.object as? AVCaptureDevice)?.localizedName ?? "unknown"
+                PrismLog.capture.info("Capture device disconnected: \(name, privacy: .private)")
                 self?.refreshDevices(autoSelectIfNeeded: false)
             }
         }
@@ -1498,6 +1525,7 @@ public final class CaptureEngine {
         let audioRuntimeErrorTask = Task { @MainActor [weak self] in
             for await note in NotificationCenter.default.notifications(named: AVCaptureSession.runtimeErrorNotification, object: audioSession) {
                 let message = (note.userInfo?[AVCaptureSessionErrorKey] as? NSError)?.localizedDescription
+                PrismLog.capture.error("Audio capture session runtime error: \(message ?? "unknown", privacy: .private)")
                 self?.restartAudioCapture(reason: message)
             }
         }
@@ -1513,6 +1541,7 @@ public final class CaptureEngine {
                     self.runtimeErrorRetryCount = 0
                 }
                 if self.runtimeErrorRetryCount >= maxRetryAttempts {
+                    PrismLog.capture.error("Video session runtime error exhausted \(maxRetryAttempts) retries: \(capturedError ?? "unknown", privacy: .private)")
                     self.isRunning = false
                     if self.isRecording {
                         self.stopRecording()
@@ -1528,6 +1557,9 @@ public final class CaptureEngine {
                 self.lastRuntimeErrorRestartDate = nil
                 self.latencyTracker.reset()
                 let backoffSeconds = 0.5 * pow(2.0, Double(self.runtimeErrorRetryCount - 1)) // 0.5 s, 1.0 s, 2.0 s
+                PrismLog.capture.warning(
+                    "Video session runtime error (attempt \(self.runtimeErrorRetryCount)/\(maxRetryAttempts), backoff \(backoffSeconds, format: .fixed(precision: 1))s): \(capturedError ?? "unknown", privacy: .private)"
+                )
                 try? await Task.sleep(for: .seconds(backoffSeconds))
                 guard !Task.isCancelled,
                       self.sessionGeneration == activeGen,

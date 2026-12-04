@@ -538,6 +538,9 @@ public final class AudioEngine: NSObject, AVCaptureAudioDataOutputSampleBufferDe
         startupRetryCount = 0
         let seconds = min(30.0, 2.0 * pow(2.0, Double(consecutiveFailedBuilds - 1)))
         rebuildBackoffUntil = DispatchTime.now().uptimeNanoseconds + UInt64(seconds * 1_000_000_000)
+        PrismLog.audio.warning(
+            "Audio engine entering rebuild backoff for \(seconds, format: .fixed(precision: 1))s after \(self.consecutiveFailedBuilds) failed builds"
+        )
     }
 
     /// An output or device change may have fixed whatever stopped the engine starting: try again now.
@@ -604,6 +607,9 @@ public final class AudioEngine: NSObject, AVCaptureAudioDataOutputSampleBufferDe
 
         let hwFormat = engine.outputNode.outputFormat(forBus: 0)
         if hwFormat.sampleRate <= 0 || hwFormat.channelCount == 0 {
+            PrismLog.audio.warning(
+                "Audio output format unavailable (rate=\(hwFormat.sampleRate, format: .fixed(precision: 0)) Hz, channels=\(hwFormat.channelCount)); scheduling retry"
+            )
             engineLock.lock()
             isRebuildInProgress = false
             if shouldBeRunning && (needsPostBuildRebuild || startupRetryCount < 6) {
@@ -684,6 +690,7 @@ public final class AudioEngine: NSObject, AVCaptureAudioDataOutputSampleBufferDe
         do {
             try engine.start()
         } catch {
+            PrismLog.audio.error("AVAudioEngine failed to start: \(error.localizedDescription, privacy: .private)")
             engine.stop()
             engineLock.lock()
             isRebuildInProgress = false
@@ -731,6 +738,10 @@ public final class AudioEngine: NSObject, AVCaptureAudioDataOutputSampleBufferDe
         self.startupRetryCount = 0
         self.consecutiveFailedBuilds = 0
         self.rebuildBackoffUntil = 0
+        let outputName = targetDeviceID.flatMap { Self.stringProperty(selector: kAudioObjectPropertyName, on: $0) } ?? "System Default"
+        PrismLog.audio.info(
+            "Audio engine started: captureRate=\(sampleRate, format: .fixed(precision: 0)) Hz outputRate=\(hwFormat.sampleRate, format: .fixed(precision: 0)) Hz output=\(outputName, privacy: .private)"
+        )
 
         let delayMs = monitorState.withLock { $0.audioDelayMs }
         let expectedDelayFrames = Int((Double(delayMs) / 1000.0 * sampleRate).rounded())
@@ -770,6 +781,9 @@ public final class AudioEngine: NSObject, AVCaptureAudioDataOutputSampleBufferDe
         let formatChanged = abs(changedEngine.outputNode.outputFormat(forBus: 0).sampleRate - activeOutputHardwareSampleRate) > 1.0
 
         if engineStopped || defaultChanged || formatChanged {
+            PrismLog.audio.info(
+                "Audio engine configuration change (stopped=\(engineStopped), defaultChanged=\(defaultChanged), formatChanged=\(formatChanged)); rebuilding"
+            )
             fastStartState.withLock { state in
                 state.isRunning = false
                 state.activeSampleRate = 0
@@ -791,6 +805,8 @@ public final class AudioEngine: NSObject, AVCaptureAudioDataOutputSampleBufferDe
         if shouldBeRunning && selectedOutputDeviceUID == nil {
             let newDefault = Self.defaultOutputDeviceID() ?? AudioDeviceID(kAudioObjectUnknown)
             if newDefault != activeOutputDeviceID || audioEngine?.isRunning != true {
+                let newName = Self.stringProperty(selector: kAudioObjectPropertyName, on: newDefault) ?? "unknown"
+                PrismLog.audio.info("Default audio output route changed to \(newName, privacy: .private); rebuilding")
                 ringBuffer.clear()
                 startupRetryCount = 0
                 resetRebuildBackoffLocked()
@@ -806,6 +822,7 @@ public final class AudioEngine: NSObject, AVCaptureAudioDataOutputSampleBufferDe
 
         engineLock.lock()
         if shouldBeRunning, let uid = selectedOutputDeviceUID, Self.deviceID(forUID: uid) == nil {
+            PrismLog.audio.warning("Selected audio output device disconnected; falling back to system default")
             selectedOutputDeviceUID = nil
             ringBuffer.clear()
             startupRetryCount = 0

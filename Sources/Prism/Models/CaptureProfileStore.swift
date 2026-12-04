@@ -362,6 +362,13 @@ public final class CaptureProfileStore {
                         .appendingPathComponent("profiles.unreadable-\(Int(Date().timeIntervalSince1970)).json")
                     if (try? FileManager.default.moveItem(at: storageURL, to: backupURL)) == nil {
                         storageWriteBlocked = true
+                        PrismLog.persistence.error(
+                            "Profiles file unreadable and backup move failed; blocking writes for \(storageURL.path, privacy: .private)"
+                        )
+                    } else {
+                        PrismLog.persistence.warning(
+                            "Unreadable profiles file moved aside to \(backupURL.path, privacy: .private)"
+                        )
                     }
                     return
                 }
@@ -403,6 +410,7 @@ public final class CaptureProfileStore {
             entries = array
         } else {
             // Not valid JSON or unexpected root type: back up the raw bytes before starting empty.
+            PrismLog.persistence.warning("Capture profiles JSON invalid or unexpected root; backing up raw payload and starting empty")
             backupHandler(data)
             return
         }
@@ -415,6 +423,9 @@ public final class CaptureProfileStore {
             } else {
                 unreadableEntries.append(entry)
             }
+        }
+        if !unreadableEntries.isEmpty {
+            PrismLog.persistence.warning("Preserved \(self.unreadableEntries.count) unreadable capture profile entries during decode")
         }
     }
 
@@ -449,6 +460,9 @@ public final class CaptureProfileStore {
                 try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
                 try fileData.write(to: storageURL, options: .atomic)
             } catch {
+                PrismLog.persistence.error(
+                    "Failed to write capture profiles: error=\(error.localizedDescription, privacy: .private) path=\(storageURL.path, privacy: .private)"
+                )
                 onPersistenceError?("Could not save capture presets: \(error.localizedDescription)")
             }
             return

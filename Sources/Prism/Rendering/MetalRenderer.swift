@@ -410,14 +410,26 @@ public final class MetalRenderer: @unchecked Sendable {
         constants.setConstantValue(&falseBool, type: .bool, index: 7)
         constants.setConstantValue(&falseBool, type: .bool, index: 8)
 
-        guard let fragFn = try? shaderLibrary.makeFunction(name: key.sourceKind.fragmentName, constantValues: constants) else {
+        let fragFn: MTLFunction
+        do {
+            fragFn = try shaderLibrary.makeFunction(name: key.sourceKind.fragmentName, constantValues: constants)
+        } catch {
+            PrismLog.render.error(
+                "Unpack shader function build failed (\(key.sourceKind.fragmentName, privacy: .public)): \(error.localizedDescription, privacy: .private)"
+            )
             return nil
         }
         let desc = MTLRenderPipelineDescriptor()
         desc.vertexFunction = vertexFunction
         desc.fragmentFunction = fragFn
         desc.colorAttachments[0].pixelFormat = key.pixelFormat
-        guard let built = try? device.makeRenderPipelineState(descriptor: desc) else {
+        let built: MTLRenderPipelineState
+        do {
+            built = try device.makeRenderPipelineState(descriptor: desc)
+        } catch {
+            PrismLog.render.error(
+                "Unpack pipeline compile failed (\(key.sourceKind.fragmentName, privacy: .public)): \(error.localizedDescription, privacy: .private)"
+            )
             return nil
         }
 
@@ -455,14 +467,26 @@ public final class MetalRenderer: @unchecked Sendable {
         constants.setConstantValue(&hasSharpness, type: .bool, index: 8)
 
         let fragmentName = key.directYUV ? "fragmentDisplayNV12" : "fragmentDisplayRGB"
-        guard let fragFn = try? shaderLibrary.makeFunction(name: fragmentName, constantValues: constants) else {
+        let fragFn: MTLFunction
+        do {
+            fragFn = try shaderLibrary.makeFunction(name: fragmentName, constantValues: constants)
+        } catch {
+            PrismLog.render.error(
+                "Display shader function build failed (\(fragmentName, privacy: .public)): \(error.localizedDescription, privacy: .private)"
+            )
             return nil
         }
         let desc = MTLRenderPipelineDescriptor()
         desc.vertexFunction = vertexFunction
         desc.fragmentFunction = fragFn
         desc.colorAttachments[0].pixelFormat = key.pixelFormat
-        guard let built = try? device.makeRenderPipelineState(descriptor: desc) else {
+        let built: MTLRenderPipelineState
+        do {
+            built = try device.makeRenderPipelineState(descriptor: desc)
+        } catch {
+            PrismLog.render.error(
+                "Display pipeline compile failed (\(fragmentName, privacy: .public)): \(error.localizedDescription, privacy: .private)"
+            )
             return nil
         }
 
@@ -495,14 +519,22 @@ public final class MetalRenderer: @unchecked Sendable {
         constants.setConstantValue(&falseBool, type: .bool, index: 7)
         constants.setConstantValue(&falseBool, type: .bool, index: 8)
 
-        guard let fragFn = try? shaderLibrary.makeFunction(name: "fragmentCRTHalation", constantValues: constants) else {
+        let fragFn: MTLFunction
+        do {
+            fragFn = try shaderLibrary.makeFunction(name: "fragmentCRTHalation", constantValues: constants)
+        } catch {
+            PrismLog.render.error("Halation shader function build failed: \(error.localizedDescription, privacy: .private)")
             return nil
         }
         let desc = MTLRenderPipelineDescriptor()
         desc.vertexFunction = vertexFunction
         desc.fragmentFunction = fragFn
         desc.colorAttachments[0].pixelFormat = key.pixelFormat
-        guard let built = try? device.makeRenderPipelineState(descriptor: desc) else {
+        let built: MTLRenderPipelineState
+        do {
+            built = try device.makeRenderPipelineState(descriptor: desc)
+        } catch {
+            PrismLog.render.error("Halation pipeline compile failed: \(error.localizedDescription, privacy: .private)")
             return nil
         }
 
@@ -651,23 +683,30 @@ public final class MetalRenderer: @unchecked Sendable {
     }
 
     public func loadCubeLUT(url: URL) throws {
-        let parsed = try CubeLUTParser.parse(url: url)
-        guard let texture = CubeLUTParser.makeTexture(from: parsed, device: device) else {
-            throw CubeLUTError.unreadableFile
+        do {
+            let parsed = try CubeLUTParser.parse(url: url)
+            guard let texture = CubeLUTParser.makeTexture(from: parsed, device: device) else {
+                throw CubeLUTError.unreadableFile
+            }
+            let span = parsed.domainMax - parsed.domainMin
+            let invRange = SIMD3<Float>(
+                span.x > 1e-6 ? 1.0 / span.x : 1.0,
+                span.y > 1e-6 ? 1.0 / span.y : 1.0,
+                span.z > 1e-6 ? 1.0 / span.z : 1.0
+            )
+            configLock.lock()
+            self.customLUTTexture = texture
+            self.customLUTSize = Float(parsed.size)
+            self.customLUTDomainMin = parsed.domainMin
+            self.customLUTDomainInvRange = invRange
+            self.display.effects.customCubeEnabled = true
+            configLock.unlock()
+        } catch {
+            PrismLog.render.error(
+                "Custom .cube LUT load failed: error=\(error.localizedDescription, privacy: .private) path=\(url.path, privacy: .private)"
+            )
+            throw error
         }
-        let span = parsed.domainMax - parsed.domainMin
-        let invRange = SIMD3<Float>(
-            span.x > 1e-6 ? 1.0 / span.x : 1.0,
-            span.y > 1e-6 ? 1.0 / span.y : 1.0,
-            span.z > 1e-6 ? 1.0 / span.z : 1.0
-        )
-        configLock.lock()
-        self.customLUTTexture = texture
-        self.customLUTSize = Float(parsed.size)
-        self.customLUTDomainMin = parsed.domainMin
-        self.customLUTDomainInvRange = invRange
-        self.display.effects.customCubeEnabled = true
-        configLock.unlock()
     }
 
     public func clearCubeLUT() {
@@ -681,38 +720,45 @@ public final class MetalRenderer: @unchecked Sendable {
     }
 
     public func loadCustomMetalShader(url: URL) throws {
-        if let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
-           let size = (attrs[.size] as? NSNumber)?.int64Value,
-           size > 4 * 1024 * 1024 {
-            throw NSError(
-                domain: "com.prism.metal",
-                code: -3,
-                userInfo: [NSLocalizedDescriptionKey: "Custom .metal shader exceeds the 4 MB size limit."]
-            )
-        }
-        let source = try String(contentsOf: url, encoding: .utf8)
-        let lib = try device.makeLibrary(source: source, options: nil)
-        guard let fragFn = lib.makeFunction(name: "fragmentCustomEffect") else {
-            throw NSError(
-                domain: "com.prism.metal",
-                code: -2,
-                userInfo: [NSLocalizedDescriptionKey: "Custom .metal shader must define 'fragment float4 fragmentCustomEffect(...)'."]
-            )
-        }
-        let desc = MTLRenderPipelineDescriptor()
-        desc.vertexFunction = vertexFunction
-        desc.fragmentFunction = fragFn
-        desc.colorAttachments[0].pixelFormat = .bgr10a2Unorm
-        let pipeline = try device.makeRenderPipelineState(descriptor: desc)
+        do {
+            if let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
+               let size = (attrs[.size] as? NSNumber)?.int64Value,
+               size > 4 * 1024 * 1024 {
+                throw NSError(
+                    domain: "com.prism.metal",
+                    code: -3,
+                    userInfo: [NSLocalizedDescriptionKey: "Custom .metal shader exceeds the 4 MB size limit."]
+                )
+            }
+            let source = try String(contentsOf: url, encoding: .utf8)
+            let lib = try device.makeLibrary(source: source, options: nil)
+            guard let fragFn = lib.makeFunction(name: "fragmentCustomEffect") else {
+                throw NSError(
+                    domain: "com.prism.metal",
+                    code: -2,
+                    userInfo: [NSLocalizedDescriptionKey: "Custom .metal shader must define 'fragment float4 fragmentCustomEffect(...)'."]
+                )
+            }
+            let desc = MTLRenderPipelineDescriptor()
+            desc.vertexFunction = vertexFunction
+            desc.fragmentFunction = fragFn
+            desc.colorAttachments[0].pixelFormat = .bgr10a2Unorm
+            let pipeline = try device.makeRenderPipelineState(descriptor: desc)
 
-        desc.colorAttachments[0].pixelFormat = .bgra8Unorm
-        let offscreenPipeline = try device.makeRenderPipelineState(descriptor: desc)
+            desc.colorAttachments[0].pixelFormat = .bgra8Unorm
+            let offscreenPipeline = try device.makeRenderPipelineState(descriptor: desc)
 
-        configLock.lock()
-        self.customEffectPipeline = pipeline
-        self.customEffectOffscreenPipeline = offscreenPipeline
-        self.display.effects.customMetalEnabled = true
-        configLock.unlock()
+            configLock.lock()
+            self.customEffectPipeline = pipeline
+            self.customEffectOffscreenPipeline = offscreenPipeline
+            self.display.effects.customMetalEnabled = true
+            configLock.unlock()
+        } catch {
+            PrismLog.render.error(
+                "Custom .metal shader load failed: error=\(error.localizedDescription, privacy: .private) path=\(url.path, privacy: .private)"
+            )
+            throw error
+        }
     }
 
     public func clearCustomMetalShader() {

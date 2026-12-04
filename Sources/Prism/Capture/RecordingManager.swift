@@ -412,6 +412,9 @@ public final class RecordingManager: @unchecked Sendable {
             let minBytes = Self.minimumRequiredRecordingBytes(for: config)
             guard Self.hasSufficientDiskSpace(at: targetDir, minimumBytes: minBytes) else {
                 let minMB = minBytes / (1024 * 1024)
+                PrismLog.recording.warning(
+                    "Recording start rejected: insufficient disk space in \(targetDir.path, privacy: .private) (minRequiredMB=\(minMB))"
+                )
                 completion(.failure(NSError(
                     domain: "com.prism.recording",
                     code: -5,
@@ -521,8 +524,14 @@ public final class RecordingManager: @unchecked Sendable {
                 self.sessionBusyLock.withLock { $0 = true }
                 self.processedModeLock.withLock { $0 = useProcessed }
                 self.activeLock.withLock { $0 = true }
+                PrismLog.recording.info(
+                    "Recording started: codec=\(config.codec.rawValue, privacy: .public) \(w)x\(h) bitrate=\(config.effectiveBitrateMbps)Mbps processed=\(useProcessed) audio=\(aInput != nil) path=\(url.path, privacy: .private)"
+                )
                 completion(.success(url))
             } catch {
+                PrismLog.recording.error(
+                    "Recording failed to start: error=\(error.localizedDescription, privacy: .private) path=\(url.path, privacy: .private)"
+                )
                 completion(.failure(error))
             }
         }
@@ -704,6 +713,9 @@ public final class RecordingManager: @unchecked Sendable {
             userInfo: [NSLocalizedDescriptionKey: "Recording aborted due to a media writer failure."]
         )
         let partialURL = writer.outputURL
+        PrismLog.recording.error(
+            "Recording writer failed: error=\(error.localizedDescription, privacy: .private) path=\(partialURL.path, privacy: .private)"
+        )
         isWriting = false
         activeLock.withLock { $0 = false }
         processedModeLock.withLock { $0 = false }
@@ -759,6 +771,12 @@ public final class RecordingManager: @unchecked Sendable {
             let manager = self
             writer.finishWriting {
                 let finalURL = (finishedWriter.status == .completed) ? url : nil
+                if let finalURL {
+                    PrismLog.recording.info("Recording stopped and saved: path=\(finalURL.path, privacy: .private)")
+                } else {
+                    let errMsg = finishedWriter.error?.localizedDescription ?? "status=\(finishedWriter.status.rawValue)"
+                    PrismLog.recording.error("Recording finalization failed: \(errMsg, privacy: .private)")
+                }
                 manager.writeQueue.async {
                     let completions = manager.pendingStopCompletions
                     manager.pendingStopCompletions.removeAll()

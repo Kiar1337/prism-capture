@@ -218,6 +218,9 @@ public struct MetalVideoView: NSViewRepresentable {
 
         if layer.wantsExtendedDynamicRangeContent != useHDR {
             layer.wantsExtendedDynamicRangeContent = useHDR
+            PrismLog.render.info(
+                "EDR/HDR layer mode switched: edr=\(useHDR) mode=\(colorSpaceMode.rawValue, privacy: .public) colorSpace=\(String(targetColorSpaceName), privacy: .public)"
+            )
         }
         if layer.pixelFormat != targetPixelFormat {
             layer.pixelFormat = targetPixelFormat
