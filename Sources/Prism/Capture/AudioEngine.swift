@@ -687,29 +687,6 @@ public final class AudioEngine: NSObject, AVCaptureAudioDataOutputSampleBufferDe
         engine.connect(node, to: engine.mainMixerNode, format: format)
         engine.connect(engine.mainMixerNode, to: engine.outputNode, format: nil)
 
-        // Request Apple's Mastering-grade sinc resampler and maximum AudioUnit render quality
-        // whenever the capture card sample rate differs from the output DAC/speakers.
-        if let outputAU = engine.outputNode.audioUnit {
-            var maxQuality = UInt32(kRenderQuality_Max)
-            AudioUnitSetProperty(
-                outputAU,
-                kAudioUnitProperty_RenderQuality,
-                kAudioUnitScope_Global,
-                0,
-                &maxQuality,
-                UInt32(MemoryLayout<UInt32>.size)
-            )
-            var masteringSRC = kAudioUnitSampleRateConverterComplexity_Mastering
-            AudioUnitSetProperty(
-                outputAU,
-                kAudioUnitProperty_SampleRateConverterComplexity,
-                kAudioUnitScope_Global,
-                0,
-                &masteringSRC,
-                UInt32(MemoryLayout<UInt32>.size)
-            )
-        }
-
         do {
             try engine.start()
         } catch {
