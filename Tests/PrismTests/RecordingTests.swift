@@ -386,4 +386,122 @@ extension PrismTests {
         #expect(roFailed)
         #expect(!manager.hasActiveOrFinalizingRecording)
     }
+
+    @Test("RecordingManager encodes processed GPU frames via PixelBufferSink into a playable MP4")
+    func recordingManagerProcessedPixelBufferSinkEndToEnd() async throws {
+        let renderer = try #require(MetalRenderer())
+        let manager = RecordingManager()
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("prism-rec-processed-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        var config = RecordingConfig()
+        config.codec = .h264
+        config.includeAudio = true
+        config.includeEffectsInRecordings = true
+        config.customDirectory = tempDir
+
+        _ = try await withCheckedThrowingContinuation { (cont: CheckedContinuation<URL, Error>) in
+            manager.startRecording(width: 64, height: 64, hasAudio: true, config: config) { result in
+                cont.resume(with: result)
+            }
+        }
+        #expect(manager.usesProcessedVideoFrames)
+
+        var asbd = AudioStreamBasicDescription(
+            mSampleRate: 48_000,
+            mFormatID: kAudioFormatLinearPCM,
+            mFormatFlags: kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked,
+            mBytesPerPacket: 8,
+            mFramesPerPacket: 1,
+            mBytesPerFrame: 8,
+            mChannelsPerFrame: 2,
+            mBitsPerChannel: 32,
+            mReserved: 0
+        )
+        var audioFmt: CMAudioFormatDescription?
+        #expect(CMAudioFormatDescriptionCreate(
+            allocator: kCFAllocatorDefault,
+            asbd: &asbd,
+            layoutSize: 0,
+            layout: nil,
+            magicCookieSize: 0,
+            magicCookie: nil,
+            extensions: nil,
+            formatDescriptionOut: &audioFmt
+        ) == noErr)
+        let unwrappedAudioFmt = try #require(audioFmt)
+
+        let attrs: [String: Any] = [
+            kCVPixelBufferIOSurfacePropertiesKey as String: [:],
+            kCVPixelBufferMetalCompatibilityKey as String: true
+        ]
+        for i in 0..<24 {
+            var pb: CVPixelBuffer?
+            #expect(CVPixelBufferCreate(
+                kCFAllocatorDefault, 64, 64, kCVPixelFormatType_32BGRA, attrs as CFDictionary, &pb
+            ) == kCVReturnSuccess)
+            let pixelBuffer = try #require(pb)
+            var fmtDesc: CMVideoFormatDescription?
+            #expect(CMVideoFormatDescriptionCreateForImageBuffer(
+                allocator: kCFAllocatorDefault, imageBuffer: pixelBuffer, formatDescriptionOut: &fmtDesc
+            ) == noErr)
+            var timing = CMSampleTimingInfo(
+                duration: CMTime(value: 1, timescale: 60),
+                presentationTimeStamp: CMTime(value: CMTimeValue(i), timescale: 60),
+                decodeTimeStamp: .invalid
+            )
+            var sb: CMSampleBuffer?
+            #expect(CMSampleBufferCreateReadyWithImageBuffer(
+                allocator: kCFAllocatorDefault,
+                imageBuffer: pixelBuffer,
+                formatDescription: try #require(fmtDesc),
+                sampleTiming: &timing,
+                sampleBufferOut: &sb
+            ) == noErr)
+            manager.appendProcessedVideoFrame(sampleBuffer: try #require(sb), renderer: renderer)
+
+            var block: CMBlockBuffer?
+            #expect(CMBlockBufferCreateWithMemoryBlock(
+                allocator: kCFAllocatorDefault,
+                memoryBlock: nil,
+                blockLength: 1024 * 8,
+                blockAllocator: kCFAllocatorDefault,
+                customBlockSource: nil,
+                offsetToData: 0,
+                dataLength: 1024 * 8,
+                flags: 0,
+                blockBufferOut: &block
+            ) == kCMBlockBufferNoErr)
+            var audioSB: CMSampleBuffer?
+            #expect(CMAudioSampleBufferCreateReadyWithPacketDescriptions(
+                allocator: kCFAllocatorDefault,
+                dataBuffer: try #require(block),
+                formatDescription: unwrappedAudioFmt,
+                sampleCount: 1024,
+                presentationTimeStamp: CMTime(value: CMTimeValue(i * 1024), timescale: 48_000),
+                packetDescriptions: nil,
+                sampleBufferOut: &audioSB
+            ) == noErr)
+            manager.appendAudioSampleBuffer(try #require(audioSB))
+            try? await Task.sleep(for: .milliseconds(18))
+        }
+
+        let savedURL = await withCheckedContinuation { (cont: CheckedContinuation<URL?, Never>) in
+            manager.stopRecording { url in cont.resume(returning: url) }
+        }
+        let finalURL = try #require(savedURL)
+        #expect(FileManager.default.fileExists(atPath: finalURL.path))
+        // Multi-track real-time recording must not be throttled by offline interleaving.
+        #expect(manager.droppedVideoFrameCount == 0)
+
+        let asset = AVURLAsset(url: finalURL)
+        let videoTracks = try await asset.loadTracks(withMediaType: .video)
+        let audioTracks = try await asset.loadTracks(withMediaType: .audio)
+        let duration = try await asset.load(.duration)
+        #expect(videoTracks.count == 1)
+        #expect(audioTracks.count == 1)
+        #expect(CMTimeGetSeconds(duration) > 0.2)
+    }
 }

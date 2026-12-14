@@ -167,8 +167,8 @@ public struct RecordingConfig: Equatable, Codable, Sendable {
 /// Synchronization:
 /// - `activeLock`, `processedModeLock`, `sessionBusyLock`, `pendingVideoFrames`, `droppedVideoFrames`
 ///   (`OSAllocatedUnfairLock`): guard their respective cross-thread flags and counters.
-/// - `writeQueue` (serial `DispatchQueue`): guards `assetWriter`, `videoInput`, `pixelBufferAdaptor`,
-///   `audioInput`, `isWriting`, `isFinalizing`, `sessionStarted`, `currentOutputURL`,
+/// - `writeQueue` (serial `DispatchQueue`): guards `assetWriter`, `videoSampleSink`, `videoPixelSink`,
+///   `audioSink`, `isWriting`, `isFinalizing`, `sessionStarted`, `currentOutputURL`,
 ///   `pendingStopCompletions`, `lastAppendedVideoPTS`.
 /// - Configured at init/setup before capture starts: `onRecordingError`.
 public final class RecordingManager: @unchecked Sendable {
@@ -184,9 +184,9 @@ public final class RecordingManager: @unchecked Sendable {
     private let processedModeLock = OSAllocatedUnfairLock(initialState: false)
     private let sessionBusyLock = OSAllocatedUnfairLock(initialState: false)
     private var assetWriter: AVAssetWriter?
-    private var videoInput: AVAssetWriterInput?
-    private var pixelBufferAdaptor: AVAssetWriterInputPixelBufferAdaptor?
-    private var audioInput: AVAssetWriterInput?
+    private var videoSampleSink: (any SampleBufferSink)?
+    private var videoPixelSink: (any PixelBufferSink)?
+    private var audioSink: (any SampleBufferSink)?
     private var isWriting = false
     private var isFinalizing = false
     private var sessionStarted = false
@@ -465,27 +465,33 @@ public final class RecordingManager: @unchecked Sendable {
                 }
 
                 let vInput = AVAssetWriterInput(mediaType: .video, outputSettings: videoSettings)
-                vInput.expectsMediaDataInRealTime = true
-                if writer.canAdd(vInput) {
-                    writer.add(vInput)
-                }
-
-                var adaptor: AVAssetWriterInputPixelBufferAdaptor?
+                var vSampleSink: (any SampleBufferSink)?
+                var vPixelSink: (any PixelBufferSink)?
                 if config.includeEffectsInRecordings {
                     let srcPixelFormat = isHDR ? kCVPixelFormatType_64RGBAHalf : kCVPixelFormatType_32BGRA
-                    let attrs: [String: Any] = [
-                        kCVPixelBufferPixelFormatTypeKey as String: srcPixelFormat,
-                        kCVPixelBufferWidthKey as String: w,
-                        kCVPixelBufferHeightKey as String: h,
-                        kCVPixelBufferMetalCompatibilityKey as String: true
-                    ]
-                    adaptor = AVAssetWriterInputPixelBufferAdaptor(
-                        assetWriterInput: vInput,
-                        sourcePixelBufferAttributes: attrs
+                    vPixelSink = AssetWriterBridge.makePixelBufferSink(
+                        writer: writer,
+                        input: vInput,
+                        pixelFormat: srcPixelFormat,
+                        width: w,
+                        height: h
+                    )
+                } else {
+                    vSampleSink = AssetWriterBridge.makeSampleBufferSink(
+                        writer: writer,
+                        input: vInput,
+                        expectsRealTime: true
+                    )
+                }
+                guard vPixelSink != nil || vSampleSink != nil else {
+                    throw NSError(
+                        domain: "com.prism.recording",
+                        code: -6,
+                        userInfo: [NSLocalizedDescriptionKey: "Could not add video input to AVAssetWriter."]
                     )
                 }
 
-                var aInput: AVAssetWriterInput?
+                var aSink: (any SampleBufferSink)?
                 if hasAudio && config.includeAudio {
                     let audioSettings: [String: Any] = config.codec == .proRes422
                         ? [
@@ -504,26 +510,20 @@ public final class RecordingManager: @unchecked Sendable {
                             AVEncoderBitRateKey: 320_000
                         ]
                     let input = AVAssetWriterInput(mediaType: .audio, outputSettings: audioSettings)
-                    input.expectsMediaDataInRealTime = true
-                    if writer.canAdd(input) {
-                        writer.add(input)
-                        aInput = input
-                    }
-                }
-
-                guard writer.startWriting() else {
-                    throw writer.error ?? NSError(
-                        domain: "com.prism.recording",
-                        code: -1,
-                        userInfo: [NSLocalizedDescriptionKey: "Failed to start AVAssetWriter."]
+                    aSink = AssetWriterBridge.makeSampleBufferSink(
+                        writer: writer,
+                        input: input,
+                        expectsRealTime: true
                     )
                 }
 
-                let useProcessed = (adaptor != nil)
+                try AssetWriterBridge.start(writer, errorDomain: "com.prism.recording")
+
+                let useProcessed = (vPixelSink != nil)
                 self.assetWriter = writer
-                self.videoInput = vInput
-                self.pixelBufferAdaptor = adaptor
-                self.audioInput = aInput
+                self.videoSampleSink = vSampleSink
+                self.videoPixelSink = vPixelSink
+                self.audioSink = aSink
                 self.currentOutputURL = url
                 self.sessionStarted = false
                 self.lastAppendedVideoPTS = .invalid
@@ -533,7 +533,7 @@ public final class RecordingManager: @unchecked Sendable {
                 self.processedModeLock.withLock { $0 = useProcessed }
                 self.activeLock.withLock { $0 = true }
                 PrismLog.recording.info(
-                    "Recording started: codec=\(config.codec.rawValue, privacy: .public) \(w)x\(h) bitrate=\(config.effectiveBitrateMbps)Mbps processed=\(useProcessed) audio=\(aInput != nil) path=\(url.path, privacy: .private)"
+                    "Recording started: codec=\(config.codec.rawValue, privacy: .public) \(w)x\(h) bitrate=\(config.effectiveBitrateMbps)Mbps processed=\(useProcessed) audio=\(aSink != nil) path=\(url.path, privacy: .private)"
                 )
                 completion(.success(url))
             } catch {
@@ -561,7 +561,7 @@ public final class RecordingManager: @unchecked Sendable {
                 self.handleWriterFailureLocked(writer)
                 return
             }
-            guard writer.status == .writing, let vInput = self.videoInput else {
+            guard writer.status == .writing, let vSink = self.videoSampleSink else {
                 return
             }
 
@@ -578,14 +578,16 @@ public final class RecordingManager: @unchecked Sendable {
                 self.sessionStarted = true
             }
 
-            if vInput.isReadyForMoreMediaData {
-                if vInput.append(buffer) {
+            do {
+                if try vSink.appendImmediately(buffer) {
                     self.lastAppendedVideoPTS = pts
                 } else if writer.status == .failed {
                     self.handleWriterFailureLocked(writer)
+                } else {
+                    self.noteDroppedVideoFrame()
                 }
-            } else {
-                self.noteDroppedVideoFrame()
+            } catch {
+                self.handleWriterFailureLocked(writer)
             }
         }
     }
@@ -617,9 +619,7 @@ public final class RecordingManager: @unchecked Sendable {
                 return
             }
             guard writer.status == .writing,
-                  let vInput = self.videoInput,
-                  let adaptor = self.pixelBufferAdaptor,
-                  let pool = adaptor.pixelBufferPool,
+                  let pSink = self.videoPixelSink,
                   let renderer else {
                 return
             }
@@ -629,14 +629,8 @@ public final class RecordingManager: @unchecked Sendable {
                 self.sessionStarted = true
             }
 
-            guard vInput.isReadyForMoreMediaData else {
-                self.noteDroppedVideoFrame()
-                return
-            }
-
-            var dstPixelBuffer: CVPixelBuffer?
-            let poolStatus = CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, pool, &dstPixelBuffer)
-            guard poolStatus == kCVReturnSuccess, let dstPixelBuffer else {
+            guard pSink.isReadyForImmediateAppend,
+                  let dstPixelBuffer = pSink.makePixelBuffer() else {
                 self.noteDroppedVideoFrame()
                 return
             }
@@ -671,8 +665,7 @@ public final class RecordingManager: @unchecked Sendable {
         guard self.isWriting,
               self.assetWriter === writer,
               writer.status == .writing,
-              let vInput = self.videoInput,
-              let adaptor = self.pixelBufferAdaptor else {
+              let pSink = self.videoPixelSink else {
             return
         }
         // AVAssetWriter rejects non-increasing timestamps; a frame that completes out of order is dropped.
@@ -680,13 +673,15 @@ public final class RecordingManager: @unchecked Sendable {
             self.noteDroppedVideoFrame()
             return
         }
-        guard vInput.isReadyForMoreMediaData else {
-            self.noteDroppedVideoFrame()
-            return
-        }
-        if adaptor.append(pixelBuffer, withPresentationTime: pts) {
-            self.lastAppendedVideoPTS = pts
-        } else if writer.status == .failed {
+        do {
+            if try pSink.appendImmediately(pixelBuffer, with: pts) {
+                self.lastAppendedVideoPTS = pts
+            } else if writer.status == .failed {
+                self.handleWriterFailureLocked(writer)
+            } else {
+                self.noteDroppedVideoFrame()
+            }
+        } catch {
             self.handleWriterFailureLocked(writer)
         }
     }
@@ -703,14 +698,17 @@ public final class RecordingManager: @unchecked Sendable {
                 self.handleWriterFailureLocked(writer)
                 return
             }
-            guard writer.status == .writing, let aInput = self.audioInput else {
+            guard writer.status == .writing, let aSink = self.audioSink else {
                 return
             }
 
-            if aInput.isReadyForMoreMediaData {
-                if !aInput.append(buffer) && writer.status == .failed {
+            do {
+                let accepted = try aSink.appendImmediately(buffer)
+                if !accepted && writer.status == .failed {
                     self.handleWriterFailureLocked(writer)
                 }
+            } catch {
+                self.handleWriterFailureLocked(writer)
             }
         }
     }
@@ -761,8 +759,9 @@ public final class RecordingManager: @unchecked Sendable {
             self.isFinalizing = true
             self.pendingStopCompletions.append(completion)
             let url = self.currentOutputURL
-            self.videoInput?.markAsFinished()
-            self.audioInput?.markAsFinished()
+            self.videoSampleSink?.finish()
+            self.videoPixelSink?.finish()
+            self.audioSink?.finish()
 
             if !self.sessionStarted || writer.status != .writing {
                 writer.cancelWriting()
@@ -818,9 +817,9 @@ public final class RecordingManager: @unchecked Sendable {
         dispatchPrecondition(condition: .onQueue(writeQueue))
         guard assetWriter === writer else { return }
         assetWriter = nil
-        videoInput = nil
-        pixelBufferAdaptor = nil
-        audioInput = nil
+        videoSampleSink = nil
+        videoPixelSink = nil
+        audioSink = nil
         currentOutputURL = nil
         sessionStarted = false
         lastAppendedVideoPTS = .invalid

@@ -255,7 +255,11 @@ struct FormatPopoverContent: View {
                         .fixedSize(horizontal: false, vertical: true)
                 }
                 .padding(8)
-                .background(.orange.opacity(0.10), in: RoundedRectangle(cornerRadius: 8))
+                .background(.orange.opacity(0.10), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .strokeBorder(.orange.opacity(0.28), lineWidth: 0.5)
+                )
             }
         }
     }

@@ -34,6 +34,10 @@ extension PrismTests {
         #expect(cleared.totalFrames == 0)
         #expect(cleared.droppedFrames == 0)
         #expect(cleared.activeResolution == "—")
+        #expect(cleared.vsyncSkipPercent == 0)
+
+        let paced = LatencySnapshot(vsyncSkippedFrames: 100, totalFrames: 10_000)
+        #expect(abs(paced.vsyncSkipPercent - 1.0) < 0.001)
     }
 
     @MainActor

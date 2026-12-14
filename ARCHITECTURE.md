@@ -103,7 +103,7 @@ flowchart TD
     CAPD --> C6["RecordingManager.swift (Async AVAssetWriter & disk guard)"]
     CAPD --> C7["ReplayBufferManager.swift (Rolling segments & passthrough stitch)"]
 
-    REND --> R1["MetalRenderer.swift (Preview, offscreen recording & snapshot paths)"]
+    REND --> R1["MetalRenderer*.swift (Preview, FrameEncoding, Offscreen & Assets)"]
     REND --> R2["Shaders.metal (YUV unpack, CRT/LCD/Picture, HDR/EDR, Ghosting)"]
     REND --> R3["MetalVideoView.swift (CAMetalLayer colorspace, VSync & EDR)"]
     REND --> R4["CubeLUTParser.swift (3D .cube LUT parser & 3D texture upload)"]
@@ -116,17 +116,17 @@ flowchart TD
     MODD --> M6["CaptureNotice.swift (Per-subsystem severity notice queue)"]
     MODD --> M7["SecurityBookmark.swift (Persistent file access bookmarks)"]
 
-    UID --> U1["ContentView.swift (Main stage, permissions, HUD & chrome)"]
+    UID --> U1["ContentView.swift / LatencyHUDView.swift / WindowChromeAccessor.swift"]
     UID --> U2["HomeLauncherView.swift (Sources & Presets launcher)"]
     UID --> U3["ControlBarView.swift (Floating bar & source/format pills)"]
-    UID --> U4["ControlBarPopovers.swift (Audio, Display, Effects, Recording)"]
+    UID --> U4["*PopoverView.swift (Audio, Display, Effects, Recording popovers)"]
     UID --> U5["PrismSettingsView.swift (General, Permissions & Recording tabs)"]
-    UID --> U6["GlassUIHelpers.swift (Adaptive macOS 26+ Liquid Glass controls)"]
+    UID --> U6["GlassChromeModifiers.swift / LiquidGlassControls.swift / PresetPickerViews.swift"]
 
     RES --> RES1["prismcapture.icon/ (Liquid Glass icon.json + artwork)"]
     RES --> RES2["Help/ (Apple Help Book HTML, CSS & sidebar script)"]
 
-    TESTS --> T1["PrismTests.swift (Unit, GPU & battle tests)"]
+    TESTS --> T1["Tests/PrismTests/*.swift (Subsystem unit, GPU & battle test suites)"]
 
     META --> B1["Package.swift (Swift 6 manifest, zero dependencies)"]
     META --> B2["build_app.sh (Release build, actool, metallib, hiutil, codesign)"]

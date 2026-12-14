@@ -17,15 +17,18 @@ import VideoToolbox
 /// Synchronization:
 /// - `fastState`, `audioIssueLock`, `activeExportCountLock` (`OSAllocatedUnfairLock`): guard
 ///   cross-thread arming/backlog state, `lastSaveAudioIssue`, and in-flight export counts.
-/// - `writerQueue` (serial `DispatchQueue`): guards `sessionDir`, `activeWriter`, `activeVideoInput`,
-///   `activeSegmentURL`, `activeSegmentStartPTS`, `lastVideoPTS`, `lastVideoDuration`, `segmentIndex`,
-///   `completedSegments`, `sourceFormat`, `audioHistory`, `targetDurationSeconds`, `bitrateMbps`,
-///   `codec`, `hasAudio`, `isSavingReplay`, `hasSweptStaleDirectories`, `sessionGeneration`.
+/// - `writerQueue` (serial `DispatchQueue`): guards `sessionDir`, `activeWriter`, `activeVideoSink`,
+///   `activeVideoPixelSink`, `activeSegmentURL`, `activeSegmentStartPTS`, `lastVideoPTS`,
+///   `lastVideoDuration`, `segmentIndex`, `completedSegments`, `sourceFormat`, `audioHistory`,
+///   `targetDurationSeconds`, `bitrateMbps`, `codec`, `hasAudio`, `includeEffects`, `processedWidth`,
+///   `processedHeight`, `colorSpaceMode`, `hdrSignalDetected`, `detectedHDRMode`, `isSavingReplay`,
+///   `hasSweptStaleDirectories`, `sessionGeneration`.
 /// - Immutable after `init`: `segmentDurationSeconds`.
 public final class ReplayBufferManager: @unchecked Sendable {
     public static let supportedDurations: [Int] = [15, 30, 60]
     public static let defaultSegmentDurationSeconds: Double = 5.0
     private static let maxPendingVideoFrames = 3
+    private static let maxPendingProcessedFrames = 2
     /// Audio that is still in flight when a save is requested (capture audio lags video slightly).
     private static let saveAudioSettleSeconds: Double = 0.15
 
@@ -33,6 +36,7 @@ public final class ReplayBufferManager: @unchecked Sendable {
         var isArmed = false
         var pendingVideoFrames = 0
         var includeAudio = true
+        var includeEffects = false
     }
 
     private struct CompletedSegment: Sendable {
@@ -70,7 +74,8 @@ public final class ReplayBufferManager: @unchecked Sendable {
 
     private var sessionDir: URL?
     private var activeWriter: AVAssetWriter?
-    private var activeVideoInput: AVAssetWriterInput?
+    private var activeVideoSink: (any SampleBufferSink)?
+    private var activeVideoPixelSink: (any PixelBufferSink)?
     private var activeSegmentURL: URL?
     private var activeSegmentStartPTS: CMTime = .invalid
     private var lastVideoPTS: CMTime = .invalid
@@ -86,6 +91,12 @@ public final class ReplayBufferManager: @unchecked Sendable {
     private var bitrateMbps: Int = 20
     private var codec: RecordingCodec = .h264
     private var hasAudio: Bool = true
+    private var includeEffects: Bool = false
+    private var processedWidth: Int = 1920
+    private var processedHeight: Int = 1080
+    private var colorSpaceMode: ColorSpaceMode = .auto
+    private var hdrSignalDetected: Bool = false
+    private var detectedHDRMode: ColorSpaceMode?
     private var isSavingReplay = false
     private var hasSweptStaleDirectories = false
     /// Incremented on every teardown so in-flight segment finalizers or settle timers from a
@@ -94,6 +105,10 @@ public final class ReplayBufferManager: @unchecked Sendable {
 
     public var isArmed: Bool {
         fastState.withLock { $0.isArmed }
+    }
+
+    public var usesProcessedVideoFrames: Bool {
+        fastState.withLock { $0.includeEffects }
     }
 
     private let audioIssueLock = OSAllocatedUnfairLock<String?>(initialState: nil)
@@ -142,24 +157,31 @@ public final class ReplayBufferManager: @unchecked Sendable {
         return candidate
     }
 
-    /// Starts (or restarts) the rolling replay buffer. The encoder is sized from the first frame;
-    /// `width`/`height` are accepted for API compatibility only.
+    /// Starts (or restarts) the rolling replay buffer. When `config.includeEffectsInRecordings` is
+    /// `true`, frames are rendered through `MetalRenderer` at `width`×`height` (matching regular
+    /// recordings); otherwise the raw encoder is sized from the first frame.
     public func start(
         width: Int,
         height: Int,
         hasAudio: Bool,
         durationSeconds: Int,
-        config: RecordingConfig
+        config: RecordingConfig,
+        hdrSignalDetected: Bool = false,
+        detectedHDRMode: ColorSpaceMode? = nil
     ) {
         let clampedDuration = Self.supportedDurations.contains(durationSeconds) ? durationSeconds : 30
         let selectedCodec: RecordingCodec = (config.codec == .proRes422) ? .hevc : config.codec
         let selectedBitrate = max(6, min(config.effectiveBitrateMbps, 50))
         let includeAudio = hasAudio && config.includeAudio
+        let useProcessed = config.includeEffectsInRecordings
+        let outWidth = max(2, (width + 1) & ~1)
+        let outHeight = max(2, (height + 1) & ~1)
 
         fastState.withLock { state in
             state.isArmed = true
             state.pendingVideoFrames = 0
             state.includeAudio = includeAudio
+            state.includeEffects = useProcessed
         }
 
         writerQueue.async { [weak self] in
@@ -187,6 +209,12 @@ public final class ReplayBufferManager: @unchecked Sendable {
 
             self.sessionDir = dir
             self.hasAudio = includeAudio
+            self.includeEffects = useProcessed
+            self.processedWidth = outWidth
+            self.processedHeight = outHeight
+            self.colorSpaceMode = config.colorSpaceMode
+            self.hdrSignalDetected = hdrSignalDetected
+            self.detectedHDRMode = detectedHDRMode
             self.targetDurationSeconds = clampedDuration
             self.bitrateMbps = selectedBitrate
             self.codec = selectedCodec
@@ -194,9 +222,9 @@ public final class ReplayBufferManager: @unchecked Sendable {
             self.completedSegments.removeAll()
             self.sourceFormat = nil
             PrismLog.replay.info(
-                "Instant Replay started: codec=\(selectedCodec.rawValue, privacy: .public) \(width)x\(height) bitrate=\(selectedBitrate)Mbps duration=\(clampedDuration)s audio=\(includeAudio)"
+                "Instant Replay started: codec=\(selectedCodec.rawValue, privacy: .public) \(outWidth)x\(outHeight) bitrate=\(selectedBitrate)Mbps duration=\(clampedDuration)s processed=\(useProcessed) audio=\(includeAudio)"
             )
-            // The first segment opens on the first frame, sized from that frame.
+            // The first segment opens on the first frame.
         }
     }
 
@@ -236,6 +264,49 @@ public final class ReplayBufferManager: @unchecked Sendable {
             }
             guard self.fastState.withLock({ $0.isArmed }) else { return }
             self.handleVideoSampleLocked(retainedSample)
+        }
+    }
+
+    /// Non-blocking processed GPU video frame ingress from `videoQueue` when
+    /// `includeEffectsInRecordings` is enabled. Renders effects, LUTs, aspect ratio, and color
+    /// pipeline offscreen into the active segment's pixel buffer pool.
+    public func appendProcessedVideoFrame(sampleBuffer: CMSampleBuffer, renderer: MetalRenderer?) {
+        guard let renderer,
+              let srcPixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else {
+            return
+        }
+        let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
+        let duration = CMSampleBufferGetDuration(sampleBuffer)
+        guard pts.isValid, pts.isNumeric else { return }
+
+        let admitted = fastState.withLock { state -> Bool in
+            guard state.isArmed, state.includeEffects,
+                  state.pendingVideoFrames < Self.maxPendingProcessedFrames else {
+                return false
+            }
+            state.pendingVideoFrames += 1
+            return true
+        }
+        guard admitted else { return }
+
+        nonisolated(unsafe) let srcBuffer = srcPixelBuffer
+        writerQueue.async { [weak self] in
+            guard let self else { return }
+            var handedToGPU = false
+            defer {
+                if !handedToGPU {
+                    self.fastState.withLock { state in
+                        state.pendingVideoFrames = max(0, state.pendingVideoFrames - 1)
+                    }
+                }
+            }
+            guard self.fastState.withLock({ $0.isArmed && $0.includeEffects }) else { return }
+            handedToGPU = self.handleProcessedVideoSampleLocked(
+                source: srcBuffer,
+                pts: pts,
+                duration: duration,
+                renderer: renderer
+            )
         }
     }
 
@@ -530,14 +601,60 @@ public final class ReplayBufferManager: @unchecked Sendable {
         }
     }
 
+    private struct PCMFormatKey: Hashable {
+        let sampleRate: Double
+        let channels: UInt32
+        let bitsPerChannel: UInt32
+        let formatFlags: UInt32
+        let bytesPerFrame: UInt32
+
+        init?(sampleBuffer: CMSampleBuffer) {
+            guard let format = CMSampleBufferGetFormatDescription(sampleBuffer),
+                  let asbd = CMAudioFormatDescriptionGetStreamBasicDescription(format)?.pointee,
+                  asbd.mFormatID == kAudioFormatLinearPCM else {
+                return nil
+            }
+            self.sampleRate = asbd.mSampleRate
+            self.channels = asbd.mChannelsPerFrame
+            self.bitsPerChannel = asbd.mBitsPerChannel
+            self.formatFlags = asbd.mFormatFlags
+            self.bytesPerFrame = asbd.mBytesPerFrame
+        }
+    }
+
     /// Encodes the buffered PCM into one continuous AAC track whose time 0 is `start`.
     /// Returns nil on success, or why it failed.
-    private static func encodeAudioTrack(
+    static func encodeAudioTrack(
         _ buffers: [CMSampleBuffer],
         start: CMTime,
         end: CMTime,
         to url: URL
     ) async -> String? {
+        // AVAssetWriter's AAC SampleBufferProcessor allocates its AudioBufferList from the first
+        // buffer's PCM layout; a mid-stream format change (e.g. interleaved <-> planar at device
+        // startup) fails with kCMSampleBufferError_ArrayTooSmall (-12737). Keep the dominant format.
+        var counts: [PCMFormatKey: Int] = [:]
+        var lastIndex: [PCMFormatKey: Int] = [:]
+        for (idx, buffer) in buffers.enumerated() {
+            if let key = PCMFormatKey(sampleBuffer: buffer) {
+                counts[key, default: 0] += 1
+                lastIndex[key] = idx
+            }
+        }
+        guard let targetFormat = counts.max(by: { lhs, rhs in
+            if lhs.value != rhs.value { return lhs.value < rhs.value }
+            return (lastIndex[lhs.key] ?? -1) < (lastIndex[rhs.key] ?? -1)
+        })?.key else {
+            return "no valid PCM audio buffers were available"
+        }
+        let homogeneousBuffers = buffers.filter { PCMFormatKey(sampleBuffer: $0) == targetFormat }
+        let skippedCount = buffers.count - homogeneousBuffers.count
+        if skippedCount > 0 {
+            PrismLog.replay.warning(
+                "Instant Replay skipped \(skippedCount) mismatched-format PCM audio buffer(s) before AAC encode"
+            )
+        }
+
         try? FileManager.default.removeItem(at: url)
         let writer: AVAssetWriter
         do {
@@ -546,24 +663,28 @@ public final class ReplayBufferManager: @unchecked Sendable {
             return "could not create the audio file (\(error.localizedDescription))"
         }
         let input = AVAssetWriterInput(mediaType: .audio, outputSettings: audioSettings)
-        input.expectsMediaDataInRealTime = false
-        guard writer.canAdd(input) else { return "the AAC encoder is unavailable" }
-        writer.add(input)
-        guard writer.startWriting() else {
-            return "the audio encoder did not start (\(writer.error?.localizedDescription ?? "unknown error"))"
+        guard let sink = AssetWriterBridge.makeSampleBufferSink(
+            writer: writer,
+            input: input,
+            expectsRealTime: false
+        ) else {
+            return "the AAC encoder is unavailable"
+        }
+        do {
+            try AssetWriterBridge.start(writer, errorDomain: "Prism.ReplayBuffer")
+        } catch {
+            return "the audio encoder did not start (\(writer.error?.localizedDescription ?? error.localizedDescription))"
         }
         writer.startSession(atSourceTime: start)
 
-        for buffer in buffers {
-            while !input.isReadyForMoreMediaData {
-                guard writer.status == .writing else {
-                    return "audio encoding stopped (\(writer.error?.localizedDescription ?? "unknown error"))"
-                }
-                try? await Task.sleep(for: .milliseconds(2))
+        for buffer in homogeneousBuffers {
+            do {
+                try await sink.appendAsync(buffer, writer: writer)
+            } catch {
+                return "audio encoding stopped (\(writer.error?.localizedDescription ?? error.localizedDescription))"
             }
-            guard input.append(buffer) else { break }
         }
-        input.markAsFinished()
+        sink.finish()
         writer.endSession(atSourceTime: end)
         await writer.finishWriting()
         guard writer.status == .completed else {
@@ -626,10 +747,12 @@ public final class ReplayBufferManager: @unchecked Sendable {
         if activeWriter == nil {
             openNextSegmentLocked()
         }
-        guard let writer = activeWriter, let videoInput = activeVideoInput else { return }
+        guard let writer = activeWriter, let videoSink = activeVideoSink else { return }
 
         if writer.status == .unknown {
-            guard writer.startWriting() else {
+            do {
+                try AssetWriterBridge.start(writer, errorDomain: "Prism.ReplayBuffer")
+            } catch {
                 teardownActiveWriterOnlyLocked()
                 return
             }
@@ -645,18 +768,105 @@ public final class ReplayBufferManager: @unchecked Sendable {
             return
         }
 
-        if videoInput.isReadyForMoreMediaData, videoInput.append(sampleBuffer) {
-            lastVideoPTS = pts
-            let duration = CMSampleBufferGetDuration(sampleBuffer)
-            if duration.isValid, duration.isNumeric, duration > .zero {
-                lastVideoDuration = duration
+        do {
+            if try videoSink.appendImmediately(sampleBuffer) {
+                lastVideoPTS = pts
+                let duration = CMSampleBufferGetDuration(sampleBuffer)
+                if duration.isValid, duration.isNumeric, duration > .zero {
+                    lastVideoDuration = duration
+                }
+            }
+        } catch {
+            teardownActiveWriterOnlyLocked()
+        }
+    }
+
+    private func handleProcessedVideoSampleLocked(
+        source: CVPixelBuffer,
+        pts: CMTime,
+        duration: CMTime,
+        renderer: MetalRenderer
+    ) -> Bool {
+        dispatchPrecondition(condition: .onQueue(writerQueue))
+        guard pts.isValid else { return false }
+
+        if activeWriter?.status == .writing, activeSegmentStartPTS.isValid,
+           CMTimeGetSeconds(CMTimeSubtract(pts, activeSegmentStartPTS)) >= segmentDurationSeconds {
+            rotateActiveSegmentLocked(boundary: pts, completion: nil)
+        }
+
+        if activeWriter == nil {
+            openNextSegmentLocked()
+        }
+        guard let writer = activeWriter, let pixelSink = activeVideoPixelSink else { return false }
+
+        if writer.status == .unknown {
+            do {
+                try AssetWriterBridge.start(writer, errorDomain: "Prism.ReplayBuffer")
+            } catch {
+                teardownActiveWriterOnlyLocked()
+                return false
+            }
+            writer.startSession(atSourceTime: pts)
+            activeSegmentStartPTS = pts
+            lastVideoPTS = .invalid
+        } else if writer.status != .writing {
+            teardownActiveWriterOnlyLocked()
+            return false
+        }
+
+        if lastVideoPTS.isValid, pts <= lastVideoPTS {
+            return false
+        }
+
+        guard pixelSink.isReadyForImmediateAppend,
+              let dstPixelBuffer = pixelSink.makePixelBuffer() else {
+            return false
+        }
+
+        nonisolated(unsafe) let renderedBuffer = dstPixelBuffer
+        nonisolated(unsafe) let expectedWriter = writer
+        return renderer.encodeOffscreenPixelBuffer(
+            source: source,
+            destination: dstPixelBuffer,
+            presentationTime: pts
+        ) { [weak self] success in
+            guard let self else { return }
+            self.writerQueue.async { [weak self] in
+                guard let self else { return }
+                defer {
+                    self.fastState.withLock { state in
+                        state.pendingVideoFrames = max(0, state.pendingVideoFrames - 1)
+                    }
+                }
+                guard success,
+                      self.fastState.withLock({ $0.isArmed }),
+                      self.activeWriter === expectedWriter,
+                      expectedWriter.status == .writing,
+                      let pSink = self.activeVideoPixelSink else {
+                    return
+                }
+                if self.lastVideoPTS.isValid, pts <= self.lastVideoPTS {
+                    return
+                }
+                do {
+                    if try pSink.appendImmediately(renderedBuffer, with: pts) {
+                        self.lastVideoPTS = pts
+                        if duration.isValid, duration.isNumeric, duration > .zero {
+                            self.lastVideoDuration = duration
+                        }
+                    }
+                } catch {
+                    self.teardownActiveWriterOnlyLocked()
+                }
             }
         }
     }
 
     private func openNextSegmentLocked() {
         dispatchPrecondition(condition: .onQueue(writerQueue))
-        guard let sessionDir, let format = sourceFormat else { return }
+        guard let sessionDir else { return }
+        if !includeEffects && sourceFormat == nil { return }
         try? FileManager.default.createDirectory(at: sessionDir, withIntermediateDirectories: true)
         segmentIndex += 1
         let url = sessionDir.appendingPathComponent(String(format: "seg-%05d.mp4", segmentIndex))
@@ -666,31 +876,62 @@ public final class ReplayBufferManager: @unchecked Sendable {
         writer.shouldOptimizeForNetworkUse = false
 
         let codecType: AVVideoCodecType = (codec == .hevc) ? .hevc : .h264
+        let isProcessedHDR = includeEffects && (colorSpaceMode.isHDR || (colorSpaceMode == .auto && hdrSignalDetected))
+        let useTenBit = includeEffects ? isProcessedHDR : (sourceFormat?.isTenBit ?? false)
+
         var compression: [String: Any] = [
             AVVideoAverageBitRateKey: bitrateMbps * 1_000_000,
             AVVideoExpectedSourceFrameRateKey: 60,
-            AVVideoMaxKeyFrameIntervalKey: 60
+            AVVideoMaxKeyFrameIntervalKey: 60,
+            AVVideoAllowFrameReorderingKey: false
         ]
-        if codec == .hevc, format.isTenBit {
+        if codec == .hevc, useTenBit {
             compression[AVVideoProfileLevelKey] = kVTProfileLevel_HEVC_Main10_AutoLevel as String
         }
+
+        let segWidth = includeEffects ? processedWidth : (sourceFormat?.width ?? processedWidth)
+        let segHeight = includeEffects ? processedHeight : (sourceFormat?.height ?? processedHeight)
         var videoSettings: [String: Any] = [
             AVVideoCodecKey: codecType,
-            AVVideoWidthKey: format.width,
-            AVVideoHeightKey: format.height,
+            AVVideoWidthKey: segWidth,
+            AVVideoHeightKey: segHeight,
             AVVideoCompressionPropertiesKey: compression
         ]
-        if let colorProperties = format.colorProperties {
+        if includeEffects {
+            videoSettings[AVVideoColorPropertiesKey] = isProcessedHDR
+                ? RecordingManager.videoColorProperties(for: .hdr10PQ)
+                : RecordingManager.videoColorProperties(
+                    for: colorSpaceMode,
+                    hdrSignalDetected: hdrSignalDetected,
+                    detectedHDRMode: detectedHDRMode
+                )
+        } else if let colorProperties = sourceFormat?.colorProperties {
             videoSettings[AVVideoColorPropertiesKey] = colorProperties
         }
 
         let vInput = AVAssetWriterInput(mediaType: .video, outputSettings: videoSettings)
-        vInput.expectsMediaDataInRealTime = true
-        guard writer.canAdd(vInput) else { return }
-        writer.add(vInput)
+        if includeEffects {
+            let srcPixelFormat = isProcessedHDR ? kCVPixelFormatType_64RGBAHalf : kCVPixelFormatType_32BGRA
+            guard let pSink = AssetWriterBridge.makePixelBufferSink(
+                writer: writer,
+                input: vInput,
+                pixelFormat: srcPixelFormat,
+                width: segWidth,
+                height: segHeight
+            ) else { return }
+            activeVideoSink = nil
+            activeVideoPixelSink = pSink
+        } else {
+            guard let vSink = AssetWriterBridge.makeSampleBufferSink(
+                writer: writer,
+                input: vInput,
+                expectsRealTime: true
+            ) else { return }
+            activeVideoSink = vSink
+            activeVideoPixelSink = nil
+        }
 
         activeWriter = writer
-        activeVideoInput = vInput
         activeSegmentURL = url
         activeSegmentStartPTS = .invalid
         lastVideoPTS = .invalid
@@ -713,9 +954,11 @@ public final class ReplayBufferManager: @unchecked Sendable {
         }
 
         let startPTS = activeSegmentStartPTS
-        let vInput = activeVideoInput
+        let vSink = activeVideoSink
+        let pSink = activeVideoPixelSink
         activeWriter = nil
-        activeVideoInput = nil
+        activeVideoSink = nil
+        activeVideoPixelSink = nil
         activeSegmentURL = nil
         activeSegmentStartPTS = .invalid
         lastVideoPTS = .invalid
@@ -725,7 +968,8 @@ public final class ReplayBufferManager: @unchecked Sendable {
             openNextSegmentLocked()
         }
 
-        vInput?.markAsFinished()
+        vSink?.finish()
+        pSink?.finish()
         writer.endSession(atSourceTime: boundary)
         let duration = CMTimeSubtract(boundary, startPTS)
         let segmentGen = sessionGeneration
@@ -768,7 +1012,8 @@ public final class ReplayBufferManager: @unchecked Sendable {
             try? FileManager.default.removeItem(at: url)
         }
         activeWriter = nil
-        activeVideoInput = nil
+        activeVideoSink = nil
+        activeVideoPixelSink = nil
         activeSegmentURL = nil
         activeSegmentStartPTS = .invalid
         lastVideoPTS = .invalid
@@ -834,18 +1079,22 @@ public final class ReplayBufferManager: @unchecked Sendable {
                 userInfo: [NSLocalizedDescriptionKey: "Could not create passthrough replay exporter."]
             )
         }
-        exporter.outputURL = outputURL
-        exporter.outputFileType = .mp4
         exporter.timeRange = exportRange
         exporter.shouldOptimizeForNetworkUse = true
 
-        await exporter.export()
-        if exporter.status != .completed {
-            throw exporter.error ?? NSError(
-                domain: "Prism.ReplayBuffer",
-                code: 6,
-                userInfo: [NSLocalizedDescriptionKey: "Replay export failed."]
-            )
+        if #available(macOS 15.0, *) {
+            try await exporter.export(to: outputURL, as: .mp4)
+        } else {
+            exporter.outputURL = outputURL
+            exporter.outputFileType = .mp4
+            await exporter.export()
+            if exporter.status != .completed {
+                throw exporter.error ?? NSError(
+                    domain: "Prism.ReplayBuffer",
+                    code: 6,
+                    userInfo: [NSLocalizedDescriptionKey: "Replay export failed."]
+                )
+            }
         }
     }
 

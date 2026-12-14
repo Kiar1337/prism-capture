@@ -21,7 +21,7 @@ errors = []
 swift_src = (root / "Sources/Prism/Rendering/MetalRenderer.swift").read_text(encoding="utf-8")
 metal_src = (root / "Sources/Prism/Rendering/Shaders.metal").read_text(encoding="utf-8")
 
-m_swift = re.search(r"private struct RenderUniforms\s*\{(.*?)\n    \}", swift_src, re.S)
+m_swift = re.search(r"(?:private )?struct RenderUniforms\s*\{(.*?)\n    \}", swift_src, re.S)
 m_metal = re.search(r"struct RenderUniforms\s*\{(.*?)\n\};", metal_src, re.S)
 if not m_swift or not m_metal:
     errors.append("Could not locate RenderUniforms in MetalRenderer.swift or Shaders.metal")
@@ -36,7 +36,7 @@ else:
 # 2. Function constant coverage across all 3 pipeline builders
 fc_indices = sorted({int(x) for x in re.findall(r"\[\[function_constant\((\d+)\)\]\]", metal_src)})
 for fn_name in ("unpackPipeline", "displayPipeline", "halationPipeline"):
-    m_fn = re.search(rf"private func {fn_name}\(.*?\n    \}}", swift_src, re.S)
+    m_fn = re.search(rf"(?:private )?func {fn_name}\(.*?\n    \}}", swift_src, re.S)
     if not m_fn:
         errors.append(f"Missing pipeline builder: {fn_name}")
         continue

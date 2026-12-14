@@ -31,6 +31,7 @@ extension PrismTests {
         var config = RecordingConfig()
         config.codec = .h264
         config.includeAudio = false
+        config.includeEffectsInRecordings = false
         manager.start(width: 320, height: 180, hasAudio: false, durationSeconds: 15, config: config)
 
         // Feed ~36 frames @ 30fps (1.2s) to cross one segment boundary and leave frames in the next
@@ -97,6 +98,7 @@ extension PrismTests {
         var config = RecordingConfig()
         config.codec = .h264
         config.includeAudio = true
+        config.includeEffectsInRecordings = false
         manager.start(width: 320, height: 180, hasAudio: true, durationSeconds: 15, config: config)
 
         let sampleRate = 48_000.0
@@ -343,5 +345,156 @@ extension PrismTests {
         #expect(!engine.isReplaySuspendedForMemoryPressure)
         #expect(engine.replayBufferEnabled)
         #expect(engine.notices.contains { $0.source == .replay && $0.severity == .info && $0.message.localizedCaseInsensitiveContains("resumed") })
+    }
+
+    @Test("ReplayBufferManager renders processed GPU frames when includeEffectsInRecordings is enabled")
+    func replayBufferProcessedFramesEndToEnd() async throws {
+        let renderer = try #require(MetalRenderer())
+        var effects = EffectSettings()
+        effects.monochromeEnabled = true
+        renderer.setEffectSettings(effects)
+
+        let manager = ReplayBufferManager(segmentDurationSeconds: 1.0)
+        var config = RecordingConfig()
+        config.codec = .h264
+        config.includeAudio = false
+        config.includeEffectsInRecordings = true
+        manager.start(width: 160, height: 120, hasAudio: false, durationSeconds: 15, config: config)
+        #expect(manager.usesProcessedVideoFrames)
+
+        let attrs: [String: Any] = [
+            kCVPixelBufferIOSurfacePropertiesKey as String: [:],
+            kCVPixelBufferMetalCompatibilityKey as String: true
+        ]
+        // Feed 36 frames @ 30fps (1.2s) across a 1.0s segment boundary
+        for i in 0..<36 {
+            var pb: CVPixelBuffer?
+            #expect(CVPixelBufferCreate(
+                kCFAllocatorDefault, 160, 120, kCVPixelFormatType_32BGRA, attrs as CFDictionary, &pb
+            ) == kCVReturnSuccess)
+            let pixelBuffer = try #require(pb)
+            var fmtDesc: CMVideoFormatDescription?
+            #expect(CMVideoFormatDescriptionCreateForImageBuffer(
+                allocator: kCFAllocatorDefault, imageBuffer: pixelBuffer, formatDescriptionOut: &fmtDesc
+            ) == noErr)
+            var timing = CMSampleTimingInfo(
+                duration: CMTime(value: 1, timescale: 30),
+                presentationTimeStamp: CMTime(value: CMTimeValue(i), timescale: 30),
+                decodeTimeStamp: .invalid
+            )
+            var sb: CMSampleBuffer?
+            #expect(CMSampleBufferCreateReadyWithImageBuffer(
+                allocator: kCFAllocatorDefault,
+                imageBuffer: pixelBuffer,
+                formatDescription: try #require(fmtDesc),
+                sampleTiming: &timing,
+                sampleBufferOut: &sb
+            ) == noErr)
+            manager.appendProcessedVideoFrame(sampleBuffer: try #require(sb), renderer: renderer)
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("prism-replay-processed-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let savedURL: URL = try await withCheckedThrowingContinuation { cont in
+            manager.saveReplay(to: tempDir) { result in
+                cont.resume(with: result)
+            }
+        }
+        #expect(FileManager.default.fileExists(atPath: savedURL.path))
+
+        let asset = AVURLAsset(url: savedURL)
+        let videoTracks = try await asset.loadTracks(withMediaType: .video)
+        let duration = try await asset.load(.duration)
+        #expect(videoTracks.count == 1)
+        #expect(CMTimeGetSeconds(duration) >= 0.8)
+
+        await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+            manager.stop { cont.resume() }
+        }
+    }
+
+    @Test("ReplayBufferManager audio encoder ignores stray mismatched-format PCM buffers instead of failing with -12737")
+    func replayBufferAudioEncoderFiltersMismatchedPCMFormat() async throws {
+        func makePCM(asbd: AudioStreamBasicDescription, sampleCount: Int, byteCount: Int, pts: CMTime) throws -> CMSampleBuffer {
+            var mutableASBD = asbd
+            var fmt: CMAudioFormatDescription?
+            #expect(CMAudioFormatDescriptionCreate(
+                allocator: kCFAllocatorDefault,
+                asbd: &mutableASBD,
+                layoutSize: 0,
+                layout: nil,
+                magicCookieSize: 0,
+                magicCookie: nil,
+                extensions: nil,
+                formatDescriptionOut: &fmt
+            ) == noErr)
+            var block: CMBlockBuffer?
+            #expect(CMBlockBufferCreateWithMemoryBlock(
+                allocator: kCFAllocatorDefault,
+                memoryBlock: nil,
+                blockLength: byteCount,
+                blockAllocator: kCFAllocatorDefault,
+                customBlockSource: nil,
+                offsetToData: 0,
+                dataLength: byteCount,
+                flags: 0,
+                blockBufferOut: &block
+            ) == kCMBlockBufferNoErr)
+            var sb: CMSampleBuffer?
+            #expect(CMAudioSampleBufferCreateReadyWithPacketDescriptions(
+                allocator: kCFAllocatorDefault,
+                dataBuffer: try #require(block),
+                formatDescription: try #require(fmt),
+                sampleCount: sampleCount,
+                presentationTimeStamp: pts,
+                packetDescriptions: nil,
+                sampleBufferOut: &sb
+            ) == noErr)
+            return try #require(sb)
+        }
+
+        let interleaved = AudioStreamBasicDescription(
+            mSampleRate: 48_000, mFormatID: kAudioFormatLinearPCM,
+            mFormatFlags: kAudioFormatFlagIsSignedInteger | kAudioFormatFlagIsPacked,
+            mBytesPerPacket: 4, mFramesPerPacket: 1, mBytesPerFrame: 4,
+            mChannelsPerFrame: 2, mBitsPerChannel: 16, mReserved: 0
+        )
+        let planar = AudioStreamBasicDescription(
+            mSampleRate: 48_000, mFormatID: kAudioFormatLinearPCM,
+            mFormatFlags: kAudioFormatFlagIsSignedInteger | kAudioFormatFlagIsPacked | kAudioFormatFlagIsNonInterleaved,
+            mBytesPerPacket: 2, mFramesPerPacket: 1, mBytesPerFrame: 2,
+            mChannelsPerFrame: 2, mBitsPerChannel: 16, mReserved: 0
+        )
+
+        var buffers: [CMSampleBuffer] = [
+            try makePCM(asbd: planar, sampleCount: 1024, byteCount: 1024 * 4, pts: CMTime(value: 0, timescale: 48_000))
+        ]
+        for i in 1..<8 {
+            buffers.append(
+                try makePCM(
+                    asbd: interleaved,
+                    sampleCount: 1024,
+                    byteCount: 1024 * 4,
+                    pts: CMTime(value: CMTimeValue(i * 1024), timescale: 48_000)
+                )
+            )
+        }
+
+        let outURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("prism-audio-filter-\(UUID().uuidString).m4a")
+        defer { try? FileManager.default.removeItem(at: outURL) }
+
+        let issue = await ReplayBufferManager.encodeAudioTrack(
+            buffers,
+            start: .zero,
+            end: CMTime(value: 8 * 1024, timescale: 48_000),
+            to: outURL
+        )
+        #expect(issue == nil)
+        #expect(FileManager.default.fileExists(atPath: outURL.path))
     }
 }

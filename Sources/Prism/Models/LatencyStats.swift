@@ -20,6 +20,12 @@ public struct LatencySnapshot: Sendable, Equatable {
     public var activePixelFormat: String = "—"
     public var renderPathLabel: String = "—"
 
+    /// Percentage of captured frames trimmed by the VSync anti-buildup guard.
+    public var vsyncSkipPercent: Double {
+        guard totalFrames > 0, vsyncSkippedFrames > 0 else { return 0 }
+        return min(100.0, (Double(vsyncSkippedFrames) / Double(totalFrames)) * 100.0)
+    }
+
     public init(
         fps: Double = 0,
         targetFPS: Double = 0,

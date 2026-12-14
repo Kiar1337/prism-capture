@@ -237,7 +237,3 @@ struct RecordingPopoverView: View {
         .padding(16)
     }
 }
-
-/// Native AppKit top-edge vertical resize grip for popovers. Uses `resetCursorRects()` for
-/// leak-free `resizeUpDown` cursors and tracks `NSEvent.mouseLocation.y` in screen coordinates
-/// so dragging up and down remains rock-solid while the popover resizes underneath.

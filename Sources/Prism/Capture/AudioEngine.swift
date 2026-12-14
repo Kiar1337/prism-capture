@@ -616,16 +616,30 @@ public final class AudioEngine: NSObject, AVCaptureAudioDataOutputSampleBufferDe
         }
 
         let engine = AVAudioEngine()
-        if let explicitDeviceID, let audioUnit = engine.outputNode.audioUnit {
+        if let explicitDeviceID {
             var devID = explicitDeviceID
-            AudioUnitSetProperty(
-                audioUnit,
-                kAudioOutputUnitProperty_CurrentDevice,
-                kAudioUnitScope_Global,
-                0,
-                &devID,
-                UInt32(MemoryLayout<AudioDeviceID>.size)
-            )
+            if #available(macOS 27.0, *) {
+                engine.outputNode.withAudioUnit { audioUnit in
+                    guard let audioUnit else { return }
+                    AudioUnitSetProperty(
+                        audioUnit,
+                        kAudioOutputUnitProperty_CurrentDevice,
+                        kAudioUnitScope_Global,
+                        0,
+                        &devID,
+                        UInt32(MemoryLayout<AudioDeviceID>.size)
+                    )
+                }
+            } else if let audioUnit = engine.outputNode.audioUnit {
+                AudioUnitSetProperty(
+                    audioUnit,
+                    kAudioOutputUnitProperty_CurrentDevice,
+                    kAudioUnitScope_Global,
+                    0,
+                    &devID,
+                    UInt32(MemoryLayout<AudioDeviceID>.size)
+                )
+            }
         }
 
         let hwFormat = engine.outputNode.outputFormat(forBus: 0)
@@ -684,10 +698,15 @@ public final class AudioEngine: NSObject, AVCaptureAudioDataOutputSampleBufferDe
         }
 
         engine.attach(node)
-        engine.connect(node, to: engine.mainMixerNode, format: format)
-        engine.connect(engine.mainMixerNode, to: engine.outputNode, format: nil)
 
         do {
+            if #available(macOS 27.0, *) {
+                try engine.connectNode(node, to: engine.mainMixerNode, format: format)
+                try engine.connectNode(engine.mainMixerNode, to: engine.outputNode, format: nil)
+            } else {
+                engine.connect(node, to: engine.mainMixerNode, format: format)
+                engine.connect(engine.mainMixerNode, to: engine.outputNode, format: nil)
+            }
             try engine.start()
         } catch {
             PrismLog.audio.error("AVAudioEngine failed to start: \(error.localizedDescription, privacy: .private)")

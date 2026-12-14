@@ -1,13 +1,10 @@
 import AppKit
 @preconcurrency import AVFoundation
-import CoreImage
 import CoreMedia
 import CoreVideo
 import Foundation
-import ImageIO
 import Observation
 import os
-import UniformTypeIdentifiers
 
 /// Manages hardware capture device discovery, AVCaptureSession configuration,
 /// low-latency audio routing, snapshots, and recording lifecycle.
@@ -29,7 +26,7 @@ public final class CaptureEngine {
     public private(set) var selectedAudioDeviceID: String? // nil means muted / no audio
     public private(set) var selectedOutputDeviceID: String? // nil means follow Mac default output
 
-    public private(set) var isRunning = false
+    public internal(set) var isRunning = false
     public private(set) var permissionState: PermissionState = .unknown
     public private(set) var audioPermissionState: PermissionState = .unknown
     public private(set) var notices: [CaptureNotice] = []
@@ -38,17 +35,17 @@ public final class CaptureEngine {
             lhs.severity < rhs.severity
         }
     }
-    public private(set) var stats = LatencySnapshot()
-    public private(set) var audioPeakLevel: Float = 0
-    public private(set) var isRecording = false
-    public private(set) var isFinalizingRecording = false
-    public private(set) var recordingDuration: TimeInterval = 0
+    public internal(set) var stats = LatencySnapshot()
+    public internal(set) var audioPeakLevel: Float = 0
+    public internal(set) var isRecording = false
+    public internal(set) var isFinalizingRecording = false
+    public internal(set) var recordingDuration: TimeInterval = 0
     /// Video frames the recorder skipped in the current recording (encoder, GPU or disk behind).
-    public private(set) var recordingDroppedFrames = 0
-    public private(set) var lastSavedMediaURL: URL?
-    public private(set) var clipboardCopyCount: UInt64 = 0
-    public private(set) var isHDRSignalDetected = false
-    public private(set) var isDisplayP3SignalDetected = false
+    public internal(set) var recordingDroppedFrames = 0
+    public internal(set) var lastSavedMediaURL: URL?
+    public internal(set) var clipboardCopyCount: UInt64 = 0
+    public internal(set) var isHDRSignalDetected = false
+    public internal(set) var isDisplayP3SignalDetected = false
     public var lastAutoOverscan: SIMD2<Float>?
 
     public var isVideoFrozen = false {
@@ -76,7 +73,7 @@ public final class CaptureEngine {
         }
     }
     public private(set) var isFormatManuallyOverridden = false
-    public private(set) var bottleneckStatusMessage: String?
+    public internal(set) var bottleneckStatusMessage: String?
 
     public var isMuted = false {
         didSet { audioEngine.isMuted = isMuted }
@@ -90,7 +87,20 @@ public final class CaptureEngine {
         didSet { audioEngine.audioDelayMs = audioDelayMs }
     }
 
-    public var recordingConfig = RecordingConfig()
+    public var recordingConfig = RecordingConfig() {
+        didSet {
+            guard isReplayBufferActive else { return }
+            let replayRelevantChanged =
+                recordingConfig.codec != oldValue.codec ||
+                recordingConfig.effectiveBitrateMbps != oldValue.effectiveBitrateMbps ||
+                recordingConfig.includeAudio != oldValue.includeAudio ||
+                recordingConfig.includeEffectsInRecordings != oldValue.includeEffectsInRecordings ||
+                recordingConfig.colorSpaceMode != oldValue.colorSpaceMode
+            if replayRelevantChanged {
+                syncReplayBufferState(forceRestart: true)
+            }
+        }
+    }
     public var replayBufferEnabled = false {
         didSet {
             if replayBufferEnabled != oldValue {
@@ -111,7 +121,7 @@ public final class CaptureEngine {
             }
         }
     }
-    public private(set) var audioDiagnostics = AudioRingBuffer.Diagnostics(trylockMisses: 0, underruns: 0, driftDrops: 0, rewindCount: 0)
+    public internal(set) var audioDiagnostics = AudioRingBuffer.Diagnostics(trylockMisses: 0, underruns: 0, driftDrops: 0, rewindCount: 0)
     public var replayBufferSeconds: Int = 30 {
         didSet {
             let clamped = ReplayBufferManager.supportedDurations.contains(replayBufferSeconds) ? replayBufferSeconds : 30
@@ -124,23 +134,23 @@ public final class CaptureEngine {
             }
         }
     }
-    public private(set) var isReplayBufferActive = false
-    private var replayStartedWithAudio = false
-    public private(set) var isSavingReplay = false
+    public internal(set) var isReplayBufferActive = false
+    var replayStartedWithAudio = false
+    public internal(set) var isSavingReplay = false
 
     public let renderer: MetalRenderer?
-    private let latencyTracker = LatencyTracker()
-    private let audioEngine = AudioEngine()
-    private let recordingManager = RecordingManager()
-    private let replayBufferManager = ReplayBufferManager()
-    private var recordingStartDate: Date?
-    private var bandwidthMonitor = BandwidthMonitor()
+    let latencyTracker = LatencyTracker()
+    let audioEngine = AudioEngine()
+    let recordingManager = RecordingManager()
+    let replayBufferManager = ReplayBufferManager()
+    var recordingStartDate: Date?
+    var bandwidthMonitor = BandwidthMonitor()
 
-    private let session = AVCaptureSession()
+    let session = AVCaptureSession()
     /// Dedicated audio-only capture session so USB audio crystal drift never slaves or stalls
     /// the video `AVCaptureSession`'s `synchronizationClock` or frame pacing.
-    private let audioSession = AVCaptureSession()
-    private let sessionQueue = DispatchQueue(label: "com.prism.capture.session", qos: .userInitiated)
+    let audioSession = AVCaptureSession()
+    let sessionQueue = DispatchQueue(label: "com.prism.capture.session", qos: .userInitiated)
     private let videoQueue = DispatchQueue(
         label: "com.prism.capture.video",
         qos: .userInteractive,
@@ -154,25 +164,25 @@ public final class CaptureEngine {
 
     private let videoOutput = AVCaptureVideoDataOutput()
     private let audioOutput = AVCaptureAudioDataOutput()
-    private let videoDelegate: VideoSampleDelegate
+    let videoDelegate: VideoSampleDelegate
 
     private let deviceDiscovery = CaptureDeviceDiscovery()
-    private var rawVideoDevices: [String: AVCaptureDevice] { deviceDiscovery.rawVideoDevices }
-    private var rawAudioDevices: [String: AVCaptureDevice] { deviceDiscovery.rawAudioDevices }
+    var rawVideoDevices: [String: AVCaptureDevice] { deviceDiscovery.rawVideoDevices }
+    var rawAudioDevices: [String: AVCaptureDevice] { deviceDiscovery.rawAudioDevices }
 
-    private var notificationTasks: [Task<Void, Never>] = []
-    private var statsTask: Task<Void, Never>?
+    var notificationTasks: [Task<Void, Never>] = []
+    var statsTask: Task<Void, Never>?
     private var memoryPressureSource: DispatchSourceMemoryPressure?
     private var replayMemoryRecoveryTask: Task<Void, Never>?
     private var latencyActivity: NSObjectProtocol?
     private var activeActivityOptions: ProcessInfo.ActivityOptions?
-    private var sessionGeneration: UInt64 = 0
-    private var runtimeErrorRetryCount = 0
-    private var runtimeErrorRetryGeneration: UInt64 = 0
-    private var lastRuntimeErrorRestartDate: Date?
+    var sessionGeneration: UInt64 = 0
+    var runtimeErrorRetryCount = 0
+    var runtimeErrorRetryGeneration: UInt64 = 0
+    var lastRuntimeErrorRestartDate: Date?
     private var userSelectedNoAudio = false
-    private var diskSpaceCheckTickCounter = 0
-    private var isDiskSpaceCheckInFlight = false
+    var diskSpaceCheckTickCounter = 0
+    var isDiskSpaceCheckInFlight = false
 
     public init() {
         let renderer = MetalRenderer()
@@ -462,7 +472,7 @@ public final class CaptureEngine {
         selectFormatInternal(id: id, isManualOverride: true)
     }
 
-    private func selectFormatInternal(id: String, isManualOverride: Bool) {
+    func selectFormatInternal(id: String, isManualOverride: Bool) {
         guard let videoID = selectedVideoDeviceID,
               let deviceInfo = videoDevices.first(where: { $0.id == videoID }),
               let format = deviceInfo.formats.first(where: { $0.id == id }) else {
@@ -533,343 +543,13 @@ public final class CaptureEngine {
         postNotice(message, source: source, severity: .error)
     }
 
-    // MARK: - Screenshots, Clipboard & Freeze
-
-    public func toggleVideoFreeze() {
-        guard isRunning else { return }
-        isVideoFrozen.toggle()
-    }
-
-    public func takeScreenshot() {
-        guard isRunning else { return }
-        let targetDir = recordingConfig.effectiveDirectory
-        do {
-            try FileManager.default.createDirectory(at: targetDir, withIntermediateDirectories: true)
-        } catch {
-            postNotice("Screenshot failed: \(error.localizedDescription)", source: .recording, severity: .error)
-            return
-        }
-        guard FileManager.default.isWritableFile(atPath: targetDir.path) else {
-            postNotice("Screenshot failed: Save folder is not writable (\(targetDir.lastPathComponent)).", source: .recording, severity: .error)
-            return
-        }
-
-        let format = recordingConfig.screenshotFormat
-        let includeEffects = recordingConfig.includeEffectsInScreenshots
-        videoDelegate.requestSnapshot(includeEffects: includeEffects) { [weak self] cgImage in
-            guard let cgImage else {
-                Task { @MainActor [weak self] in
-                    guard let self, self.isRunning else { return }
-                    self.postNotice("Screenshot failed: no video frame available.", source: .recording, severity: .warning)
-                }
-                return
-            }
-            RecordingManager.screenshotQueue.async { [weak self] in
-                // Allocate filename inside the serial queue so sub-second bursts never collide.
-                let targetURL = RecordingManager.makeCaptureURL(
-                    directory: targetDir,
-                    prefix: "Prism",
-                    fileExtension: format.fileExtension
-                )
-                let ok = CaptureEngine.writeScreenshot(cgImage: cgImage, format: format, to: targetURL)
-                Task { @MainActor [weak self] in
-                    guard let self else { return }
-                    if ok {
-                        self.lastSavedMediaURL = targetURL
-                    } else {
-                        self.postNotice("Screenshot failed: could not write image file.", source: .recording, severity: .error)
-                    }
-                }
-            }
-        }
-    }
-
-    public func copyScreenshotToClipboard() {
-        guard isRunning else { return }
-        let includeEffects = recordingConfig.includeEffectsInScreenshots
-        videoDelegate.requestSnapshot(includeEffects: includeEffects) { [weak self] cgImage in
-            guard let cgImage else {
-                Task { @MainActor [weak self] in
-                    guard let self, self.isRunning else { return }
-                    self.postNotice("Copy failed: no video frame available.", source: .recording, severity: .warning)
-                }
-                return
-            }
-            RecordingManager.screenshotQueue.async { [weak self] in
-                let pngData = CaptureEngine.encodePNGData(cgImage: cgImage)
-                let size = NSSize(width: cgImage.width, height: cgImage.height)
-                Task { @MainActor [weak self] in
-                    guard let self else { return }
-                    let pasteboard = NSPasteboard.general
-                    pasteboard.clearContents()
-                    let image = NSImage(cgImage: cgImage, size: size)
-                    var wrote = pasteboard.writeObjects([image])
-                    if let pngData {
-                        wrote = pasteboard.setData(pngData, forType: .png) || wrote
-                    }
-                    if wrote {
-                        self.clipboardCopyCount &+= 1
-                    } else {
-                        self.postNotice("Copy failed: could not write image to clipboard.", source: .recording, severity: .error)
-                    }
-                }
-            }
-        }
-    }
-
-    public nonisolated static func encodePNGData(cgImage: CGImage) -> Data? {
-        let data = NSMutableData()
-        guard let dest = CGImageDestinationCreateWithData(
-            data as CFMutableData,
-            UTType.png.identifier as CFString,
-            1,
-            nil
-        ) else {
-            return nil
-        }
-        CGImageDestinationAddImage(dest, cgImage, nil)
-        guard CGImageDestinationFinalize(dest) else { return nil }
-        return data as Data
-    }
-
-    /// Scans the live video frame off-thread to detect black pillarbox/overscan borders and compute
-    /// exact normalized X/Y overscan trim values relative to `aspectOverride`.
-    public func detectOverscan(
-        for aspectOverride: AspectRatioOverride,
-        completion: @escaping @MainActor (Float, Float) -> Void
-    ) {
-        guard isRunning else { return }
-        videoDelegate.requestOverscanDetection(aspectOverride: aspectOverride) { result in
-            guard let (x, y) = result else { return }
-            Task { @MainActor in
-                completion(x, y)
-            }
-        }
-    }
-
-    public nonisolated static func writeScreenshot(
-        cgImage: CGImage,
-        format: ScreenshotFormat,
-        to url: URL
-    ) -> Bool {
-        guard let dest = CGImageDestinationCreateWithURL(
-            url as CFURL,
-            format.utTypeIdentifier,
-            1,
-            nil
-        ) else {
-            return false
-        }
-        let options: [CFString: Any]? = switch format {
-        case .png:
-            nil
-        case .jpeg:
-            [kCGImageDestinationLossyCompressionQuality: 0.94]
-        case .heic:
-            [kCGImageDestinationLossyCompressionQuality: 0.92]
-        }
-        CGImageDestinationAddImage(dest, cgImage, options as CFDictionary?)
-        return CGImageDestinationFinalize(dest)
-    }
-
-    // MARK: - Recording & Instant Replay
-
-    public func toggleRecording() {
-        if isRecording {
-            stopRecording()
-        } else if !isFinalizingRecording {
-            startRecording()
-        }
-    }
-
-    public func startRecording() {
-        guard isRunning, !isRecording, !isFinalizingRecording else { return }
-        let selectedFmt = videoDevices
-            .first(where: { $0.id == selectedVideoDeviceID })?
-            .formats.first(where: { $0.id == selectedFormatID })
-        let liveDims = latencyTracker.activeDimensions()
-        let rawWidth = liveDims?.width ?? Int(selectedFmt?.width ?? 1920)
-        let rawHeight = liveDims?.height ?? Int(selectedFmt?.height ?? 1080)
-        let outSize = (recordingConfig.includeEffectsInRecordings ? renderer?.processedOutputSize(videoWidth: rawWidth, videoHeight: rawHeight) : nil)
-            ?? (width: rawWidth, height: rawHeight)
-        if recordingConfig.includeEffectsInRecordings {
-            renderer?.resetRecordingTemporalState()
-        }
-        let hasAudio = selectedAudioDeviceID != nil
-
-        recordingStartDate = Date()
-        recordingDuration = 0
-        recordingDroppedFrames = 0
-        isRecording = true
-
-        recordingManager.startRecording(
-            width: outSize.width,
-            height: outSize.height,
-            hasAudio: hasAudio,
-            config: recordingConfig,
-            hdrSignalDetected: isHDRSignalDetected,
-            detectedHDRMode: renderer?.activeHDRMode
-        ) { [weak self] result in
-            Task { @MainActor [weak self] in
-                guard let self else { return }
-                if case .failure(let error) = result {
-                    self.isRecording = false
-                    self.recordingStartDate = nil
-                    self.postNotice("Recording failed: \(error.localizedDescription)", source: .recording, severity: .error)
-                }
-            }
-        }
-    }
-
-    public func stopRecording() {
-        guard isRecording else { return }
-        isRecording = false
-        isFinalizingRecording = true
-        recordingStartDate = nil
-        recordingDuration = 0
-
-        recordingManager.stopRecording { [weak self] url in
-            Task { @MainActor [weak self] in
-                guard let self else { return }
-                self.isFinalizingRecording = false
-                if let url {
-                    self.lastSavedMediaURL = url
-                }
-            }
-        }
-    }
-
-    public var hasActiveOrFinalizingRecording: Bool {
-        isRecording || recordingManager.hasActiveOrFinalizingRecording
-    }
-
-    public var hasPendingMediaFinalization: Bool {
-        hasActiveOrFinalizingRecording || isSavingReplay || replayBufferManager.hasActiveExport
-    }
-
-    public func syncReplayBufferState(forceRestart: Bool = false) {
-        guard isRunning, replayBufferEnabled, !isReplaySuspendedForMemoryPressure else {
-            if isReplayBufferActive || replayBufferManager.isArmed {
-                isReplayBufferActive = false
-                replayBufferManager.stop()
-            }
-            return
-        }
-        if isReplayBufferActive && !forceRestart {
-            return
-        }
-        let selectedFmt = videoDevices
-            .first(where: { $0.id == selectedVideoDeviceID })?
-            .formats.first(where: { $0.id == selectedFormatID })
-        let liveDims = latencyTracker.activeDimensions()
-        let width = liveDims?.width ?? Int(selectedFmt?.width ?? 1920)
-        let height = liveDims?.height ?? Int(selectedFmt?.height ?? 1080)
-        let hasAudio = selectedAudioDeviceID != nil
-        replayStartedWithAudio = hasAudio
-        isReplayBufferActive = true
-        replayBufferManager.start(
-            width: width,
-            height: height,
-            hasAudio: hasAudio,
-            durationSeconds: replayBufferSeconds,
-            config: recordingConfig
-        )
-    }
-
-    public func saveInstantReplay() {
-        if isReplaySuspendedForMemoryPressure {
-            postNotice(
-                "Instant Replay is currently paused due to low system memory and will resume automatically once memory recovers.",
-                source: .replay,
-                severity: .warning
-            )
-            return
-        }
-        guard isRunning, isReplayBufferActive, !isSavingReplay else { return }
-        let targetDir = recordingConfig.effectiveDirectory
-        isSavingReplay = true
-        replayBufferManager.saveReplay(to: targetDir) { [weak self] result in
-            Task { @MainActor [weak self] in
-                guard let self else { return }
-                self.isSavingReplay = false
-                switch result {
-                case .success(let url):
-                    self.lastSavedMediaURL = url
-                    if let audioIssue = self.replayBufferManager.lastSaveAudioIssue {
-                        self.postNotice("Instant Replay saved without audio: \(audioIssue).", source: .replay, severity: .warning)
-                    } else {
-                        self.clearNotices(for: .replay)
-                    }
-                case .failure(let error):
-                    self.postNotice("Instant Replay failed: \(error.localizedDescription)", source: .replay, severity: .warning)
-                }
-            }
-        }
-    }
-
-    /// Stops active capture and awaits any in-flight movie finalization or Instant Replay export
-    /// (bounded by `timeoutSeconds`) so quitting (`⌘Q`) never corrupts an open `.mp4` or `.mov` container.
-    /// The bound is generous because cutting finalization short leaves an MP4 without its index
-    /// (unplayable); it only exists so a wedged writer can't block quitting forever.
-    public func prepareForTermination(
-        timeoutSeconds: Double = 60.0,
-        completion: @escaping @MainActor @Sendable () -> Void
-    ) {
-        let shouldWait = hasPendingMediaFinalization
-        let preserveReplayForExport = isSavingReplay || replayBufferManager.hasActiveExport
-        stopSession(preserveActiveReplayExport: preserveReplayForExport)
-        guard shouldWait else {
-            completion()
-            return
-        }
-
-        let completed = OSAllocatedUnfairLock(initialState: false)
-        let finishOnce: @MainActor @Sendable () -> Void = {
-            let first = completed.withLock { done -> Bool in
-                if done { return false }
-                done = true
-                return true
-            }
-            if first {
-                completion()
-            }
-        }
-
-        Task { @MainActor in
-            try? await Task.sleep(for: .seconds(timeoutSeconds))
-            finishOnce()
-        }
-
-        let group = DispatchGroup()
-        group.enter()
-        recordingManager.whenIdle {
-            group.leave()
-        }
-        group.enter()
-        let replay = replayBufferManager
-        replay.whenIdle {
-            if preserveReplayForExport {
-                replay.stop {
-                    group.leave()
-                }
-            } else {
-                group.leave()
-            }
-        }
-        group.notify(queue: .main) {
-            Task { @MainActor in
-                finishOnce()
-            }
-        }
-    }
-
     // MARK: - Session Configuration
 
     public func stopSession() {
         stopSession(preserveActiveReplayExport: false)
     }
 
-    private func stopSession(preserveActiveReplayExport: Bool) {
+    func stopSession(preserveActiveReplayExport: Bool) {
         sessionGeneration &+= 1
         if isRecording {
             stopRecording()
@@ -883,6 +563,7 @@ public final class CaptureEngine {
         isVideoFrozen = false
         videoDelegate.cancelPendingScreenshots()
         latencyTracker.reset()
+        renderer?.resetVSyncSkipCount()
         renderer?.resetColorDetection()
         audioEngine.stop()
         isHDRSignalDetected = false
@@ -939,7 +620,7 @@ public final class CaptureEngine {
         activeActivityOptions = desired
     }
 
-    private func configureAndStartSession(
+    func configureAndStartSession(
         videoDeviceID: String,
         formatIndex: Int?,
         audioDeviceID: String?
@@ -956,6 +637,7 @@ public final class CaptureEngine {
         let activeGen = sessionGeneration
         clearNotices(for: .capture)
         latencyTracker.reset()
+        renderer?.resetVSyncSkipCount()
         videoDelegate.armStartupBlankFilter()
 
         updateCaptureActivity(isCapturing: true)
@@ -1078,7 +760,7 @@ public final class CaptureEngine {
         }
     }
 
-    private func reconfigureAudio(deviceID: String?) {
+    func reconfigureAudio(deviceID: String?) {
         let audioDevice = deviceID.flatMap { rawAudioDevices[$0] }
         let audioSession = self.audioSession
         let audioOutput = self.audioOutput
@@ -1137,7 +819,7 @@ public final class CaptureEngine {
         }
     }
 
-    private nonisolated static func applyVideoFormatLock(
+    nonisolated static func applyVideoFormatLock(
         to videoDevice: AVCaptureDevice,
         formatIndex: Int?
     ) throws -> Double {
@@ -1189,310 +871,6 @@ public final class CaptureEngine {
             }
         }
         return 60.0
-    }
-
-    // MARK: - Telemetry & Automatic Latency Compensator
-
-    private func startStatsLoop() {
-        statsTask = Task { @MainActor [weak self] in
-            while !Task.isCancelled {
-                try? await Task.sleep(for: .milliseconds(100))
-                guard let self else { break }
-                if let diag = self.renderer?.rendererDiagnostics() {
-                    self.latencyTracker.updateRendererDiagnostics(
-                        vsyncSkips: diag.vsyncSkips,
-                        pathLabel: diag.pathLabel
-                    )
-                }
-                let newStats = self.latencyTracker.snapshot()
-                if newStats != self.stats {
-                    self.stats = newStats
-                }
-                let newPeak = self.audioEngine.peakLevel
-                if abs(newPeak - self.audioPeakLevel) > 0.002 || (newPeak == 0 && self.audioPeakLevel != 0) {
-                    self.audioPeakLevel = newPeak
-                }
-                let hdrDetected = self.renderer?.isHDRSignalDetected ?? false
-                if hdrDetected != self.isHDRSignalDetected {
-                    self.isHDRSignalDetected = hdrDetected
-                }
-                let p3Detected = self.renderer?.isDisplayP3SignalDetected ?? false
-                if p3Detected != self.isDisplayP3SignalDetected {
-                    self.isDisplayP3SignalDetected = p3Detected
-                }
-                if self.isRecording, let start = self.recordingStartDate {
-                    self.recordingDuration = Date().timeIntervalSince(start)
-                    let dropped = self.recordingManager.droppedVideoFrameCount
-                    if dropped != self.recordingDroppedFrames {
-                        self.recordingDroppedFrames = dropped
-                    }
-                    self.diskSpaceCheckTickCounter += 1
-                    if self.diskSpaceCheckTickCounter >= 10 {
-                        self.diskSpaceCheckTickCounter = 0
-                        self.checkRecordingDiskSpace()
-                    }
-                } else {
-                    self.diskSpaceCheckTickCounter = 0
-                }
-                if self.collectAudioDiagnostics {
-                    let ringDiag = self.audioEngine.ringBufferDiagnostics
-                    if ringDiag != self.audioDiagnostics {
-                        self.audioDiagnostics = ringDiag
-                    }
-                }
-                if self.runtimeErrorRetryCount > 0,
-                   newStats.totalFrames > 0,
-                   let restartDate = self.lastRuntimeErrorRestartDate,
-                   Date().timeIntervalSince(restartDate) >= 3.0 {
-                    self.runtimeErrorRetryCount = 0
-                    self.lastRuntimeErrorRestartDate = nil
-                }
-                self.evaluateBandwidthBottleneck(with: newStats)
-            }
-        }
-    }
-
-    /// Queries free space off the main actor (volume queries can block for tens of ms on external
-    /// or network drives) and stops the recording if the destination is critically low.
-    private func checkRecordingDiskSpace() {
-        guard !isDiskSpaceCheckInFlight else { return }
-        isDiskSpaceCheckInFlight = true
-        let saveDir = recordingConfig.effectiveDirectory
-        Task.detached(priority: .utility) { [weak self] in
-            let hasSpace = RecordingManager.hasSufficientDiskSpace(
-                at: saveDir,
-                minimumBytes: RecordingManager.criticalLowDiskSpaceBytes
-            )
-            await MainActor.run { [weak self] in
-                guard let self else { return }
-                self.isDiskSpaceCheckInFlight = false
-                if !hasSpace && self.isRecording {
-                    PrismLog.recording.warning("Stopping recording due to critically low disk space (< 128 MB free) at \(saveDir.path, privacy: .private)")
-                    self.stopRecording()
-                    self.postNotice("Recording stopped: destination disk is critically low on space (< 128 MB free).", source: .recording, severity: .warning)
-                }
-            }
-        }
-    }
-
-    private func evaluateBandwidthBottleneck(with s: LatencySnapshot) {
-        guard isRunning,
-              !isRecording,
-              autoBandwidthAdaptation,
-              !isFormatManuallyOverridden else {
-            return
-        }
-        let activeConnectionKind = selectedVideoDeviceID.flatMap { id in
-            videoDevices.first(where: { $0.id == id })?.connectionKind
-        }
-        if let reason = bandwidthMonitor.evaluate(snapshot: s, connectionKind: activeConnectionKind) {
-            attemptBandwidthFallback(reason: reason)
-        }
-    }
-
-    private func attemptBandwidthFallback(reason: String) {
-        guard let videoID = selectedVideoDeviceID,
-              let deviceInfo = videoDevices.first(where: { $0.id == videoID }),
-              let current = deviceInfo.formats.first(where: { $0.id == selectedFormatID }),
-              let fallback = Self.pickBottleneckFallbackFormat(from: deviceInfo.formats, current: current) else {
-            return
-        }
-
-        let attempt = bandwidthMonitor.recordFallbackAttempt()
-        PrismLog.capture.warning(
-            "Bandwidth fallback #\(attempt): reason=\(reason, privacy: .public) -> \(fallback.displayName, privacy: .public) (\(fallback.bandwidthLabel, privacy: .public))"
-        )
-        bottleneckStatusMessage = "\(reason) — switched to \(fallback.displayName) (~\(fallback.bandwidthLabel))"
-        selectFormatInternal(id: fallback.id, isManualOverride: false)
-    }
-
-    // MARK: - System, Sleep & Power Observers
-
-    private func observeDeviceNotifications() {
-        let connectedTask = Task { @MainActor [weak self] in
-            for await note in NotificationCenter.default.notifications(named: AVCaptureDevice.wasConnectedNotification) {
-                let name = (note.object as? AVCaptureDevice)?.localizedName ?? "unknown"
-                PrismLog.capture.info("Capture device connected: \(name, privacy: .private)")
-                self?.refreshDevices(autoSelectIfNeeded: false)
-            }
-        }
-        let disconnectedTask = Task { @MainActor [weak self] in
-            for await note in NotificationCenter.default.notifications(named: AVCaptureDevice.wasDisconnectedNotification) {
-                let name = (note.object as? AVCaptureDevice)?.localizedName ?? "unknown"
-                PrismLog.capture.info("Capture device disconnected: \(name, privacy: .private)")
-                self?.refreshDevices(autoSelectIfNeeded: false)
-            }
-        }
-        let wakeTask = Task { @MainActor [weak self] in
-            for await _ in NSWorkspace.shared.notificationCenter.notifications(named: NSWorkspace.didWakeNotification) {
-                // Allow USB/UVC interfaces a brief window to re-enumerate after Mac sleep.
-                try? await Task.sleep(for: .milliseconds(450))
-                guard !Task.isCancelled else { break }
-                self?.recoverCaptureAfterSystemEvent()
-            }
-        }
-        // Video and audio run in separate sessions, so each observer is scoped to its own session:
-        // an audio-session hiccup must never stop the recording or restart the video session.
-        let videoSession = session
-        let audioSession = self.audioSession
-        let interruptedTask = Task { @MainActor [weak self] in
-            for await _ in NotificationCenter.default.notifications(named: AVCaptureSession.wasInterruptedNotification, object: videoSession) {
-                guard let self, self.isRunning else { continue }
-                // No frames arrive while interrupted, and the Stop control is unavailable while
-                // capture isn't running, so finalize any recording now rather than leave it open.
-                if self.isRecording {
-                    self.stopRecording()
-                    self.postNotice("Capture was interrupted, so the recording was stopped and saved.", source: .recording, severity: .warning)
-                }
-                self.isRunning = false
-                self.latencyTracker.reset()
-            }
-        }
-        let interruptionEndedTask = Task { @MainActor [weak self] in
-            for await _ in NotificationCenter.default.notifications(named: AVCaptureSession.interruptionEndedNotification, object: videoSession) {
-                self?.recoverCaptureAfterSystemEvent()
-            }
-        }
-        let audioInterruptedTask = Task { @MainActor [weak self] in
-            for await _ in NotificationCenter.default.notifications(named: AVCaptureSession.wasInterruptedNotification, object: audioSession) {
-                guard let self, self.isRunning, self.selectedAudioDeviceID != nil else { continue }
-                self.postNotice("Audio input was interrupted. Video capture continues.", source: .audio, severity: .warning)
-            }
-        }
-        let audioInterruptionEndedTask = Task { @MainActor [weak self] in
-            for await _ in NotificationCenter.default.notifications(named: AVCaptureSession.interruptionEndedNotification, object: audioSession) {
-                self?.restartAudioCapture(reason: nil)
-            }
-        }
-        let audioRuntimeErrorTask = Task { @MainActor [weak self] in
-            for await note in NotificationCenter.default.notifications(named: AVCaptureSession.runtimeErrorNotification, object: audioSession) {
-                let message = (note.userInfo?[AVCaptureSessionErrorKey] as? NSError)?.localizedDescription
-                PrismLog.capture.error("Audio capture session runtime error: \(message ?? "unknown", privacy: .private)")
-                self?.restartAudioCapture(reason: message)
-            }
-        }
-        let runtimeErrorTask = Task { @MainActor [weak self] in
-            let maxRetryAttempts = 3
-            for await note in NotificationCenter.default.notifications(named: AVCaptureSession.runtimeErrorNotification, object: videoSession) {
-                guard let self, let videoID = self.selectedVideoDeviceID,
-                      self.rawVideoDevices[videoID] != nil else { continue }
-                let capturedError = (note.userInfo?[AVCaptureSessionErrorKey] as? NSError)?.localizedDescription
-                let activeGen = self.sessionGeneration
-                if self.runtimeErrorRetryGeneration != activeGen {
-                    self.runtimeErrorRetryGeneration = activeGen
-                    self.runtimeErrorRetryCount = 0
-                }
-                if self.runtimeErrorRetryCount >= maxRetryAttempts {
-                    PrismLog.capture.error("Video session runtime error exhausted \(maxRetryAttempts) retries: \(capturedError ?? "unknown", privacy: .private)")
-                    self.isRunning = false
-                    if self.isRecording {
-                        self.stopRecording()
-                    }
-                    self.postNotice(
-                        "Capture stopped after \(maxRetryAttempts) recovery attempts: \(capturedError ?? "Video session stopped unexpectedly.")",
-                        source: .capture,
-                        severity: .error
-                    )
-                    continue
-                }
-                self.runtimeErrorRetryCount += 1
-                self.lastRuntimeErrorRestartDate = nil
-                self.latencyTracker.reset()
-                let backoffSeconds = 0.5 * pow(2.0, Double(self.runtimeErrorRetryCount - 1)) // 0.5 s, 1.0 s, 2.0 s
-                PrismLog.capture.warning(
-                    "Video session runtime error (attempt \(self.runtimeErrorRetryCount)/\(maxRetryAttempts), backoff \(backoffSeconds, format: .fixed(precision: 1))s): \(capturedError ?? "unknown", privacy: .private)"
-                )
-                try? await Task.sleep(for: .seconds(backoffSeconds))
-                guard !Task.isCancelled,
-                      self.sessionGeneration == activeGen,
-                      self.selectedVideoDeviceID == videoID,
-                      let videoDevice = self.rawVideoDevices[videoID] else { continue }
-
-                let formatIndex = self.videoDevices
-                    .first(where: { $0.id == videoID })?
-                    .formats.first(where: { $0.id == self.selectedFormatID })?
-                    .formatIndex
-                let session = self.session
-                let latencyTracker = self.latencyTracker
-                self.lastRuntimeErrorRestartDate = Date()
-                self.sessionQueue.async { [weak self] in
-                    if !session.isRunning {
-                        session.startRunning()
-                    }
-                    if session.isRunning,
-                       let targetFPS = try? Self.applyVideoFormatLock(to: videoDevice, formatIndex: formatIndex) {
-                        latencyTracker.setTargetFPS(targetFPS)
-                    }
-                    let running = session.isRunning
-                    Task { @MainActor [weak self] in
-                        guard let self, self.sessionGeneration == activeGen else { return }
-                        self.isRunning = running
-                        if running {
-                            self.syncReplayBufferState()
-                        }
-                        if !running {
-                            if self.isRecording {
-                                self.stopRecording()
-                            }
-                            self.postNotice("Capture interrupted: \(capturedError ?? "Video session stopped unexpectedly.")", source: .capture, severity: .error)
-                        }
-                    }
-                }
-            }
-        }
-        notificationTasks = [
-            connectedTask,
-            disconnectedTask,
-            wakeTask,
-            interruptedTask,
-            interruptionEndedTask,
-            runtimeErrorTask,
-            audioInterruptedTask,
-            audioInterruptionEndedTask,
-            audioRuntimeErrorTask
-        ]
-    }
-
-    /// Rebuilds only the audio session after an audio-side error or interruption, then reports
-    /// whether audio came back. Video capture and any recording keep running throughout.
-    private func restartAudioCapture(reason: String?) {
-        guard isRunning, let audioID = selectedAudioDeviceID else { return }
-        reconfigureAudio(deviceID: audioID)
-        let audioSession = self.audioSession
-        sessionQueue.async { [weak self] in
-            let running = audioSession.isRunning
-            Task { @MainActor [weak self] in
-                guard let self else { return }
-                if running {
-                    self.clearNotices(for: .audio)
-                } else {
-                    let detail = reason.map { ": \($0)" } ?? ""
-                    self.postNotice("Audio input stopped\(detail). Choose the audio device again to retry.", source: .audio, severity: .warning)
-                }
-            }
-        }
-    }
-
-    private func recoverCaptureAfterSystemEvent() {
-        refreshDevices(autoSelectIfNeeded: false)
-        guard let videoID = selectedVideoDeviceID,
-              let deviceInfo = videoDevices.first(where: { $0.id == videoID }) else {
-            return
-        }
-        if isRecording {
-            stopRecording()
-        }
-        if isReplayBufferActive || replayBufferManager.isArmed {
-            isReplayBufferActive = false
-            replayBufferManager.stop()
-        }
-        bandwidthMonitor.resetWindow()
-        let formatIndex = deviceInfo.formats.first(where: { $0.id == selectedFormatID })?.formatIndex
-        configureAndStartSession(
-            videoDeviceID: videoID,
-            formatIndex: formatIndex,
-            audioDeviceID: selectedAudioDeviceID
-        )
     }
 
 }

@@ -266,7 +266,11 @@ final class VideoSampleDelegate: NSObject, AVCaptureVideoDataOutputSampleBufferD
         }
 
         if let replay = replayBufferManager, replay.isArmed {
-            replay.appendVideoSampleBuffer(sampleBuffer)
+            if replay.usesProcessedVideoFrames {
+                replay.appendProcessedVideoFrame(sampleBuffer: sampleBuffer, renderer: renderer)
+            } else {
+                replay.appendVideoSampleBuffer(sampleBuffer)
+            }
         }
 
         if !overscanRequests.isEmpty {

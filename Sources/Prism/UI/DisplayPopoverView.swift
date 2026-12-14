@@ -71,7 +71,7 @@ struct DisplayPopoverView: View {
                     UserDefaults.standard.set(Double(finalHeight), forKey: Self.heightStorageKey)
                 }
             )
-            .frame(height: 16)
+            .frame(height: 10)
             .help("Drag up or down to resize popover height (double-click to reset)")
 
             ScrollView(.vertical, showsIndicators: false) {
@@ -103,7 +103,7 @@ struct DisplayPopoverView: View {
                     )
             }
             .scrollIndicators(.never)
-            .verticalScrollFade(top: 12, bottom: 16)
+            .verticalScrollFade(top: 8, bottom: 16)
             .frame(height: effectiveViewportHeight)
             .overlay(alignment: .trailing) {
                 LiquidOverlayScrollbar(
@@ -423,7 +423,11 @@ struct DisplayPopoverView: View {
                             .fixedSize(horizontal: false, vertical: true)
                     }
                     .padding(8)
-                    .background(.orange.opacity(0.10), in: RoundedRectangle(cornerRadius: 8))
+                    .background(.orange.opacity(0.10), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 10, style: .continuous)
+                            .strokeBorder(.orange.opacity(0.28), lineWidth: 0.5)
+                    )
                 }
             }
 
@@ -475,7 +479,9 @@ struct DisplayPopoverView: View {
                 }
             }
         }
-        .padding(16)
+        .padding(.horizontal, 16)
+        .padding(.top, 6)
+        .padding(.bottom, 16)
     }
 
     private func commitSaveProfile() {
@@ -623,16 +629,16 @@ private struct PopoverResizeGrip: NSViewRepresentable {
         }
 
         override func draw(_ dirtyRect: NSRect) {
-            let pillWidth: CGFloat = 38
-            let pillHeight: CGFloat = 4
+            let pillWidth: CGFloat = 36
+            let pillHeight: CGFloat = 3.5
             let pillRect = NSRect(
                 x: (bounds.width - pillWidth) * 0.5,
-                y: (bounds.height - pillHeight) * 0.5 + 1,
+                y: (bounds.height - pillHeight) * 0.5 + 1.5,
                 width: pillWidth,
                 height: pillHeight
             )
             let path = NSBezierPath(roundedRect: pillRect, xRadius: pillHeight * 0.5, yRadius: pillHeight * 0.5)
-            NSColor.secondaryLabelColor.withAlphaComponent(isHovered ? 0.65 : 0.30).setFill()
+            NSColor.secondaryLabelColor.withAlphaComponent(isHovered ? 0.65 : 0.28).setFill()
             path.fill()
         }
 

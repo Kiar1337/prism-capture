@@ -20,33 +20,49 @@ struct PrismSettingsView: View {
     }
 
     var body: some View {
-        TabView {
-            generalTab
-                .tabItem {
-                    Label("General", systemImage: "gearshape")
+        settingsTabs
+            .frame(width: 500)
+            .onChange(of: currentPreferences) { _, updated in
+                settings.scheduleSave(updated)
+            }
+            .onAppear {
+                Task { @MainActor in
+                    await engine.refreshPermissions(requestIfNotDetermined: false)
                 }
+            }
+            .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+                Task { @MainActor in
+                    await engine.refreshPermissions(requestIfNotDetermined: false)
+                }
+            }
+            .onDisappear {
+                settings.saveNow(currentPreferences)
+            }
+    }
 
-            recordingTab
-                .tabItem {
-                    Label("Recording", systemImage: "record.circle")
+    @ViewBuilder
+    private var settingsTabs: some View {
+        if #available(macOS 15.0, *) {
+            TabView {
+                Tab("General", systemImage: "gearshape") {
+                    generalTab
                 }
-        }
-        .frame(width: 500)
-        .onChange(of: currentPreferences) { _, updated in
-            settings.scheduleSave(updated)
-        }
-        .onAppear {
-            Task { @MainActor in
-                await engine.refreshPermissions(requestIfNotDetermined: false)
+                Tab("Recording", systemImage: "record.circle") {
+                    recordingTab
+                }
             }
-        }
-        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
-            Task { @MainActor in
-                await engine.refreshPermissions(requestIfNotDetermined: false)
+        } else {
+            TabView {
+                generalTab
+                    .tabItem {
+                        Label("General", systemImage: "gearshape")
+                    }
+
+                recordingTab
+                    .tabItem {
+                        Label("Recording", systemImage: "record.circle")
+                    }
             }
-        }
-        .onDisappear {
-            settings.saveNow(currentPreferences)
         }
     }
 
@@ -194,7 +210,7 @@ struct PrismSettingsView: View {
 
                 settingsToggle(
                     "Apply Filters & Color",
-                    subtitle: "Burns active CRT/LCD shaders, LUTs, color adjustments, and aspect override into recordings",
+                    subtitle: "Burns active CRT/LCD shaders, LUTs, color adjustments, and aspect override into recordings and Instant Replay",
                     isOn: $engine.recordingConfig.includeEffectsInRecordings
                 )
                 .disabled(engine.isRecording)
@@ -237,6 +253,8 @@ struct PrismSettingsView: View {
                             Button("Reset") {
                                 engine.recordingConfig.customDirectory = nil
                             }
+                            .adaptiveGlassButton()
+                            .controlSize(.small)
                             .help("Restore default ~/Movies/Prism Capture folder")
                         }
 
@@ -247,10 +265,14 @@ struct PrismSettingsView: View {
                                 engine.recordingConfig.customDirectory = url
                             }
                         }
+                        .adaptiveGlassButton()
+                        .controlSize(.small)
 
                         Button("Open") {
                             RecordingDirectoryActions.openInFinder(engine.recordingConfig.effectiveDirectory)
                         }
+                        .adaptiveGlassButton()
+                        .controlSize(.small)
                     }
                 } label: {
                     HStack(spacing: 8) {
@@ -321,6 +343,8 @@ struct PrismSettingsView: View {
                         NSWorkspace.shared.open(url)
                     }
                 }
+                .adaptiveGlassButton()
+                .controlSize(.small)
                 .help("Enable or disable \(title) access in macOS System Settings")
             }
         }

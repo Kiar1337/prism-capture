@@ -26,7 +26,7 @@ Run [verify_build.sh](./scripts/verify_build.sh) (with `BypassSandbox: true`) to
    - `displayPipeline(for:)`
    - `halationPipeline(for:)`
 3. Pre-warm any newly added common `DisplayPipelineKey` combinations in `MetalRenderer.init` to avoid first-frame compile hitches.
-4. Add or update an offscreen rendering test in `Tests/PrismTests/PrismTests.swift` using `MetalRenderer.renderOffscreenPixelBuffer(source:destination:)`.
+4. Add or update an offscreen rendering test in `Tests/PrismTests/RenderTests.swift` using `MetalRenderer.renderOffscreenPixelBuffer(source:destination:)`.
 
 ## Checklist When Bumping Version / Preparing a Release
 
