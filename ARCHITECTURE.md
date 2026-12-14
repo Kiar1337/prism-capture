@@ -35,7 +35,7 @@ flowchart LR
     subgraph OUT["Outputs"]
         PV["MetalVideoView (CAMetalLayer SDR / P3 / EDR HDR)"]
         RM["RecordingManager (H.264 / HEVC / ProRes 422)"]
-        RBM["ReplayBufferManager (15s / 30s / 60s Passthrough)"]
+        RBM["ReplayBufferManager (15s / 30s / 60s Raw or GPU)"]
         SNAP["Screenshots & Clipboard (PNG / JPEG / HEIC)"]
         SPK["CoreAudio Output (Speakers / DAC)"]
     end
@@ -64,6 +64,7 @@ flowchart LR
     MR <--> STG
     MR --> PV
     MR -->|"offscreen GPU"| RM
+    MR -->|"offscreen GPU"| RBM
     MR -->|"offscreen GPU"| SNAP
 
     LT --> CE
@@ -95,13 +96,12 @@ flowchart TD
     SRC --> MODD["Models/"]
     SRC --> UID["UI/"]
 
-    CAPD --> C1["CaptureEngine.swift (Session, devices, permissions, Auto Comp)"]
-    CAPD --> C2["FormatPolicy.swift (Format ranking, audio match, overscan)"]
-    CAPD --> C3["USBLinkInspector.swift (IOKit USB 1.0 - USB4 detection)"]
+    CAPD --> C1["CaptureEngine*.swift (Core, Media & Monitoring extensions)"]
+    CAPD --> C2["CaptureDeviceDiscovery.swift / BandwidthMonitor.swift"]
+    CAPD --> C3["FormatPolicy.swift / USBLinkInspector.swift"]
     CAPD --> C4["VideoSampleDelegate.swift (Hot-path ingest & 1-slot mailbox)"]
-    CAPD --> C5["AudioEngine.swift (Ring buffer, PCM convert, CoreAudio)"]
-    CAPD --> C6["RecordingManager.swift (Async AVAssetWriter & disk guard)"]
-    CAPD --> C7["ReplayBufferManager.swift (Rolling segments & passthrough stitch)"]
+    CAPD --> C5["AudioEngine.swift (Ring buffer, rewind concealment, CoreAudio)"]
+    CAPD --> C6["RecordingManager.swift / ReplayBufferManager.swift / AssetWriterBridge.swift"]
 
     REND --> R1["MetalRenderer*.swift (Preview, FrameEncoding, Offscreen & Assets)"]
     REND --> R2["Shaders.metal (YUV unpack, CRT/LCD/Picture, HDR/EDR, Ghosting)"]
@@ -114,14 +114,14 @@ flowchart TD
     MODD --> M4["AppPreferences.swift (Global UserDefaults JSON store)"]
     MODD --> M5["LatencyStats.swift (Thread-safe FPS & latency tracker)"]
     MODD --> M6["CaptureNotice.swift (Per-subsystem severity notice queue)"]
-    MODD --> M7["SecurityBookmark.swift (Persistent file access bookmarks)"]
+    MODD --> M7["SecurityBookmark.swift / Log.swift / QuitRequestPolicy.swift"]
 
     UID --> U1["ContentView.swift / LatencyHUDView.swift / WindowChromeAccessor.swift"]
     UID --> U2["HomeLauncherView.swift (Sources & Presets launcher)"]
     UID --> U3["ControlBarView.swift (Floating bar & source/format pills)"]
     UID --> U4["*PopoverView.swift (Audio, Display, Effects, Recording popovers)"]
     UID --> U5["PrismSettingsView.swift (General, Permissions & Recording tabs)"]
-    UID --> U6["GlassChromeModifiers.swift / LiquidGlassControls.swift / PresetPickerViews.swift"]
+    UID --> U6["GlassUIHelpers.swift / GlassControls.swift / AdaptiveScrollContainer.swift / FormatSelectorViews.swift"]
 
     RES --> RES1["prismcapture.icon/ (Liquid Glass icon.json + artwork)"]
     RES --> RES2["Help/ (Apple Help Book HTML, CSS & sidebar script)"]
