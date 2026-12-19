@@ -4,7 +4,7 @@ All notable changes to **Prism Capture** are documented here.
 
 ## Versioning Note (`v0.5.11` Removed)
 
-An erroneous `v0.5.11` (`build 11`) tag was briefly created after `v0.5.1` (`build 10`) due to a version numbering mistake before `v0.5.2` (`build 2`). No `v0.5.11` release was ever published, and the `v0.5.11` tag was deleted from `origin` on 2026-12-18 (commit `f6a9819` remains in `main` history solely because branch protection disallows force-pushes; its version change was immediately superseded by `v0.5.2`).
+`v0.5.11` (`build 11`) was briefly released as a hotfix after `v0.5.1` (`build 10`), then removed—along with its git tag on `origin`—because the numbering convention became confusing once it was superseded by `v0.5.2` (`build 2`). Commit `f6a9819` remains in `main` history due to branch protection disallowing force-pushes.
 
 ---
 
