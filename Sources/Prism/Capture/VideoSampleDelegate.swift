@@ -12,37 +12,40 @@ import os
 /// latest-frame mailbox so `videoQueue` never stalls on GPU encoding or `CAMetalLayer.nextDrawable()`.
 ///
 /// Synchronization:
-/// - `stateLock` (`OSAllocatedUnfairLock`): guards `isFrozen`, `needsFreezePixelBuffer`,
-///   `frozenPixelBuffer`, `pendingScreenshots`, `pendingOverscanRequests`, `startupFramesToInspect`.
-/// - `mailboxLock` (`OSAllocatedUnfairLock`): guards `pendingRenderBuffer` (written on `videoQueue`,
-///   consumed on `renderQueue`).
-/// - Immutable after `init`: `session`, `renderer`, `latencyTracker`, `recordingManager`,
+/// - `controlState` (`OSAllocatedUnfairLock<ControlState>`): guards freeze state, pending
+///   screenshot/overscan requests, and startup blank-frame inspection count.
+/// - `mailbox` (`OSAllocatedUnfairLock<UncheckedSendableBox<CVPixelBuffer>?>`): 1-slot latest-frame
+///   handoff from `videoQueue` to `renderQueue`.
+/// - Immutable after `init`: `sessionBox`, `renderer`, `latencyTracker`, `recordingManager`,
 ///   `replayBufferManager`, `ciContext`, `snapshotQueue`, `renderQueue`, `renderTrigger`.
-final class VideoSampleDelegate: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, @unchecked Sendable {
-    private struct ScreenshotRequest {
+final class VideoSampleDelegate: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, Sendable {
+    private struct ScreenshotRequest: Sendable {
         let includeEffects: Bool
         let completion: @Sendable (CGImage?) -> Void
     }
 
-    private struct OverscanRequest {
+    private struct OverscanRequest: Sendable {
         let aspectOverride: AspectRatioOverride
         let completion: @Sendable ((Float, Float)?) -> Void
     }
 
-    private weak var session: AVCaptureSession?
+    private struct ControlState: Sendable {
+        var isFrozen = false
+        var needsFreezePixelBuffer = false
+        var frozenPixelBuffer: UncheckedSendableBox<CVPixelBuffer>?
+        var pendingScreenshots: [ScreenshotRequest] = []
+        var pendingOverscanRequests: [OverscanRequest] = []
+        var startupFramesToInspect = 0
+    }
+
+    private let sessionBox: WeakBox<AVCaptureSession>
     private let renderer: MetalRenderer?
     private let latencyTracker: LatencyTracker
     private let recordingManager: RecordingManager
     private let replayBufferManager: ReplayBufferManager?
 
-    private let stateLock = OSAllocatedUnfairLock()
-    private var isFrozen = false
-    private var needsFreezePixelBuffer = false
-    private var frozenPixelBuffer: CVPixelBuffer?
-    private var pendingScreenshots: [ScreenshotRequest] = []
-    private var pendingOverscanRequests: [OverscanRequest] = []
-    private var startupFramesToInspect = 0
-    private let ciContext = CIContext(options: [.cacheIntermediates: false])
+    private let controlState = OSAllocatedUnfairLock(initialState: ControlState())
+    private let ciContext = UncheckedSendableBox(CIContext(options: [.cacheIntermediates: false]))
     private let snapshotQueue = DispatchQueue(
         label: "com.prism.capture.snapshot-convert",
         qos: .utility,
@@ -58,8 +61,7 @@ final class VideoSampleDelegate: NSObject, AVCaptureVideoDataOutputSampleBufferD
         autoreleaseFrequency: .workItem
     )
     private let renderTrigger: DispatchSourceUserDataAdd
-    private let mailboxLock = OSAllocatedUnfairLock()
-    private var pendingRenderBuffer: CVPixelBuffer?
+    private let mailbox = OSAllocatedUnfairLock<UncheckedSendableBox<CVPixelBuffer>?>(initialState: nil)
 
     init(
         session: AVCaptureSession,
@@ -68,7 +70,7 @@ final class VideoSampleDelegate: NSObject, AVCaptureVideoDataOutputSampleBufferD
         recordingManager: RecordingManager,
         replayBufferManager: ReplayBufferManager? = nil
     ) {
-        self.session = session
+        self.sessionBox = WeakBox(session)
         self.renderer = renderer
         self.latencyTracker = latencyTracker
         self.recordingManager = recordingManager
@@ -86,10 +88,12 @@ final class VideoSampleDelegate: NSObject, AVCaptureVideoDataOutputSampleBufferD
     }
 
     private func enqueueLatestForRender(_ pixelBuffer: CVPixelBuffer) {
-        mailboxLock.lock()
-        let superseded = (pendingRenderBuffer != nil)
-        pendingRenderBuffer = pixelBuffer
-        mailboxLock.unlock()
+        let boxed = UncheckedSendableBox(pixelBuffer)
+        let superseded = mailbox.withLock { pending -> Bool in
+            let wasPresent = (pending != nil)
+            pending = boxed
+            return wasPresent
+        }
         if superseded {
             latencyTracker.recordMailboxSuperseded()
         }
@@ -97,17 +101,16 @@ final class VideoSampleDelegate: NSObject, AVCaptureVideoDataOutputSampleBufferD
     }
 
     private func clearPendingRenderFrame() {
-        mailboxLock.lock()
-        pendingRenderBuffer = nil
-        mailboxLock.unlock()
+        mailbox.withLock { $0 = nil }
     }
 
     private func drainLatestRenderFrame() {
-        mailboxLock.lock()
-        let buffer = pendingRenderBuffer
-        pendingRenderBuffer = nil
-        mailboxLock.unlock()
-        guard let buffer else { return }
+        let boxed = mailbox.withLock { pending -> UncheckedSendableBox<CVPixelBuffer>? in
+            let current = pending
+            pending = nil
+            return current
+        }
+        guard let buffer = boxed?.value else { return }
         let tracker = latencyTracker
         renderer?.render(pixelBuffer: buffer) { gpuDuration in
             tracker.recordRenderDuration(gpuDuration)
@@ -115,21 +118,19 @@ final class VideoSampleDelegate: NSObject, AVCaptureVideoDataOutputSampleBufferD
     }
 
     func armStartupBlankFilter() {
-        stateLock.lock()
-        startupFramesToInspect = 10
-        stateLock.unlock()
+        controlState.withLock { $0.startupFramesToInspect = 10 }
     }
 
     func setFrozen(_ frozen: Bool) {
-        stateLock.lock()
-        isFrozen = frozen
-        if frozen {
-            needsFreezePixelBuffer = true
-        } else {
-            needsFreezePixelBuffer = false
-            frozenPixelBuffer = nil
+        controlState.withLock { state in
+            state.isFrozen = frozen
+            if frozen {
+                state.needsFreezePixelBuffer = true
+            } else {
+                state.needsFreezePixelBuffer = false
+                state.frozenPixelBuffer = nil
+            }
         }
-        stateLock.unlock()
         if frozen {
             clearPendingRenderFrame()
         }
@@ -137,14 +138,15 @@ final class VideoSampleDelegate: NSObject, AVCaptureVideoDataOutputSampleBufferD
 
     func cancelPendingScreenshots() {
         clearPendingRenderFrame()
-        stateLock.lock()
-        let requests = pendingScreenshots
-        let overscanReqs = pendingOverscanRequests
-        pendingScreenshots.removeAll()
-        pendingOverscanRequests.removeAll()
-        frozenPixelBuffer = nil
-        needsFreezePixelBuffer = false
-        stateLock.unlock()
+        let (requests, overscanReqs) = controlState.withLock { state -> ([ScreenshotRequest], [OverscanRequest]) in
+            let sReqs = state.pendingScreenshots
+            let oReqs = state.pendingOverscanRequests
+            state.pendingScreenshots.removeAll()
+            state.pendingOverscanRequests.removeAll()
+            state.frozenPixelBuffer = nil
+            state.needsFreezePixelBuffer = false
+            return (sReqs, oReqs)
+        }
         for req in requests {
             req.completion(nil)
         }
@@ -157,33 +159,35 @@ final class VideoSampleDelegate: NSObject, AVCaptureVideoDataOutputSampleBufferD
         aspectOverride: AspectRatioOverride,
         _ completion: @escaping @Sendable ((Float, Float)?) -> Void
     ) {
-        stateLock.lock()
-        if isFrozen, let frozenPixelBuffer {
-            stateLock.unlock()
-            nonisolated(unsafe) let buffer = frozenPixelBuffer
-            snapshotQueue.async {
-                completion(CaptureEngine.detectOverscanTrim(in: buffer, aspectOverride: aspectOverride))
+        let frozenBox: UncheckedSendableBox<CVPixelBuffer>? = controlState.withLock { state in
+            if state.isFrozen, let frozen = state.frozenPixelBuffer {
+                return frozen
             }
-            return
+            state.pendingOverscanRequests.append(OverscanRequest(aspectOverride: aspectOverride, completion: completion))
+            return nil
         }
-        pendingOverscanRequests.append(OverscanRequest(aspectOverride: aspectOverride, completion: completion))
-        stateLock.unlock()
+        if let frozenBox {
+            snapshotQueue.async {
+                completion(CaptureEngine.detectOverscanTrim(in: frozenBox.value, aspectOverride: aspectOverride))
+            }
+        }
     }
 
     func requestSnapshot(includeEffects: Bool, _ completion: @escaping @Sendable (CGImage?) -> Void) {
-        stateLock.lock()
-        if isFrozen, let frozenPixelBuffer {
-            stateLock.unlock()
-            nonisolated(unsafe) let buffer = frozenPixelBuffer
+        let frozenBox: UncheckedSendableBox<CVPixelBuffer>? = controlState.withLock { state in
+            if state.isFrozen, let frozen = state.frozenPixelBuffer {
+                return frozen
+            }
+            state.pendingScreenshots.append(ScreenshotRequest(includeEffects: includeEffects, completion: completion))
+            return nil
+        }
+        if let frozenBox {
             let context = self.ciContext
             let renderer = self.renderer
             snapshotQueue.async {
-                completion(Self.renderCGImage(from: buffer, includeEffects: includeEffects, renderer: renderer, ciContext: context))
+                completion(Self.renderCGImage(from: frozenBox.value, includeEffects: includeEffects, renderer: renderer, ciContext: context.value))
             }
-            return
         }
-        pendingScreenshots.append(ScreenshotRequest(includeEffects: includeEffects, completion: completion))
-        stateLock.unlock()
     }
 
     private static func renderCGImage(
@@ -207,49 +211,48 @@ final class VideoSampleDelegate: NSObject, AVCaptureVideoDataOutputSampleBufferD
         // Sample the session's synchronizationClock (same CMClock domain as sampleBuffer PTS)
         // so crystal rate differences between USB capture audio/video clocks and host time
         // never cause Pipe latency to drift upward over multi-minute sessions.
-        let activeClock = session?.synchronizationClock ?? CMClockGetHostTimeClock()
+        let activeClock = sessionBox.value?.synchronizationClock ?? CMClockGetHostTimeClock()
         let arrivalHostTime = CMClockGetTime(activeClock)
         guard let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else {
             return
         }
 
         // Single unfair-lock acquisition for all hot-path state flags.
-        stateLock.lock()
-        let inspectStartup = startupFramesToInspect > 0
-        let frozen = isFrozen
-        let captureFreezeFrame = needsFreezePixelBuffer
-        if captureFreezeFrame {
-            needsFreezePixelBuffer = false
+        let boxedPixelBuffer = UncheckedSendableBox(pixelBuffer)
+        let (inspectStartup, frozen, captureFreezeFrame, screenshotRequests, overscanRequests) = controlState.withLock {
+            state -> (Bool, Bool, Bool, [ScreenshotRequest], [OverscanRequest]) in
+            let inspect = state.startupFramesToInspect > 0
+            let isFrozen = state.isFrozen
+            let captureFreeze = state.needsFreezePixelBuffer
+            if captureFreeze {
+                state.needsFreezePixelBuffer = false
+            }
+            let sReqs: [ScreenshotRequest]
+            if state.pendingScreenshots.isEmpty {
+                sReqs = []
+            } else {
+                sReqs = state.pendingScreenshots
+                state.pendingScreenshots.removeAll(keepingCapacity: true)
+            }
+            let oReqs: [OverscanRequest]
+            if state.pendingOverscanRequests.isEmpty {
+                oReqs = []
+            } else {
+                oReqs = state.pendingOverscanRequests
+                state.pendingOverscanRequests.removeAll(keepingCapacity: true)
+            }
+            if captureFreeze && isFrozen {
+                state.frozenPixelBuffer = boxedPixelBuffer
+            }
+            return (inspect, isFrozen, captureFreeze, sReqs, oReqs)
         }
-        let screenshotRequests: [ScreenshotRequest]
-        if pendingScreenshots.isEmpty {
-            screenshotRequests = []
-        } else {
-            screenshotRequests = pendingScreenshots
-            pendingScreenshots.removeAll(keepingCapacity: true)
-        }
-        let overscanRequests: [OverscanRequest]
-        if pendingOverscanRequests.isEmpty {
-            overscanRequests = []
-        } else {
-            overscanRequests = pendingOverscanRequests
-            pendingOverscanRequests.removeAll(keepingCapacity: true)
-        }
-        if captureFreezeFrame && frozen {
-            frozenPixelBuffer = pixelBuffer
-        }
-        stateLock.unlock()
 
         if inspectStartup {
             if CaptureEngine.isUninitializedYUVFrame(pixelBuffer) {
-                stateLock.lock()
-                startupFramesToInspect = max(0, startupFramesToInspect - 1)
-                stateLock.unlock()
+                controlState.withLock { $0.startupFramesToInspect = max(0, $0.startupFramesToInspect - 1) }
                 return
             } else {
-                stateLock.lock()
-                startupFramesToInspect = 0
-                stateLock.unlock()
+                controlState.withLock { $0.startupFramesToInspect = 0 }
             }
         }
 
@@ -274,27 +277,25 @@ final class VideoSampleDelegate: NSObject, AVCaptureVideoDataOutputSampleBufferD
         }
 
         if !overscanRequests.isEmpty {
-            nonisolated(unsafe) let analysisBuffer = pixelBuffer
             snapshotQueue.async {
                 for req in overscanRequests {
-                    req.completion(CaptureEngine.detectOverscanTrim(in: analysisBuffer, aspectOverride: req.aspectOverride))
+                    req.completion(CaptureEngine.detectOverscanTrim(in: boxedPixelBuffer.value, aspectOverride: req.aspectOverride))
                 }
             }
         }
 
         if captureFreezeFrame || !screenshotRequests.isEmpty {
-            nonisolated(unsafe) let snapshotBuffer = pixelBuffer
             let context = self.ciContext
             let renderer = self.renderer
             snapshotQueue.async { [weak self] in
                 var lateFreezeRequests: [ScreenshotRequest] = []
                 if captureFreezeFrame, let self {
-                    self.stateLock.lock()
-                    if self.isFrozen {
-                        lateFreezeRequests = self.pendingScreenshots
-                        self.pendingScreenshots.removeAll()
+                    lateFreezeRequests = self.controlState.withLock { state in
+                        guard state.isFrozen else { return [] }
+                        let pending = state.pendingScreenshots
+                        state.pendingScreenshots.removeAll()
+                        return pending
                     }
-                    self.stateLock.unlock()
                 }
                 let allRequests = screenshotRequests + lateFreezeRequests
                 guard !allRequests.isEmpty else { return }
@@ -305,20 +306,20 @@ final class VideoSampleDelegate: NSObject, AVCaptureVideoDataOutputSampleBufferD
                     if req.includeEffects {
                         if cachedProcessed == nil {
                             cachedProcessed = Self.renderCGImage(
-                                from: snapshotBuffer,
+                                from: boxedPixelBuffer.value,
                                 includeEffects: true,
                                 renderer: renderer,
-                                ciContext: context
+                                ciContext: context.value
                             )
                         }
                         req.completion(cachedProcessed)
                     } else {
                         if cachedRaw == nil {
                             cachedRaw = Self.renderCGImage(
-                                from: snapshotBuffer,
+                                from: boxedPixelBuffer.value,
                                 includeEffects: false,
                                 renderer: renderer,
-                                ciContext: context
+                                ciContext: context.value
                             )
                         }
                         req.completion(cachedRaw)

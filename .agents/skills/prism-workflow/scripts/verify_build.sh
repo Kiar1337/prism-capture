@@ -89,24 +89,27 @@ PY
 echo "==> Running Swift test suite..."
 swift test
 
+APP_BUNDLE="build/Prism Capture.app"
+
 if [[ "$DO_BUILD" -eq 1 ]]; then
-    echo "==> Building Prism.app..."
+    echo "==> Building Prism Capture.app..."
     ./build_app.sh
 fi
 
-if [[ -d "build/Prism.app" ]]; then
-    echo "==> Verifying build/Prism.app signature & resources..."
-    codesign --verify --deep --strict build/Prism.app
-    VERSION="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' build/Prism.app/Contents/Info.plist)"
-    BUILD_NUM="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' build/Prism.app/Contents/Info.plist)"
-    echo "    Bundle version: $VERSION ($BUILD_NUM)"
+if [[ -d "$APP_BUNDLE" ]]; then
+    echo "==> Verifying $APP_BUNDLE signature & resources..."
+    codesign --verify --deep --strict "$APP_BUNDLE"
+    BUNDLE_NAME="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleName' "$APP_BUNDLE/Contents/Info.plist")"
+    VERSION="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP_BUNDLE/Contents/Info.plist")"
+    BUILD_NUM="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$APP_BUNDLE/Contents/Info.plist")"
+    echo "    Bundle: $BUNDLE_NAME $VERSION ($BUILD_NUM)"
     for res in "Assets.car" "Shaders.metallib" "prismcapture.icns" "Prism.help" "Prism_Prism.bundle"; do
-        if [[ ! -e "build/Prism.app/Contents/Resources/$res" ]]; then
+        if [[ ! -e "$APP_BUNDLE/Contents/Resources/$res" ]]; then
             echo "ERROR: Missing bundle resource: $res" >&2
             exit 1
         fi
     done
     echo "==> All checks passed."
 else
-    echo "==> Tests and guardrails passed (build/Prism.app not present; pass --build to build it)."
+    echo "==> Tests and guardrails passed ($APP_BUNDLE not present; pass --build to build it)."
 fi

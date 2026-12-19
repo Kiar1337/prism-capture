@@ -3,178 +3,34 @@ import CoreMedia
 import CoreVideo
 import Foundation
 import os
-import UniformTypeIdentifiers
 import VideoToolbox
 
-public enum ScreenshotFormat: String, CaseIterable, Identifiable, Codable, Sendable {
-    case png = "PNG"
-    case jpeg = "JPEG"
-    case heic = "HEIC"
-
-    public var id: String { rawValue }
-    public var label: String { rawValue }
-
-    public var fileExtension: String {
-        switch self {
-        case .png: return "png"
-        case .jpeg: return "jpg"
-        case .heic: return "heic"
-        }
-    }
-
-    public var utTypeIdentifier: CFString {
-        switch self {
-        case .png: return UTType.png.identifier as CFString
-        case .jpeg: return UTType.jpeg.identifier as CFString
-        case .heic: return UTType.heic.identifier as CFString
-        }
-    }
-}
-
-public enum RecordingCodec: String, CaseIterable, Identifiable, Codable, Sendable {
-    case h264 = "H.264"
-    case hevc = "HEVC"
-    case proRes422 = "ProRes 422"
-
-    public var id: String { rawValue }
-
-    public var fileType: AVFileType {
-        switch self {
-        case .h264, .hevc: return .mp4
-        case .proRes422: return .mov
-        }
-    }
-
-    public var fileExtension: String {
-        switch self {
-        case .h264, .hevc: return "mp4"
-        case .proRes422: return "mov"
-        }
-    }
-
-    public var avCodecType: AVVideoCodecType {
-        switch self {
-        case .h264: return .h264
-        case .hevc: return .hevc
-        case .proRes422: return .proRes422
-        }
-    }
-
-    public var supportsBitrateControl: Bool {
-        self != .proRes422
-    }
-}
-
-public enum RecordingBitrate: String, CaseIterable, Identifiable, Codable, Sendable {
-    case mbps12 = "12"
-    case mbps20 = "20"
-    case mbps35 = "35"
-    case mbps50 = "50"
-    case custom = "Custom"
-
-    public var id: String { rawValue }
-
-    public var shortLabel: String { rawValue }
-    public var presetMbps: Int {
-        switch self {
-        case .mbps12: return 12
-        case .mbps20: return 20
-        case .mbps35: return 35
-        case .mbps50: return 50
-        case .custom: return 25
-        }
-    }
-}
-
-/// User configuration for screenshots, hardware movie encoding, and save folder location.
-public struct RecordingConfig: Equatable, Codable, Sendable {
-    public static let minBitrateMbps = 1
-    public static let maxBitrateMbps = 150
-
-    public var codec: RecordingCodec = .h264
-    public var bitrate: RecordingBitrate = .mbps20
-    public var customBitrateMbps: Int = 25 {
-        didSet {
-            let clamped = Self.clampBitrateMbps(customBitrateMbps)
-            if customBitrateMbps != clamped {
-                customBitrateMbps = clamped
-            }
-        }
-    }
-    public var includeAudio: Bool = true
-    public var colorSpaceMode: ColorSpaceMode = .auto
-    public var screenshotFormat: ScreenshotFormat = .png
-    public var includeEffectsInScreenshots: Bool = true
-    public var includeEffectsInRecordings: Bool = true
-    public var customDirectory: URL?
-
-    public init(
-        codec: RecordingCodec = .h264,
-        bitrate: RecordingBitrate = .mbps20,
-        customBitrateMbps: Int = 25,
-        includeAudio: Bool = true,
-        colorSpaceMode: ColorSpaceMode = .auto,
-        screenshotFormat: ScreenshotFormat = .png,
-        includeEffectsInScreenshots: Bool = true,
-        includeEffectsInRecordings: Bool = true,
-        customDirectory: URL? = nil
-    ) {
-        self.codec = codec
-        self.bitrate = bitrate
-        self.customBitrateMbps = Self.clampBitrateMbps(customBitrateMbps)
-        self.includeAudio = includeAudio
-        self.colorSpaceMode = colorSpaceMode
-        self.screenshotFormat = screenshotFormat
-        self.includeEffectsInScreenshots = includeEffectsInScreenshots
-        self.includeEffectsInRecordings = includeEffectsInRecordings
-        self.customDirectory = customDirectory
-    }
-
-    public init(from decoder: Decoder) throws {
-        let container = try decoder.container(keyedBy: CodingKeys.self)
-        codec = (try? container.decodeIfPresent(RecordingCodec.self, forKey: .codec)) ?? .h264
-        bitrate = (try? container.decodeIfPresent(RecordingBitrate.self, forKey: .bitrate)) ?? .mbps20
-        let decodedBitrate = (try? container.decodeIfPresent(Int.self, forKey: .customBitrateMbps)) ?? 25
-        customBitrateMbps = Self.clampBitrateMbps(decodedBitrate)
-        includeAudio = (try? container.decodeIfPresent(Bool.self, forKey: .includeAudio)) ?? true
-        colorSpaceMode = (try? container.decodeIfPresent(ColorSpaceMode.self, forKey: .colorSpaceMode)) ?? .auto
-        screenshotFormat = (try? container.decodeIfPresent(ScreenshotFormat.self, forKey: .screenshotFormat)) ?? .png
-        includeEffectsInScreenshots = (try? container.decodeIfPresent(Bool.self, forKey: .includeEffectsInScreenshots)) ?? true
-        includeEffectsInRecordings = (try? container.decodeIfPresent(Bool.self, forKey: .includeEffectsInRecordings)) ?? true
-        customDirectory = (try? container.decodeIfPresent(URL.self, forKey: .customDirectory))
-    }
-
-    public static func clampBitrateMbps(_ value: Int) -> Int {
-        min(max(value, minBitrateMbps), maxBitrateMbps)
-    }
-
-    public var effectiveBitrateMbps: Int {
-        bitrate == .custom ? Self.clampBitrateMbps(customBitrateMbps) : bitrate.presetMbps
-    }
-
-    public var effectiveBitsPerSecond: Int {
-        effectiveBitrateMbps * 1_000_000
-    }
-
-    public var effectiveDirectory: URL {
-        customDirectory ?? RecordingManager.defaultCaptureDirectory
-    }
-}
-
 /// Records incoming video and audio sample buffers using hardware-accelerated encoding
-/// on a dedicated utility queue so the live Metal preview never blocks.
+/// on a dedicated serial writer queue so the live Metal preview never blocks.
 ///
 /// Synchronization:
-/// - `activeLock`, `processedModeLock`, `sessionBusyLock`, `pendingVideoFrames`, `droppedVideoFrames`
-///   (`OSAllocatedUnfairLock`): guard their respective cross-thread flags and counters.
-/// - `writeQueue` (serial `DispatchQueue`): guards `assetWriter`, `videoSampleSink`, `videoPixelSink`,
-///   `audioSink`, `isWriting`, `isFinalizing`, `sessionStarted`, `currentOutputURL`,
-///   `pendingStopCompletions`, `lastAppendedVideoPTS`.
-/// - Configured at init/setup before capture starts: `onRecordingError`.
-public final class RecordingManager: @unchecked Sendable {
+/// - `activeLock`, `processedModeLock`, `sessionBusyLock`, `pendingVideoFrames`, `droppedVideoFrames`,
+///   `errorHandlerLock` (`OSAllocatedUnfairLock`): guard cross-thread flags, counters, and callback.
+/// - `writerState` (`QueueIsolated<WriterState>` on `writeQueue`): guards `AVAssetWriter`, sinks,
+///   session/finalization state, and timestamps.
+public final class RecordingManager: Sendable {
+    private struct WriterState {
+        var assetWriter: AVAssetWriter?
+        var videoSampleSink: (any SampleBufferSink)?
+        var videoPixelSink: (any PixelBufferSink)?
+        var audioSink: (any SampleBufferSink)?
+        var isWriting = false
+        var isFinalizing = false
+        var sessionStarted = false
+        var currentOutputURL: URL?
+        var pendingStopCompletions: [@Sendable (URL?) -> Void] = []
+        var lastAppendedVideoPTS: CMTime = .invalid
+    }
+
     // userInitiated (below the userInteractive capture/render queues) so the writer is not starved
     // under load and falls behind, which is what lets frames pile up.
-    private let writeQueue = DispatchQueue(label: "com.prism.recording", qos: .userInitiated, autoreleaseFrequency: .workItem)
+    private let writeQueue: DispatchQueue
+    private let writerState: QueueIsolated<WriterState>
     public static let screenshotQueue = DispatchQueue(
         label: "com.prism.screenshot",
         qos: .utility,
@@ -183,16 +39,11 @@ public final class RecordingManager: @unchecked Sendable {
     private let activeLock = OSAllocatedUnfairLock(initialState: false)
     private let processedModeLock = OSAllocatedUnfairLock(initialState: false)
     private let sessionBusyLock = OSAllocatedUnfairLock(initialState: false)
-    private var assetWriter: AVAssetWriter?
-    private var videoSampleSink: (any SampleBufferSink)?
-    private var videoPixelSink: (any PixelBufferSink)?
-    private var audioSink: (any SampleBufferSink)?
-    private var isWriting = false
-    private var isFinalizing = false
-    private var sessionStarted = false
-    private var currentOutputURL: URL?
-    private var pendingStopCompletions: [@Sendable (URL?) -> Void] = []
-    public var onRecordingError: (@Sendable (Error) -> Void)?
+    private let errorHandlerLock = OSAllocatedUnfairLock<(@Sendable (Error) -> Void)?>(initialState: nil)
+    public var onRecordingError: (@Sendable (Error) -> Void)? {
+        get { errorHandlerLock.withLock { $0 } }
+        set { errorHandlerLock.withLock { $0 = newValue } }
+    }
 
     // MARK: Backpressure
     // Each queued video frame holds one of AVCaptureVideoDataOutput's pooled IOSurfaces. An unbounded
@@ -207,7 +58,6 @@ public final class RecordingManager: @unchecked Sendable {
     private let pendingVideoFrames = OSAllocatedUnfairLock(initialState: 0)
     private let droppedVideoFrames = OSAllocatedUnfairLock(initialState: 0)
     private let inFlightVideoFrames = DispatchGroup()
-    private var lastAppendedVideoPTS: CMTime = .invalid
 
     /// Video frames left out of the current recording because the writer or GPU was behind.
     public var droppedVideoFrameCount: Int {
@@ -255,7 +105,11 @@ public final class RecordingManager: @unchecked Sendable {
         return moviesDir.appendingPathComponent("Prism Capture", isDirectory: true)
     }
 
-    public init() {}
+    public init() {
+        let queue = DispatchQueue(label: "com.prism.recording", qos: .userInitiated, autoreleaseFrequency: .workItem)
+        self.writeQueue = queue
+        self.writerState = QueueIsolated(queue: queue, initialState: WriterState())
+    }
 
     private static let filenameDateFormatterLock: OSAllocatedUnfairLock<DateFormatter> = {
         let formatter = DateFormatter()
@@ -392,8 +246,8 @@ public final class RecordingManager: @unchecked Sendable {
     ) {
         let w = max(width, 2)
         let h = max(height, 2)
-        writeQueue.async {
-            if self.isWriting || self.isFinalizing {
+        writerState.async { state in
+            if state.isWriting || state.isFinalizing {
                 completion(.failure(NSError(
                     domain: "com.prism.recording",
                     code: -2,
@@ -434,6 +288,7 @@ public final class RecordingManager: @unchecked Sendable {
             let url = Self.makeOutputURL(directory: targetDir, codec: config.codec)
             do {
                 let writer = try AVAssetWriter(outputURL: url, fileType: config.codec.fileType)
+                writer.movieFragmentInterval = CMTime(seconds: 2, preferredTimescale: 600)
                 let isHDR = config.colorSpaceMode.isHDR || (config.colorSpaceMode == .auto && hdrSignalDetected)
 
                 var videoSettings: [String: Any] = [
@@ -520,15 +375,15 @@ public final class RecordingManager: @unchecked Sendable {
                 try AssetWriterBridge.start(writer, errorDomain: "com.prism.recording")
 
                 let useProcessed = (vPixelSink != nil)
-                self.assetWriter = writer
-                self.videoSampleSink = vSampleSink
-                self.videoPixelSink = vPixelSink
-                self.audioSink = aSink
-                self.currentOutputURL = url
-                self.sessionStarted = false
-                self.lastAppendedVideoPTS = .invalid
+                state.assetWriter = writer
+                state.videoSampleSink = vSampleSink
+                state.videoPixelSink = vPixelSink
+                state.audioSink = aSink
+                state.currentOutputURL = url
+                state.sessionStarted = false
+                state.lastAppendedVideoPTS = .invalid
                 self.droppedVideoFrames.withLock { $0 = 0 }
-                self.isWriting = true
+                state.isWriting = true
                 self.sessionBusyLock.withLock { $0 = true }
                 self.processedModeLock.withLock { $0 = useProcessed }
                 self.activeLock.withLock { $0 = true }
@@ -547,47 +402,48 @@ public final class RecordingManager: @unchecked Sendable {
 
     // MARK: - Sample Buffer Ingestion
 
-    /// Appends a captured raw video frame on the dedicated utility writer queue.
+    /// Appends a captured raw video frame on the dedicated writer queue.
     public func appendVideoSampleBuffer(_ sampleBuffer: CMSampleBuffer) {
         guard activeLock.withLock({ $0 }),
               reserveVideoSlot(limit: Self.maxPendingRawFrames) else { return }
-        nonisolated(unsafe) let buffer = sampleBuffer
-        writeQueue.async { [self] in
+        let boxedBuffer = UncheckedSendableBox(sampleBuffer)
+        writerState.async { [self] state in
             defer { self.releaseVideoSlot() }
-            guard self.isWriting, let writer = self.assetWriter else {
+            let buffer = boxedBuffer.value
+            guard state.isWriting, let writer = state.assetWriter else {
                 return
             }
             if writer.status == .failed {
-                self.handleWriterFailureLocked(writer)
+                self.handleWriterFailureLocked(writer, state: &state)
                 return
             }
-            guard writer.status == .writing, let vSink = self.videoSampleSink else {
+            guard writer.status == .writing, let vSink = state.videoSampleSink else {
                 return
             }
 
             let pts = CMSampleBufferGetPresentationTimeStamp(buffer)
             guard pts.isValid, pts.isNumeric else { return }
             // AVAssetWriter rejects non-increasing timestamps; drop duplicate or backwards frames cleanly.
-            if self.lastAppendedVideoPTS.isValid, CMTimeCompare(pts, self.lastAppendedVideoPTS) <= 0 {
+            if state.lastAppendedVideoPTS.isValid, CMTimeCompare(pts, state.lastAppendedVideoPTS) <= 0 {
                 self.noteDroppedVideoFrame()
                 return
             }
 
-            if !self.sessionStarted {
+            if !state.sessionStarted {
                 writer.startSession(atSourceTime: pts)
-                self.sessionStarted = true
+                state.sessionStarted = true
             }
 
             do {
                 if try vSink.appendImmediately(buffer) {
-                    self.lastAppendedVideoPTS = pts
+                    state.lastAppendedVideoPTS = pts
                 } else if writer.status == .failed {
-                    self.handleWriterFailureLocked(writer)
+                    self.handleWriterFailureLocked(writer, state: &state)
                 } else {
                     self.noteDroppedVideoFrame()
                 }
             } catch {
-                self.handleWriterFailureLocked(writer)
+                self.handleWriterFailureLocked(writer, state: &state)
             }
         }
     }
@@ -603,30 +459,30 @@ public final class RecordingManager: @unchecked Sendable {
         guard pts.isValid, pts.isNumeric,
               reserveVideoSlot(limit: Self.maxPendingProcessedFrames) else { return }
 
-        nonisolated(unsafe) let srcBuffer = srcPixelBuffer
-        writeQueue.async { [self] in
+        let boxedSource = UncheckedSendableBox(srcPixelBuffer)
+        writerState.async { [self] state in
             // The slot is released here unless the frame is handed to the GPU, in which case the
             // GPU completion path releases it after the append.
             var handedToGPU = false
             defer {
                 if !handedToGPU { self.releaseVideoSlot() }
             }
-            guard self.isWriting, let writer = self.assetWriter else {
+            guard state.isWriting, let writer = state.assetWriter else {
                 return
             }
             if writer.status == .failed {
-                self.handleWriterFailureLocked(writer)
+                self.handleWriterFailureLocked(writer, state: &state)
                 return
             }
             guard writer.status == .writing,
-                  let pSink = self.videoPixelSink,
+                  let pSink = state.videoPixelSink,
                   let renderer else {
                 return
             }
 
-            if !self.sessionStarted {
+            if !state.sessionStarted {
                 writer.startSession(atSourceTime: pts)
-                self.sessionStarted = true
+                state.sessionStarted = true
             }
 
             guard pSink.isReadyForImmediateAppend,
@@ -637,20 +493,20 @@ public final class RecordingManager: @unchecked Sendable {
 
             // Encode without waiting: the writer queue moves on while the GPU renders, and the
             // finished frame is appended back on the writer queue.
-            nonisolated(unsafe) let renderedBuffer = dstPixelBuffer
-            nonisolated(unsafe) let expectedWriter = writer
+            let boxedRendered = UncheckedSendableBox(dstPixelBuffer)
+            let boxedWriter = UncheckedSendableBox(writer)
             handedToGPU = renderer.encodeOffscreenPixelBuffer(
-                source: srcBuffer,
+                source: boxedSource.value,
                 destination: dstPixelBuffer,
                 presentationTime: pts
             ) { [self] success in
-                self.writeQueue.async { [self] in
+                self.writerState.async { [self] state in
                     defer { self.releaseVideoSlot() }
                     guard success else {
                         self.noteDroppedVideoFrame()
                         return
                     }
-                    self.appendRenderedFrameLocked(renderedBuffer, at: pts, writer: expectedWriter)
+                    self.appendRenderedFrameLocked(boxedRendered.value, at: pts, writer: boxedWriter.value, state: &state)
                 }
             }
             if !handedToGPU {
@@ -660,60 +516,65 @@ public final class RecordingManager: @unchecked Sendable {
     }
 
     /// Appends a GPU-rendered frame. Runs on the writer queue.
-    private func appendRenderedFrameLocked(_ pixelBuffer: CVPixelBuffer, at pts: CMTime, writer: AVAssetWriter) {
+    private func appendRenderedFrameLocked(
+        _ pixelBuffer: CVPixelBuffer,
+        at pts: CMTime,
+        writer: AVAssetWriter,
+        state: inout WriterState
+    ) {
         dispatchPrecondition(condition: .onQueue(writeQueue))
-        guard self.isWriting,
-              self.assetWriter === writer,
+        guard state.isWriting,
+              state.assetWriter === writer,
               writer.status == .writing,
-              let pSink = self.videoPixelSink else {
+              let pSink = state.videoPixelSink else {
             return
         }
         // AVAssetWriter rejects non-increasing timestamps; a frame that completes out of order is dropped.
-        if self.lastAppendedVideoPTS.isValid, CMTimeCompare(pts, self.lastAppendedVideoPTS) <= 0 {
+        if state.lastAppendedVideoPTS.isValid, CMTimeCompare(pts, state.lastAppendedVideoPTS) <= 0 {
             self.noteDroppedVideoFrame()
             return
         }
         do {
             if try pSink.appendImmediately(pixelBuffer, with: pts) {
-                self.lastAppendedVideoPTS = pts
+                state.lastAppendedVideoPTS = pts
             } else if writer.status == .failed {
-                self.handleWriterFailureLocked(writer)
+                self.handleWriterFailureLocked(writer, state: &state)
             } else {
                 self.noteDroppedVideoFrame()
             }
         } catch {
-            self.handleWriterFailureLocked(writer)
+            self.handleWriterFailureLocked(writer, state: &state)
         }
     }
 
     /// Appends a captured audio buffer once the video session timestamp has started.
     public func appendAudioSampleBuffer(_ sampleBuffer: CMSampleBuffer) {
         guard activeLock.withLock({ $0 }) else { return }
-        nonisolated(unsafe) let buffer = sampleBuffer
-        writeQueue.async { [weak self] in
-            guard let self, self.isWriting, self.sessionStarted, let writer = self.assetWriter else {
+        let boxedBuffer = UncheckedSendableBox(sampleBuffer)
+        writerState.async { [weak self] state in
+            guard let self, state.isWriting, state.sessionStarted, let writer = state.assetWriter else {
                 return
             }
             if writer.status == .failed {
-                self.handleWriterFailureLocked(writer)
+                self.handleWriterFailureLocked(writer, state: &state)
                 return
             }
-            guard writer.status == .writing, let aSink = self.audioSink else {
+            guard writer.status == .writing, let aSink = state.audioSink else {
                 return
             }
 
             do {
-                let accepted = try aSink.appendImmediately(buffer)
+                let accepted = try aSink.appendImmediately(boxedBuffer.value)
                 if !accepted && writer.status == .failed {
-                    self.handleWriterFailureLocked(writer)
+                    self.handleWriterFailureLocked(writer, state: &state)
                 }
             } catch {
-                self.handleWriterFailureLocked(writer)
+                self.handleWriterFailureLocked(writer, state: &state)
             }
         }
     }
 
-    private func handleWriterFailureLocked(_ writer: AVAssetWriter) {
+    private func handleWriterFailureLocked(_ writer: AVAssetWriter, state: inout WriterState) {
         dispatchPrecondition(condition: .onQueue(writeQueue))
         let error = writer.error ?? NSError(
             domain: "com.prism.recording",
@@ -724,12 +585,10 @@ public final class RecordingManager: @unchecked Sendable {
         PrismLog.recording.error(
             "Recording writer failed: error=\(error.localizedDescription, privacy: .private) path=\(partialURL.path, privacy: .private)"
         )
-        isWriting = false
+        state.isWriting = false
         activeLock.withLock { $0 = false }
         processedModeLock.withLock { $0 = false }
-        writer.cancelWriting()
-        try? FileManager.default.removeItem(at: partialURL)
-        cleanupLocked(onlyIfWriterMatches: writer)
+        cleanupLocked(onlyIfWriterMatches: writer, state: &state)
         onRecordingError?(error)
     }
 
@@ -744,54 +603,57 @@ public final class RecordingManager: @unchecked Sendable {
                 completion(nil)
                 return
             }
-            if self.isFinalizing {
-                self.pendingStopCompletions.append(completion)
-                return
-            }
-            guard self.isWriting, let writer = self.assetWriter else {
-                completion(nil)
-                return
-            }
-
-            self.activeLock.withLock { $0 = false }
-            self.processedModeLock.withLock { $0 = false }
-            self.isWriting = false
-            self.isFinalizing = true
-            self.pendingStopCompletions.append(completion)
-            let url = self.currentOutputURL
-            self.videoSampleSink?.finish()
-            self.videoPixelSink?.finish()
-            self.audioSink?.finish()
-
-            if !self.sessionStarted || writer.status != .writing {
-                writer.cancelWriting()
-                if let url {
-                    try? FileManager.default.removeItem(at: url)
+            self.writerState.withValue { state in
+                if state.isFinalizing {
+                    state.pendingStopCompletions.append(completion)
+                    return
                 }
-                let completions = self.pendingStopCompletions
-                self.pendingStopCompletions.removeAll()
-                self.isFinalizing = false
-                self.cleanupLocked(onlyIfWriterMatches: writer)
-                for cb in completions { cb(nil) }
-                return
-            }
-
-            nonisolated(unsafe) let finishedWriter = writer
-            let manager = self
-            writer.finishWriting {
-                let finalURL = (finishedWriter.status == .completed) ? url : nil
-                if let finalURL {
-                    PrismLog.recording.info("Recording stopped and saved: path=\(finalURL.path, privacy: .private)")
-                } else {
-                    let errMsg = finishedWriter.error?.localizedDescription ?? "status=\(finishedWriter.status.rawValue)"
-                    PrismLog.recording.error("Recording finalization failed: \(errMsg, privacy: .private)")
+                guard state.isWriting, let writer = state.assetWriter else {
+                    completion(nil)
+                    return
                 }
-                manager.writeQueue.async {
-                    let completions = manager.pendingStopCompletions
-                    manager.pendingStopCompletions.removeAll()
-                    manager.isFinalizing = false
-                    manager.cleanupLocked(onlyIfWriterMatches: finishedWriter)
-                    for cb in completions { cb(finalURL) }
+
+                self.activeLock.withLock { $0 = false }
+                self.processedModeLock.withLock { $0 = false }
+                state.isWriting = false
+                state.isFinalizing = true
+                state.pendingStopCompletions.append(completion)
+                let url = state.currentOutputURL
+                state.videoSampleSink?.finish()
+                state.videoPixelSink?.finish()
+                state.audioSink?.finish()
+
+                if !state.sessionStarted || writer.status != .writing {
+                    writer.cancelWriting()
+                    if let url {
+                        try? FileManager.default.removeItem(at: url)
+                    }
+                    let completions = state.pendingStopCompletions
+                    state.pendingStopCompletions.removeAll()
+                    state.isFinalizing = false
+                    self.cleanupLocked(onlyIfWriterMatches: writer, state: &state)
+                    for cb in completions { cb(nil) }
+                    return
+                }
+
+                let boxedWriter = UncheckedSendableBox(writer)
+                let manager = self
+                writer.finishWriting {
+                    let finishedWriter = boxedWriter.value
+                    let finalURL = (finishedWriter.status == .completed) ? url : nil
+                    if let finalURL {
+                        PrismLog.recording.info("Recording stopped and saved: path=\(finalURL.path, privacy: .private)")
+                    } else {
+                        let errMsg = finishedWriter.error?.localizedDescription ?? "status=\(finishedWriter.status.rawValue)"
+                        PrismLog.recording.error("Recording finalization failed: \(errMsg, privacy: .private)")
+                    }
+                    manager.writerState.async { state in
+                        let completions = state.pendingStopCompletions
+                        state.pendingStopCompletions.removeAll()
+                        state.isFinalizing = false
+                        manager.cleanupLocked(onlyIfWriterMatches: boxedWriter.value, state: &state)
+                        for cb in completions { cb(finalURL) }
+                    }
                 }
             }
         }
@@ -805,24 +667,26 @@ public final class RecordingManager: @unchecked Sendable {
                 completion()
                 return
             }
-            if self.isFinalizing {
-                self.pendingStopCompletions.append { _ in completion() }
-            } else {
-                completion()
+            self.writerState.withValue { state in
+                if state.isFinalizing {
+                    state.pendingStopCompletions.append { _ in completion() }
+                } else {
+                    completion()
+                }
             }
         }
     }
 
-    private func cleanupLocked(onlyIfWriterMatches writer: AVAssetWriter) {
+    private func cleanupLocked(onlyIfWriterMatches writer: AVAssetWriter, state: inout WriterState) {
         dispatchPrecondition(condition: .onQueue(writeQueue))
-        guard assetWriter === writer else { return }
-        assetWriter = nil
-        videoSampleSink = nil
-        videoPixelSink = nil
-        audioSink = nil
-        currentOutputURL = nil
-        sessionStarted = false
-        lastAppendedVideoPTS = .invalid
+        guard state.assetWriter === writer else { return }
+        state.assetWriter = nil
+        state.videoSampleSink = nil
+        state.videoPixelSink = nil
+        state.audioSink = nil
+        state.currentOutputURL = nil
+        state.sessionStarted = false
+        state.lastAppendedVideoPTS = .invalid
         activeLock.withLock { $0 = false }
         processedModeLock.withLock { $0 = false }
         sessionBusyLock.withLock { $0 = false }

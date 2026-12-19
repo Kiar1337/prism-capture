@@ -124,23 +124,23 @@
 
   <!-- 5 clean columns -->
   <g transform="translate(62, 556)">
-    <text x="0" y="0" class="folder mono" fill="#7dd3fc">Sources/Prism/Capture/ (12)</text>
-    <text x="0" y="18" class="files">CaptureEngine (+Media/Monitoring),</text>
-    <text x="0" y="34" class="files">Audio, Recording, Replay, Bridge,</text>
-    <text x="0" y="50" class="files">Discovery, Bandwidth, Format, USB</text>
+    <text x="0" y="0" class="folder mono" fill="#7dd3fc">Sources/Prism/Capture/ (18)</text>
+    <text x="0" y="18" class="files">CaptureEngine (+Session/Media/Mon),</text>
+    <text x="0" y="34" class="files">AudioEngine (+Devices/PCM/Ring),</text>
+    <text x="0" y="50" class="files">Recording, Replay (+Seg/Exp), USB</text>
 
-    <text x="234" y="0" class="folder mono" fill="#fdba74">Sources/Prism/Rendering/ (7)</text>
-    <text x="234" y="18" class="files">MetalRenderer (+FrameEncoding/</text>
-    <text x="234" y="34" class="files">Offscreen/Assets), Shaders.metal,</text>
-    <text x="234" y="50" class="files">MetalVideoView, CubeLUTParser</text>
+    <text x="234" y="0" class="folder mono" fill="#fdba74">Sources/Prism/Rendering/ (9)</text>
+    <text x="234" y="18" class="files">MetalRenderer (+Preview/Encoding/</text>
+    <text x="234" y="34" class="files">PassHelpers/Offscreen/Assets),</text>
+    <text x="234" y="50" class="files">Shaders.metal, VideoView, LUT</text>
 
-    <text x="466" y="0" class="folder mono" fill="#d8b4fe">Sources/Prism/Models/ (9)</text>
-    <text x="466" y="18" class="files">DisplaySettings, Profiles, Prefs,</text>
-    <text x="466" y="34" class="files">DeviceInfo, Latency, Notice, Log,</text>
-    <text x="466" y="50" class="files">QuitRequestPolicy, Bookmarks</text>
+    <text x="466" y="0" class="folder mono" fill="#d8b4fe">Sources/Prism/Models/ (12)</text>
+    <text x="466" y="18" class="files">Display, Effect, RecordingConfig,</text>
+    <text x="466" y="34" class="files">Profiles, Prefs, DeviceInfo, Stats,</text>
+    <text x="466" y="50" class="files">Concurrency, Notice, Log, Quit</text>
 
-    <text x="684" y="0" class="folder mono" fill="#d8b4fe">Sources/Prism/UI/ (15)</text>
-    <text x="684" y="18" class="files">Content, LatencyHUD, Chrome,</text>
+    <text x="684" y="0" class="folder mono" fill="#d8b4fe">Sources/Prism/UI/ (16)</text>
+    <text x="684" y="18" class="files">Content (+Overlays), HUD, Chrome,</text>
     <text x="684" y="34" class="files">Launcher, ControlBar, 4 Popovers,</text>
     <text x="684" y="50" class="files">Settings, Glass &amp; Scroll Helpers</text>
 

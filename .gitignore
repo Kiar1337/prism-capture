@@ -15,3 +15,7 @@ DerivedData/
 
 # AI / Editor tool state
 .claude/
+
+# Audit & handoff notes
+AUDIT_*.md
+HANDOFF_*.md

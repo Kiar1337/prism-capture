@@ -3,6 +3,7 @@ import AVFoundation
 import CoreAudio
 import CoreMedia
 import CoreVideo
+import os
 import Testing
 import UniformTypeIdentifiers
 @testable import Prism
@@ -389,6 +390,7 @@ extension PrismTests {
 
     @Test("RecordingManager encodes processed GPU frames via PixelBufferSink into a playable MP4")
     func recordingManagerProcessedPixelBufferSinkEndToEnd() async throws {
+        try await VideoEncoderTestLock.shared.withExclusiveAccess {
         let renderer = try #require(MetalRenderer())
         let manager = RecordingManager()
         let tempDir = FileManager.default.temporaryDirectory
@@ -505,5 +507,188 @@ extension PrismTests {
         #expect(videoTracks.count == 1)
         #expect(audioTracks.count == 1)
         #expect(CMTimeGetSeconds(duration) > 0.2)
+        }
+    }
+
+    @Test("RecordingManager preserves playable fragmented MP4 on disk when writer fails mid-recording")
+    func recordingManagerPreservesPlayablePartialFileOnWriterFailure() async throws {
+        try await VideoEncoderTestLock.shared.withExclusiveAccess {
+        let manager = RecordingManager()
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("prism-rec-failure-partial-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let errorReceived = OSAllocatedUnfairLock(initialState: false)
+        manager.onRecordingError = { _ in
+            errorReceived.withLock { $0 = true }
+        }
+
+        var config = RecordingConfig()
+        config.codec = .hevc
+        config.includeAudio = true
+        config.includeEffectsInRecordings = false
+        config.customDirectory = tempDir
+
+        let outputURL = try await withCheckedThrowingContinuation { (cont: CheckedContinuation<URL, Error>) in
+            manager.startRecording(width: 160, height: 120, hasAudio: true, config: config) { result in
+                cont.resume(with: result)
+            }
+        }
+
+        // Append one valid interleaved 48 kHz stereo PCM audio buffer at session start, then
+        // feed a mismatched planar PCM buffer after 3.0 s of video so AVAssetWriter fails cleanly
+        // (e.g. -12737) without throwing an ObjC NSInvalidArgumentException.
+        func makePCM(asbd: AudioStreamBasicDescription, sampleCount: Int, byteCount: Int, pts: CMTime) throws -> CMSampleBuffer {
+            var mutableASBD = asbd
+            var fmt: CMAudioFormatDescription?
+            #expect(CMAudioFormatDescriptionCreate(
+                allocator: kCFAllocatorDefault,
+                asbd: &mutableASBD,
+                layoutSize: 0,
+                layout: nil,
+                magicCookieSize: 0,
+                magicCookie: nil,
+                extensions: nil,
+                formatDescriptionOut: &fmt
+            ) == noErr)
+            var block: CMBlockBuffer?
+            #expect(CMBlockBufferCreateWithMemoryBlock(
+                allocator: kCFAllocatorDefault,
+                memoryBlock: nil,
+                blockLength: byteCount,
+                blockAllocator: kCFAllocatorDefault,
+                customBlockSource: nil,
+                offsetToData: 0,
+                dataLength: byteCount,
+                flags: 0,
+                blockBufferOut: &block
+            ) == kCMBlockBufferNoErr)
+            var sb: CMSampleBuffer?
+            #expect(CMAudioSampleBufferCreateReadyWithPacketDescriptions(
+                allocator: kCFAllocatorDefault,
+                dataBuffer: try #require(block),
+                formatDescription: try #require(fmt),
+                sampleCount: sampleCount,
+                presentationTimeStamp: pts,
+                packetDescriptions: nil,
+                sampleBufferOut: &sb
+            ) == noErr)
+            return try #require(sb)
+        }
+
+        let validPCM = AudioStreamBasicDescription(
+            mSampleRate: 48_000,
+            mFormatID: kAudioFormatLinearPCM,
+            mFormatFlags: kAudioFormatFlagIsSignedInteger | kAudioFormatFlagIsPacked,
+            mBytesPerPacket: 4,
+            mFramesPerPacket: 1,
+            mBytesPerFrame: 4,
+            mChannelsPerFrame: 2,
+            mBitsPerChannel: 16,
+            mReserved: 0
+        )
+        let mismatchedPlanarPCM = AudioStreamBasicDescription(
+            mSampleRate: 48_000,
+            mFormatID: kAudioFormatLinearPCM,
+            mFormatFlags: kAudioFormatFlagIsSignedInteger | kAudioFormatFlagIsPacked | kAudioFormatFlagIsNonInterleaved,
+            mBytesPerPacket: 2,
+            mFramesPerPacket: 1,
+            mBytesPerFrame: 2,
+            mChannelsPerFrame: 2,
+            mBitsPerChannel: 16,
+            mReserved: 0
+        )
+
+        // Write 3.0 s of valid video (30 fps) + audio (48 kHz stereo PCM) so at least one
+        // complete 2 s movie fragment is flushed to disk.
+        let attrs: [String: Any] = [
+            kCVPixelBufferIOSurfacePropertiesKey as String: [:],
+            kCVPixelBufferMetalCompatibilityKey as String: true
+        ]
+        let audioChunks = Int((3.0 * 48_000.0) / 1024.0)
+        var nextAudioChunk = 0
+        for i in 0..<90 {
+            var pb: CVPixelBuffer?
+            #expect(CVPixelBufferCreate(
+                kCFAllocatorDefault, 160, 120, kCVPixelFormatType_32BGRA, attrs as CFDictionary, &pb
+            ) == kCVReturnSuccess)
+            let pixelBuffer = try #require(pb)
+            var fmtDesc: CMVideoFormatDescription?
+            #expect(CMVideoFormatDescriptionCreateForImageBuffer(
+                allocator: kCFAllocatorDefault, imageBuffer: pixelBuffer, formatDescriptionOut: &fmtDesc
+            ) == noErr)
+            var timing = CMSampleTimingInfo(
+                duration: CMTime(value: 1, timescale: 30),
+                presentationTimeStamp: CMTime(value: CMTimeValue(i), timescale: 30),
+                decodeTimeStamp: .invalid
+            )
+            var sb: CMSampleBuffer?
+            #expect(CMSampleBufferCreateReadyWithImageBuffer(
+                allocator: kCFAllocatorDefault,
+                imageBuffer: pixelBuffer,
+                formatDescription: try #require(fmtDesc),
+                sampleTiming: &timing,
+                sampleBufferOut: &sb
+            ) == noErr)
+            manager.appendVideoSampleBuffer(try #require(sb))
+            let videoTime = Double(i) / 30.0
+            while nextAudioChunk < audioChunks && Double(nextAudioChunk * 1024) / 48_000.0 <= videoTime {
+                manager.appendAudioSampleBuffer(try makePCM(
+                    asbd: validPCM,
+                    sampleCount: 1024,
+                    byteCount: 1024 * 4,
+                    pts: CMTime(value: CMTimeValue(nextAudioChunk * 1024), timescale: 48_000)
+                ))
+                nextAudioChunk += 1
+            }
+            try? await Task.sleep(for: .milliseconds(8))
+        }
+
+        // Trigger a real AVAssetWriter failure by feeding a mismatched planar PCM buffer, then
+        // follow up with a few more frames so the writer observes `.failed` and runs
+        // `handleWriterFailureLocked`.
+        for k in 0..<6 {
+            manager.appendAudioSampleBuffer(try makePCM(
+                asbd: mismatchedPlanarPCM,
+                sampleCount: 1024,
+                byteCount: 1024 * 4,
+                pts: CMTime(value: CMTimeValue((nextAudioChunk + k) * 1024), timescale: 48_000)
+            ))
+            try? await Task.sleep(for: .milliseconds(25))
+            if errorReceived.withLock({ $0 }) { break }
+        }
+
+        // Wait for handleWriterFailureLocked to run and release the writer.
+        for _ in 0..<50 {
+            if errorReceived.withLock({ $0 }) && !manager.hasActiveOrFinalizingRecording {
+                break
+            }
+            try? await Task.sleep(for: .milliseconds(20))
+        }
+
+        #expect(errorReceived.withLock { $0 })
+        #expect(!manager.isRecordingActive)
+        #expect(!manager.hasActiveOrFinalizingRecording)
+        #expect(FileManager.default.fileExists(atPath: outputURL.path))
+
+        // Verify the preserved partial MP4 is readable and contains playable frames up to the
+        // last flushed 2 s movie fragment.
+        let asset = AVURLAsset(url: outputURL)
+        let videoTracks = try await asset.loadTracks(withMediaType: .video)
+        #expect(videoTracks.count == 1)
+        let duration = CMTimeGetSeconds(try await asset.load(.duration))
+        #expect(duration >= 1.5)
+
+        let reader = try AVAssetReader(asset: asset)
+        let output = AVAssetReaderTrackOutput(track: try #require(videoTracks.first), outputSettings: nil)
+        reader.add(output)
+        #expect(reader.startReading())
+        var decodedFrames = 0
+        while output.copyNextSampleBuffer() != nil {
+            decodedFrames += 1
+        }
+        #expect(decodedFrames >= 45)
+        }
     }
 }

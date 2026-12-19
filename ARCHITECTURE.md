@@ -96,27 +96,27 @@ flowchart TD
     SRC --> MODD["Models/"]
     SRC --> UID["UI/"]
 
-    CAPD --> C1["CaptureEngine*.swift (Core, Media & Monitoring extensions)"]
+    CAPD --> C1["CaptureEngine*.swift (Core, Session, Media & Monitoring)"]
     CAPD --> C2["CaptureDeviceDiscovery.swift / BandwidthMonitor.swift"]
     CAPD --> C3["FormatPolicy.swift / USBLinkInspector.swift"]
     CAPD --> C4["VideoSampleDelegate.swift (Hot-path ingest & 1-slot mailbox)"]
-    CAPD --> C5["AudioEngine.swift (Ring buffer, rewind concealment, CoreAudio)"]
-    CAPD --> C6["RecordingManager.swift / ReplayBufferManager.swift / AssetWriterBridge.swift"]
+    CAPD --> C5["AudioEngine*.swift / AudioRingBuffer.swift (CoreAudio, PCM & ring buffer)"]
+    CAPD --> C6["RecordingManager.swift / ReplayBufferManager*.swift / AssetWriterBridge.swift"]
 
-    REND --> R1["MetalRenderer*.swift (Preview, FrameEncoding, Offscreen & Assets)"]
+    REND --> R1["MetalRenderer*.swift (Core, Preview, FrameEncoding, PassHelpers, Offscreen & Assets)"]
     REND --> R2["Shaders.metal (YUV unpack, CRT/LCD/Picture, HDR/EDR, Ghosting)"]
     REND --> R3["MetalVideoView.swift (CAMetalLayer colorspace, VSync & EDR)"]
     REND --> R4["CubeLUTParser.swift (3D .cube LUT parser & 3D texture upload)"]
 
-    MODD --> M1["DisplaySettings.swift (Unified picture settings & SettingsModel)"]
-    MODD --> M2["CaptureDeviceInfo.swift (Formats, pixel classifiers & effects)"]
+    MODD --> M1["DisplaySettings.swift / EffectSettings.swift / RecordingConfig.swift"]
+    MODD --> M2["CaptureDeviceInfo.swift (Formats & pixel format classifiers)"]
     MODD --> M3["CaptureProfileStore.swift (Atomic presets & USB port matching)"]
     MODD --> M4["AppPreferences.swift (Global UserDefaults JSON store)"]
-    MODD --> M5["LatencyStats.swift (Thread-safe FPS & latency tracker)"]
-    MODD --> M6["CaptureNotice.swift (Per-subsystem severity notice queue)"]
+    MODD --> M5["LatencyStats.swift / CaptureNotice.swift (Telemetry & notices)"]
+    MODD --> M6["ConcurrencyPrimitives.swift (MutexBox & QueueIsolated wrappers)"]
     MODD --> M7["SecurityBookmark.swift / Log.swift / QuitRequestPolicy.swift"]
 
-    UID --> U1["ContentView.swift / LatencyHUDView.swift / WindowChromeAccessor.swift"]
+    UID --> U1["ContentView*.swift / LatencyHUDView.swift / WindowChromeAccessor.swift"]
     UID --> U2["HomeLauncherView.swift (Sources & Presets launcher)"]
     UID --> U3["ControlBarView.swift (Floating bar & source/format pills)"]
     UID --> U4["*PopoverView.swift (Audio, Display, Effects, Recording popovers)"]
@@ -138,6 +138,8 @@ flowchart TD
 
 ## 3. Threading & Latency Boundaries
 
+All capture, audio, recording, replay, and Metal rendering types conform to compiler-checked Swift 6 `Sendable` (or `@MainActor`), isolating mutable state behind `OSAllocatedUnfairLock`, `MutexBox`, or `QueueIsolated` (`Sources/Prism/Models/ConcurrencyPrimitives.swift`). The only `@unchecked Sendable` runtime class is `AudioRingBuffer`, which uses a non-blocking C `os_unfair_lock_trylock` over a raw audio buffer on the CoreAudio render thread.
+
 | Queue / Thread | Owner | Responsibility | Latency Guarantee |
 | :--- | :--- | :--- | :--- |
 | `@MainActor` | `CaptureEngine`, SwiftUI Views | UI state, device discovery, 10 Hz HUD polling, Automatic Latency Compensator | Never blocks on capture I/O, GPU rendering, or disk writes |
@@ -145,6 +147,6 @@ flowchart TD
 | `com.prism.metal.render` (`.userInteractive`) | `VideoSampleDelegate` → `MetalRenderer` | Drains latest mailbox frame, encodes preview GPU command buffer (max 2 in flight) | Drops stale frames immediately; zero queue buildup |
 | `com.prism.capture.audio` (`.userInteractive`) | `AudioEngine` | Retimes PCM to video clock for recording/replay and writes stereo ring buffer | Decoupled `AVCaptureSession` isolates audio clock from video |
 | CoreAudio Real-Time Render Thread | `AudioRingBuffer` | Reads stereo frames with `os_unfair_lock_trylock`, applies de-zipped gain & soft-knee limiter | Strictly non-blocking; outputs silence on rare lock contention |
-| `com.prism.recording` (`.userInitiated`) | `RecordingManager` | Bounded raw/offscreen-GPU encoding to H.264, HEVC (10-bit HDR), or ProRes 422 | Dedicated `CVMetalTextureCache` & offscreen `MTLCommandQueue` |
-| `com.prism.replay.writer` (`.utility`) | `ReplayBufferManager` | Rolling 5 s MP4 video segments + PCM history; passthrough export on save | Independent from live preview and main recording |
+| `com.prism.recording` (`.userInitiated`) | `RecordingManager` | Bounded raw/offscreen-GPU encoding to 2 s fragmented H.264, HEVC (10-bit HDR), or ProRes 422 | Dedicated `CVMetalTextureCache` & offscreen `MTLCommandQueue` |
+| `com.prism.replay.writer` & `com.prism.replay.segment-prep` (`.userInitiated`) | `ReplayBufferManager` | Pre-warmed rolling 5 s MP4 video segments + per-segment GPU drain + PCM history; passthrough export on save | Independent from live preview and main recording |
 | `com.prism.capture.snapshot-convert` & `com.prism.screenshot` (`.utility`) | `VideoSampleDelegate` / `RecordingManager` | Offscreen GPU snapshots, clipboard PNG encoding, overscan edge scan | Dedicated `CVMetalTextureCache`; zero live-frame contention |

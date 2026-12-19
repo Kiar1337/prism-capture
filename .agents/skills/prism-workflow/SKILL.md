@@ -4,7 +4,7 @@ description: >-
   Runbook and verification workflow for Project Prism (Prism Capture): running tests,
   building the macOS .app bundle, checking Metal shader/uniform parity, and verifying
   signatures and Help Book assets. Use when building, testing, adding Metal shader
-  features, or preparing a release of Prism.app.
+  features, or preparing a release of Prism Capture.app.
 ---
 
 # Prism Capture Build & Verification Workflow
@@ -32,5 +32,5 @@ Run [verify_build.sh](./scripts/verify_build.sh) (with `BypassSandbox: true`) to
 
 1. Update `CFBundleShortVersionString` and increment `CFBundleVersion` in `Info.plist`.
 2. Update the version string in `Resources/Help/index.html` (and `USER_GUIDE.md` if user-facing controls changed).
-3. Run `./.agents/skills/prism-workflow/scripts/verify_build.sh --build` and confirm `60+` tests pass and `codesign --verify --deep --strict build/Prism.app` succeeds.
+3. Run `./.agents/skills/prism-workflow/scripts/verify_build.sh --build` and confirm `70+` tests pass and `codesign --verify --deep --strict "build/Prism Capture.app"` succeeds.
 4. Only commit, tag, push, or run `/opt/homebrew/bin/gh release create` when explicitly instructed by the user.

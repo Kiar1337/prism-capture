@@ -11,7 +11,7 @@
 - **Co-author Trailer:** When asked to commit AI-assisted work, include:
   `Co-authored-by: Gemini <176961590+gemini-code-assist[bot]@users.noreply.github.com>`
 - **Versioning Policy:** Increment the patch version automatically for each new release (`0.5.1`, `0.5.2`, …). Only bump minor or major versions when the user explicitly states it. Always increment `CFBundleVersion` in `Info.plist` alongside `CFBundleShortVersionString` so Apple Help Viewer (`helpd`) invalidates its cache.
-- **Clean Release Tree:** Never package or release with untracked `.DS_Store` files, temporary debug assets, or unverified `build/Prism.app` bundles.
+- **Clean Release Tree:** Never package or release with untracked `.DS_Store` files, temporary debug assets, or unverified `build/Prism Capture.app` bundles.
 
 ## Privacy & Asset Cleanliness
 - Never commit or embed local filesystem paths (`/Users/...`), local usernames, or personal EXIF/PNG metadata in tracked files, icons, screenshots, `docs/architecture-map.svg`, or release binaries.

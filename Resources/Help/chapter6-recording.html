@@ -63,12 +63,13 @@
         <li><strong>Target Bitrate:</strong> Choose <code>12</code>, <code>20</code>, <code>35</code>, <code>50 Mbps</code>, or <strong>Custom</strong> (<code>1&ndash;150 Mbps</code>) for H.264 and HEVC.</li>
         <li><strong>Apply Filters &amp; Color (Recordings):</strong> Independent toggle from screenshots. When enabled, Prism renders your GPU effects, LUTs, orientation, and aspect overrides offscreen into the recording (encoding HDR as BT.2020 PQ). When disabled, Prism writes raw capture frames directly to the encoder.</li>
         <li><strong>Include Audio:</strong> Toggle recording audio on or off independently of live speaker mute.</li>
+        <li><strong>Crash-Resilient Fragmented Recording:</strong> Prism flushes playable movie fragments every 2 seconds so recordings remain playable up to the last fragment even after a force-quit, power loss, or writer failure.</li>
     </ul>
 
     <h2>Instant Replay (<kbd>&#8679;&#8984;L</kbd>)</h2>
     <p>Enable <strong>Instant Replay Buffer</strong> in the Capture popover (<code>&#8964;</code>), menu bar (<em>Capture &rarr; Instant Replay Buffer</em>), or Settings (<kbd>&#8984;,</kbd>) and choose a window of <code>15s</code>, <code>30s</code>, or <code>60s</code>:</p>
     <ul>
-        <li>Prism continuously rolls short hardware-encoded temporary video segments alongside raw PCM audio in memory.</li>
+        <li>Prism continuously rolls pre-warmed hardware-encoded temporary video segments alongside raw PCM audio in memory.</li>
         <li>Press <kbd>&#8679;&#8984;L</kbd> (or click the Replay button in the control bar) to save the last 15, 30, or 60 seconds immediately.</li>
         <li>Video segments are joined without re-encoding, and buffered PCM audio is encoded once as a single continuous AAC track so there are zero audible clicks at segment boundaries.</li>
         <li><strong>Disk Use:</strong> While Instant Replay is on, Prism continuously writes temporary video (~9 GB per hour at 20 Mbps, scaling with bitrate), but only keeps the chosen replay length plus one 5-second segment on disk at a time.</li>

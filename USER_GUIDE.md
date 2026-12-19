@@ -1,6 +1,6 @@
 # Prism Capture — macOS User Guide
 
-**Version 0.5 • Native macOS 14+ Zero-Copy Metal & CoreAudio Capture**
+**Version 0.5.3 • Native macOS 14+ Zero-Copy Metal & CoreAudio Capture**
 
 > **Quick Start:** Plug your USB-C / UVC capture card into a USB 3.0+ (5 Gbps or faster) port, pick it under **Sources**, and click **Launch Capture**. Press `⌘I` for live telemetry, `⌘S` for screenshots, `⌘⇧R` to record, or `⌘,` for Settings.
 
@@ -85,7 +85,7 @@ All capture encoding runs asynchronously on dedicated offscreen GPU and media wr
   - **HEVC** (`.mp4`, AAC 320 kbps) — high efficiency, automatic 10-bit **Main10** for HDR.
   - **ProRes 422** (`.mov`, 24-bit LPCM) — edit-ready mezzanine quality.
   - **Target Bitrate:** `12`, `20`, `35`, `50 Mbps`, or **Custom** (`1–150 Mbps`) for H.264 and HEVC.
-  - **Apply Filters & Color (Recordings):** Independent toggle from screenshots; renders GPU effects/aspect offscreen into recordings (encoding HDR as BT.2020 PQ) or records untouched raw frames. Bounded backlog with `Rec Drops` reported in the HUD.
+  - **Apply Filters & Color (Recordings):** Independent toggle from screenshots; renders GPU effects/aspect offscreen into recordings (encoding HDR as BT.2020 PQ) or records untouched raw frames. Bounded backlog with `Rec Drops` reported in the HUD, and movie fragments flushed every 2 seconds so partial recordings remain playable even after a sudden power loss or crash.
 - **Instant Replay (`⌘⇧L`):** Enable **Instant Replay Buffer** in the Capture popover (`⌄`), *Capture* menu, or Settings (`⌘,`) for `15s`, `30s`, or `60s`. Press `⌘⇧L` to save: video segments are joined without re-encoding, alongside one seamless continuous AAC audio track with zero audible join clicks. While Instant Replay is enabled, Prism continuously writes temporary video (~9 GB per hour at the default 20 Mbps, scaling with bitrate), keeping only the chosen replay length plus one 5-second segment on disk at a time.
 - **Save Folder & Safety Guards:** Defaults to `~/Movies/Prism Capture`. Prism checks free disk space before recording, monitors free space during recording, and cleanly finalizes active recordings if disk space drops below `128 MB`, capture is interrupted, or you quit (`⌘Q`). Click **Show** on any save toast to reveal the file in Finder.
 
@@ -93,7 +93,7 @@ All capture encoding runs asynchronously on dedicated offscreen GPU and media wr
 
 ## Chapter 7: Telemetry HUD, Settings & Shortcuts
 
-- **Telemetry HUD (`⌘I`) & Debug Telemetry:** Displays live FPS vs. target FPS, resolution/FourCC, estimated bandwidth, USB link tier, HDR badge, GPU render time, delivery latency, dropped frames, `Rec Drops`, and `VSync` / `MetalFX` / `Replay` / `Auto Comp` pills. Enable **Show Debug Telemetry** (*View* menu or Settings) for frame interval deltas, 3-second peaks, active GPU render path, and mailbox/VSync skip counts.
+- **Telemetry HUD (`⌘I`) & Debug Telemetry:** Displays live FPS vs. target FPS, resolution/FourCC, estimated bandwidth, USB link tier, HDR badge, GPU render time, delivery latency, dropped frames, `Rec Drops`, and `VSync` / `MetalFX` / `Replay` / `Auto Comp` pills. Enable **Show Debug Telemetry** (*View* menu or Settings) for frame interval deltas, 3-second peaks, active GPU render path, mailbox skips, VSync trim, and `Render Skips` counts.
 - **Settings (`⌘,`):** Theme (*Auto / Dark / Light*), **Keep Display Awake** (`⌥⌘K`), Automatic Latency Compensator, HUD/Debug/Float defaults, Instant Replay, and Screenshot/Recording defaults.
 
 ### Keyboard Shortcuts

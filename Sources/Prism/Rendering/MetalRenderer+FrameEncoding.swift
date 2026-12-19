@@ -62,7 +62,7 @@ extension MetalRenderer {
     }
 
     /// Which stages run and with which pipelines, decided once per frame.
-    private struct FramePlan {
+    struct FramePlan {
         let isLinearHDROutput: Bool
         let encodesPQ: Bool
         let outputMode: UInt32
@@ -86,7 +86,7 @@ extension MetalRenderer {
     }
 
     /// What the stages of one frame share.
-    private struct FrameEncoding {
+    struct FrameEncoding {
         let commandBuffer: MTLCommandBuffer
         var uniforms: RenderUniforms
         let lut: MTLTexture
@@ -106,7 +106,7 @@ extension MetalRenderer {
     }
 
     /// The texture(s) Stage B samples: RGB, or Y plus CbCr when sampling bi-planar YUV directly.
-    private struct StageSource {
+    struct StageSource {
         let texture: MTLTexture
         let chroma: MTLTexture?
     }
@@ -118,28 +118,26 @@ extension MetalRenderer {
         timeSeconds: Float,
         config: FrameConfig,
         resolvedColor: (matrix: UInt32, primaries: UInt32, transfer: UInt32, isHDR: Bool),
-        textureCache: CVMetalTextureCache,
-        path: RenderPath,
+        pathState: inout RenderPathState,
+        isPreviewPath: Bool,
         options: FrameOptions
     ) -> MTLCommandBuffer? {
-        var passState = path.passState
-        defer { path.passState = passState }
-        passState.slot ^= 1
-        let slot = passState.slot
+        pathState.passState.slot ^= 1
+        let slot = pathState.passState.slot
 
-        if config.ghostingGen != path.ghostingGeneration {
-            path.ghostingGeneration = config.ghostingGen
-            passState.hasPrevious = false
+        if config.ghostingGen != pathState.ghostingGeneration {
+            pathState.ghostingGeneration = config.ghostingGen
+            pathState.passState.hasPrevious = false
         }
 
         guard let plan = makeFramePlan(source: source, target: target, config: config,
                                        resolvedColor: resolvedColor, options: options),
               // Unretained references avoid per-draw retain/release traffic; everything the GPU
               // touches is pinned in the completion handler at the end.
-              let commandBuffer = path.queue.makeCommandBufferWithUnretainedReferences() else {
+              let commandBuffer = pathState.queue.makeCommandBufferWithUnretainedReferences() else {
             return nil
         }
-        if path === previewPath {
+        if isPreviewPath {
             let label: String = if plan.useMetalFX {
                 "MetalFX 2×"
             } else if plan.useDirectYUV {
@@ -162,14 +160,13 @@ extension MetalRenderer {
 
         // 1-2. Source, optional MetalFX spatial upscale, and halation prepasses run before the target is acquired.
         guard let rawStageSource = encodeSourceStage(source: source, plan: plan, config: config,
-                                                     textureCache: textureCache, path: path, slot: slot,
-                                                     passState: &passState, frame: &frame) else {
+                                                     pathState: &pathState, slot: slot, frame: &frame) else {
             return nil
         }
         let stageSource = encodeMetalFXStage(source: rawStageSource, plan: plan,
-                                             slot: slot, passState: &passState, frame: &frame)
+                                             slot: slot, passState: &pathState.passState, frame: &frame)
         let halation = encodeHalationStage(source: source, plan: plan, sourceTexture: stageSource.texture,
-                                           path: path, slot: slot, passState: &passState, frame: &frame)
+                                           pathState: &pathState, slot: slot, frame: &frame)
 
         guard let targetTexture = target.acquire(),
               targetTexture.pixelFormat == target.pixelFormat else {
@@ -182,15 +179,15 @@ extension MetalRenderer {
         // Ghosting history is only meaningful for one target size and format.
         let postKey = PostTargetKey(width: targetTexture.width, height: targetTexture.height,
                                     pixelFormat: target.pixelFormat)
-        if passState.postTargetKey != postKey {
-            passState.postTargetKey = postKey
-            passState.hasPrevious = false
+        if pathState.passState.postTargetKey != postKey {
+            pathState.passState.postTargetKey = postKey
+            pathState.passState.hasPrevious = false
         }
 
         // 3. Display pass, straight into the target unless a later stage still has to run.
         let displayTarget: MTLTexture
         if plan.needsTwoPass {
-            guard let scratch = ensureOffscreenTexture(&passState.intermediate[slot],
+            guard let scratch = ensureOffscreenTexture(&pathState.passState.intermediate[slot],
                                                        width: targetTexture.width, height: targetTexture.height,
                                                        pixelFormat: target.pixelFormat) else {
                 return nil
@@ -201,7 +198,7 @@ extension MetalRenderer {
             displayTarget = targetTexture
         }
         guard encodeDisplayStage(into: displayTarget, source: stageSource, halation: halation,
-                                 scale: scale, path: path, plan: plan, frame: &frame) else {
+                                 scale: scale, displayPass: pathState.displayPass, plan: plan, frame: &frame) else {
             return nil
         }
 
@@ -210,7 +207,7 @@ extension MetalRenderer {
         if let customPipeline = plan.customPipeline {
             let customTarget: MTLTexture
             if plan.useGhosting {
-                guard let scratch = ensureOffscreenTexture(&passState.postCustomIntermediate[slot],
+                guard let scratch = ensureOffscreenTexture(&pathState.passState.postCustomIntermediate[slot],
                                                            width: targetTexture.width, height: targetTexture.height,
                                                            pixelFormat: target.pixelFormat) else {
                     return nil
@@ -221,7 +218,8 @@ extension MetalRenderer {
                 customTarget = targetTexture
             }
             encodeCustomShaderStage(customPipeline, from: latest, into: customTarget,
-                                    intensity: config.display.effects.customMetalIntensity, path: path, frame: &frame)
+                                    intensity: config.display.effects.customMetalIntensity,
+                                    postPass: pathState.postPass, frame: &frame)
             latest = customTarget
         }
 
@@ -229,15 +227,15 @@ extension MetalRenderer {
         if plan.useGhosting {
             encodeGhostingStage(from: latest, into: targetTexture, pixelFormat: target.pixelFormat,
                                 intensity: config.display.effects.ghostingIntensity, plan: plan,
-                                path: path, passState: &passState, frame: &frame)
+                                pathState: &pathState, frame: &frame)
         }
 
         // Pin the capture buffer, its Metal wrappers and every unretained resource until the GPU is done.
-        nonisolated(unsafe) let gpuPixelBuffer = source.pixelBuffer
-        nonisolated(unsafe) let gpuTextures = frame.retainedTextures
-        nonisolated(unsafe) let gpuResources = frame.pinnedObjects
+        let boxedPixelBuffer = UncheckedSendableBox(source.pixelBuffer)
+        let boxedTextures = UncheckedSendableBox(frame.retainedTextures)
+        let boxedResources = UncheckedSendableBox(frame.pinnedObjects)
         commandBuffer.addCompletedHandler { _ in
-            _ = (gpuPixelBuffer, gpuTextures, gpuResources)
+            _ = (boxedPixelBuffer.value, boxedTextures.value, boxedResources.value)
         }
         return commandBuffer
     }
@@ -431,16 +429,15 @@ extension MetalRenderer {
         source: FrameSource,
         plan: FramePlan,
         config: FrameConfig,
-        textureCache: CVMetalTextureCache,
-        path: RenderPath,
+        pathState: inout RenderPathState,
         slot: Int,
-        passState: inout PassState,
         frame: inout FrameEncoding
     ) -> StageSource? {
         let pixelBuffer = source.pixelBuffer
         let width = source.width
         let height = source.height
         let pixelFormat = source.pixelFormat
+        let textureCache = pathState.textureCache
 
         if plan.useDirectYUV {
             let is422 = pixelFormat == kCVPixelFormatType_422YpCbCr10BiPlanarVideoRange
@@ -476,7 +473,7 @@ extension MetalRenderer {
         let sourceRGBFormat: MTLPixelFormat = (pixelFormat == kCVPixelFormatType_64RGBAHalf)
             ? .rgba16Float
             : .bgr10a2Unorm
-        guard let sourceAlloc = ensureOffscreenTexture(&passState.sourceRGB[slot],
+        guard let sourceAlloc = ensureOffscreenTexture(&pathState.passState.sourceRGB[slot],
                                                        width: width, height: height,
                                                        pixelFormat: sourceRGBFormat) else {
             return nil
@@ -541,8 +538,8 @@ extension MetalRenderer {
         frame.pinnedObjects.append(unpackPipe)
         frame.pinnedObjects.append(sourceAlloc.texture)
 
-        path.unpackPass.colorAttachments[0].texture = sourceAlloc.texture
-        guard let encoder = frame.commandBuffer.makeRenderCommandEncoder(descriptor: path.unpackPass) else {
+        pathState.unpackPass.colorAttachments[0].texture = sourceAlloc.texture
+        guard let encoder = frame.commandBuffer.makeRenderCommandEncoder(descriptor: pathState.unpackPass) else {
             return nil
         }
         var unpackUniforms = frame.fullFrameUniforms
@@ -620,386 +617,5 @@ extension MetalRenderer {
         frame.pinnedObjects.append(scaler)
         frame.pinnedObjects.append(outAlloc.texture)
         return StageSource(texture: outAlloc.texture, chroma: nil)
-    }
-
-    /// Stage 2: quarter-resolution CRT faceplate halation (~0.04 ms on M1). Returns a 1x1 black
-    /// texture when the stage doesn't run, so Stage B can always bind something.
-    private func encodeHalationStage(
-        source: FrameSource,
-        plan: FramePlan,
-        sourceTexture: MTLTexture,
-        path: RenderPath,
-        slot: Int,
-        passState: inout PassState,
-        frame: inout FrameEncoding
-    ) -> MTLTexture {
-        var halationTexture: MTLTexture = dummyHalationTexture
-        if plan.needsHalationPass,
-           let haloAlloc = ensureOffscreenTexture(&passState.halation[slot],
-                                                  width: max(source.width / 4, 2),
-                                                  height: max(source.height / 4, 2),
-                                                  pixelFormat: .rgba16Float),
-           let haloPipe = halationPipeline(for: HalationPipelineKey(
-               pixelFormat: .rgba16Float,
-               hasColorConv: plan.hasColorConv,
-               hasEffects: plan.hasEffects
-           )) {
-            frame.pinnedObjects.append(haloPipe)
-            frame.pinnedObjects.append(haloAlloc.texture)
-            path.halationPass.colorAttachments[0].texture = haloAlloc.texture
-            if let encoder = frame.commandBuffer.makeRenderCommandEncoder(descriptor: path.halationPass) {
-                var haloUniforms = frame.fullFrameUniforms
-                encoder.setRenderPipelineState(haloPipe)
-                encoder.setVertexBytes(&haloUniforms, length: MemoryLayout<RenderUniforms>.stride, index: 0)
-                encoder.setFragmentBytes(&haloUniforms, length: MemoryLayout<RenderUniforms>.stride, index: 0)
-                encoder.setFragmentTexture(sourceTexture, index: 0)
-                encoder.setFragmentTexture(frame.lut, index: 2)
-                encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
-                encoder.endEncoding()
-            }
-            halationTexture = haloAlloc.texture
-        }
-        frame.pinnedObjects.append(halationTexture)
-        return halationTexture
-    }
-
-    /// Stage 3 (Stage B): display-resolution scaling, colour conversion, effects, LUT and CRT optics.
-    private func encodeDisplayStage(
-        into destination: MTLTexture,
-        source: StageSource,
-        halation: MTLTexture,
-        scale: SIMD2<Float>,
-        path: RenderPath,
-        plan: FramePlan,
-        frame: inout FrameEncoding
-    ) -> Bool {
-        // When the picture doesn't cover the whole target (letterbox/pillarbox), clear the bars.
-        let coversFullTarget = (scale.x >= 0.9999 && scale.y >= 0.9999)
-        path.displayPass.colorAttachments[0].loadAction = coversFullTarget ? .dontCare : .clear
-        path.displayPass.colorAttachments[0].texture = destination
-        guard let encoder = frame.commandBuffer.makeRenderCommandEncoder(descriptor: path.displayPass) else {
-            return false
-        }
-        encoder.setRenderPipelineState(plan.displayPipeline)
-        encoder.setVertexBytes(&frame.uniforms, length: MemoryLayout<RenderUniforms>.stride, index: 0)
-        encoder.setFragmentBytes(&frame.uniforms, length: MemoryLayout<RenderUniforms>.stride, index: 0)
-        encoder.setFragmentTexture(source.texture, index: 0)
-        encoder.setFragmentTexture(halation, index: 1)
-        encoder.setFragmentTexture(frame.lut, index: 2)
-        if let chroma = source.chroma {
-            encoder.setFragmentTexture(chroma, index: 3)
-        }
-        encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
-        encoder.endEncoding()
-        return true
-    }
-
-    /// Stage 4: the user's `fragmentCustomEffect` shader over the finished display image.
-    private func encodeCustomShaderStage(
-        _ pipeline: MTLRenderPipelineState,
-        from input: MTLTexture,
-        into destination: MTLTexture,
-        intensity: Float,
-        path: RenderPath,
-        frame: inout FrameEncoding
-    ) {
-        frame.pinnedObjects.append(pipeline)
-        path.postPass.colorAttachments[0].loadAction = .dontCare
-        path.postPass.colorAttachments[0].texture = destination
-        path.postPass.colorAttachments[1].texture = nil
-        guard let encoder = frame.commandBuffer.makeRenderCommandEncoder(descriptor: path.postPass) else {
-            return
-        }
-        var uniforms = frame.fullFrameUniforms
-        var intensity = intensity
-        encoder.setRenderPipelineState(pipeline)
-        encoder.setVertexBytes(&uniforms, length: MemoryLayout<RenderUniforms>.stride, index: 0)
-        encoder.setFragmentBytes(&intensity, length: MemoryLayout<Float>.stride, index: 0)
-        encoder.setFragmentTexture(input, index: 0)
-        encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
-        encoder.endEncoding()
-    }
-
-    /// Stage 5: blends the current image with last frame's history, writing the visible result and
-    /// the next history texture in one pass (ping-ponged between `previous` and `historyBack`).
-    private func encodeGhostingStage(
-        from input: MTLTexture,
-        into destination: MTLTexture,
-        pixelFormat: MTLPixelFormat,
-        intensity: Float,
-        plan: FramePlan,
-        path: RenderPath,
-        passState: inout PassState,
-        frame: inout FrameEncoding
-    ) {
-        guard let prevAllocation = ensureOffscreenTexture(&passState.previous,
-                                                          width: input.width, height: input.height,
-                                                          pixelFormat: pixelFormat),
-              let nextAllocation = ensureOffscreenTexture(&passState.historyBack,
-                                                          width: input.width, height: input.height,
-                                                          pixelFormat: pixelFormat) else {
-            return
-        }
-        if prevAllocation.wasRecreated || nextAllocation.wasRecreated {
-            passState.hasPrevious = false
-        }
-        let previous = passState.hasPrevious ? prevAllocation.texture : input
-        let nextHistory = nextAllocation.texture
-        frame.pinnedObjects.append(plan.ghostBlendPipeline)
-        frame.pinnedObjects.append(previous)
-        frame.pinnedObjects.append(nextHistory)
-
-        path.postPass.colorAttachments[0].loadAction = .dontCare
-        path.postPass.colorAttachments[0].texture = destination
-        path.postPass.colorAttachments[1].texture = nextHistory
-        path.postPass.colorAttachments[1].loadAction = .dontCare
-        path.postPass.colorAttachments[1].storeAction = .store
-        if let encoder = frame.commandBuffer.makeRenderCommandEncoder(descriptor: path.postPass) {
-            var uniforms = frame.fullFrameUniforms
-            var intensity = intensity
-            encoder.setRenderPipelineState(plan.ghostBlendPipeline)
-            encoder.setVertexBytes(&uniforms, length: MemoryLayout<RenderUniforms>.stride, index: 0)
-            encoder.setFragmentBytes(&intensity, length: MemoryLayout<Float>.stride, index: 0)
-            encoder.setFragmentTexture(input, index: 0)
-            encoder.setFragmentTexture(previous, index: 1)
-            encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
-            encoder.endEncoding()
-        }
-        path.postPass.colorAttachments[1].texture = nil
-        swap(&passState.previous, &passState.historyBack)
-        passState.hasPrevious = true
-    }
-
-    // MARK: - Texture & Pass Encoding Helpers
-
-    func resolveColorPipeline(
-        pixelBuffer: CVPixelBuffer,
-        width: Int,
-        height: Int,
-        mode: ColorSpaceMode,
-        updateObservedCache: Bool = true
-    ) -> (matrix: UInt32, primaries: UInt32, transfer: UInt32, isHDR: Bool) {
-        switch mode {
-        case .rec709:
-            return (0, 0, 0, false)
-        case .rec601:
-            return (1, 0, 0, false)
-        case .displayP3:
-            return (0, 1, 0, false)
-        case .rec2020:
-            return (2, 2, 0, false)
-        case .hdr10PQ:
-            return (2, 2, 1, true)
-        case .hlg:
-            return (2, 2, 2, true)
-        case .auto:
-            // Avoid 180 CoreFoundation CVBufferCopyAttachment lookups/sec on the hot loop:
-            // inspect attachments on the first frame, on any resolution/format/reset change,
-            // and re-verify periodically every 30 frames (~0.5 s) for dynamic HDR switches.
-            if updateObservedCache {
-                let shouldInspect = (colorAttachmentCheckCounter % 30) == 0
-                    || lastObservedMatrixMode == nil
-                colorAttachmentCheckCounter &+= 1
-                if !shouldInspect,
-                   let m = lastObservedMatrixMode,
-                   let p = lastObservedPrimariesMode,
-                   let t = lastObservedTransferMode {
-                    return (m, p, t, t != 0)
-                }
-            }
-
-            let matrix: UInt32 = {
-                if let m = CVBufferCopyAttachment(pixelBuffer, kCVImageBufferYCbCrMatrixKey, nil) {
-                    let val: UInt32
-                    if CFEqual(m, kCVImageBufferYCbCrMatrix_ITU_R_601_4) {
-                        val = 1
-                    } else if CFEqual(m, kCVImageBufferYCbCrMatrix_ITU_R_2020) {
-                        val = 2
-                    } else {
-                        val = 0
-                    }
-                    if updateObservedCache { lastObservedMatrixMode = val }
-                    return val
-                }
-                let fallback: UInt32 = (updateObservedCache ? lastObservedMatrixMode : nil) ?? (height <= 576 ? 1 : 0)
-                if updateObservedCache { lastObservedMatrixMode = fallback }
-                return fallback
-            }()
-
-            let primaries: UInt32 = {
-                if let p = CVBufferCopyAttachment(pixelBuffer, kCVImageBufferColorPrimariesKey, nil) {
-                    let val: UInt32
-                    if CFEqual(p, kCVImageBufferColorPrimaries_P3_D65) {
-                        val = 1
-                    } else if CFEqual(p, kCVImageBufferColorPrimaries_ITU_R_2020) {
-                        val = 2
-                    } else {
-                        val = 0
-                    }
-                    if updateObservedCache { lastObservedPrimariesMode = val }
-                    return val
-                }
-                let fallback: UInt32 = (updateObservedCache ? lastObservedPrimariesMode : nil) ?? (matrix == 2 ? 2 : 0)
-                if updateObservedCache { lastObservedPrimariesMode = fallback }
-                return fallback
-            }()
-
-            let transfer: UInt32 = {
-                if let tf = CVBufferCopyAttachment(pixelBuffer, kCVImageBufferTransferFunctionKey, nil) {
-                    let val: UInt32
-                    if CFEqual(tf, kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ) {
-                        val = 1
-                    } else if CFEqual(tf, kCVImageBufferTransferFunction_ITU_R_2100_HLG) {
-                        val = 2
-                    } else {
-                        val = 0
-                    }
-                    if updateObservedCache { lastObservedTransferMode = val }
-                    return val
-                }
-                let fallback: UInt32 = (updateObservedCache ? lastObservedTransferMode : nil) ?? 0
-                if updateObservedCache { lastObservedTransferMode = fallback }
-                return fallback
-            }()
-
-            return (matrix, primaries, transfer, transfer != 0)
-        }
-    }
-
-    func ensureOffscreenTexture(
-        _ storage: inout MTLTexture?,
-        width: Int,
-        height: Int,
-        pixelFormat: MTLPixelFormat,
-        storageMode: MTLStorageMode = .private,
-        usage: MTLTextureUsage = [.renderTarget, .shaderRead]
-    ) -> (texture: MTLTexture, wasRecreated: Bool)? {
-        if let existing = storage,
-           existing.width == width,
-           existing.height == height,
-           existing.pixelFormat == pixelFormat,
-           existing.storageMode == storageMode,
-           existing.usage.isSuperset(of: usage) {
-            return (existing, false)
-        }
-        let desc = MTLTextureDescriptor.texture2DDescriptor(
-            pixelFormat: pixelFormat,
-            width: max(width, 1),
-            height: max(height, 1),
-            mipmapped: false
-        )
-        desc.usage = usage
-        desc.storageMode = storageMode
-        guard let created = device.makeTexture(descriptor: desc) else {
-            storage = nil
-            return nil
-        }
-        storage = created
-        return (created, true)
-    }
-
-    private func wrapBiPlanarYUV(
-        pixelBuffer: CVPixelBuffer,
-        textureCache: CVMetalTextureCache,
-        width: Int,
-        height: Int,
-        is10Bit: Bool,
-        is422: Bool
-    ) -> (tex0: MTLTexture, tex1: MTLTexture?, retained: [CVMetalTexture])? {
-        var yCVTex: CVMetalTexture?
-        var uvCVTex: CVMetalTexture?
-
-        let yFmt: MTLPixelFormat = is10Bit ? .r16Unorm : .r8Unorm
-        let uvFmt: MTLPixelFormat = is10Bit ? .rg16Unorm : .rg8Unorm
-        let uvHeight = is422 ? height : (height / 2)
-
-        let yStatus = CVMetalTextureCacheCreateTextureFromImage(
-            kCFAllocatorDefault, textureCache, pixelBuffer, nil,
-            yFmt, width, height, 0, &yCVTex
-        )
-        let uvStatus = CVMetalTextureCacheCreateTextureFromImage(
-            kCFAllocatorDefault, textureCache, pixelBuffer, nil,
-            uvFmt, width / 2, uvHeight, 1, &uvCVTex
-        )
-
-        guard yStatus == kCVReturnSuccess, uvStatus == kCVReturnSuccess,
-              let yCVTex, let uvCVTex,
-              let yTex = CVMetalTextureGetTexture(yCVTex),
-              let uvTex = CVMetalTextureGetTexture(uvCVTex) else {
-            return nil
-        }
-        return (yTex, uvTex, [yCVTex, uvCVTex])
-    }
-
-    private func wrapSinglePlane(
-        pixelBuffer: CVPixelBuffer,
-        textureCache: CVMetalTextureCache,
-        mtlPixelFormat: MTLPixelFormat,
-        width: Int,
-        height: Int
-    ) -> (tex0: MTLTexture, tex1: MTLTexture?, retained: [CVMetalTexture])? {
-        var cvTex: CVMetalTexture?
-        let status = CVMetalTextureCacheCreateTextureFromImage(
-            kCFAllocatorDefault, textureCache, pixelBuffer, nil,
-            mtlPixelFormat, width, height, 0, &cvTex
-        )
-
-        guard status == kCVReturnSuccess,
-              let cvTex,
-              let tex = CVMetalTextureGetTexture(cvTex) else {
-            return nil
-        }
-        return (tex, nil, [cvTex])
-    }
-
-    public static func computeAspectScale(
-        videoWidth: Float,
-        videoHeight: Float,
-        viewWidth: Float,
-        viewHeight: Float,
-        mode: ScalingMode,
-        aspectOverride: AspectRatioOverride = .auto,
-        swapsAxes: Bool = false
-    ) -> SIMD2<Float> {
-        guard videoWidth > 0, videoHeight > 0, viewWidth > 0, viewHeight > 0 else {
-            return SIMD2<Float>(1, 1)
-        }
-        let baseAspect = aspectOverride.numericRatio ?? (videoWidth / videoHeight)
-        let videoAspect = swapsAxes ? (1.0 / baseAspect) : baseAspect
-        let viewAspect = viewWidth / viewHeight
-
-        switch mode {
-        case .fit:
-            if videoAspect > viewAspect {
-                return SIMD2<Float>(1.0, viewAspect / videoAspect)
-            } else {
-                return SIMD2<Float>(videoAspect / viewAspect, 1.0)
-            }
-        case .fill:
-            if videoAspect > viewAspect {
-                return SIMD2<Float>(videoAspect / viewAspect, 1.0)
-            } else {
-                return SIMD2<Float>(1.0, viewAspect / videoAspect)
-            }
-        case .integer:
-            var srcW = videoWidth
-            var srcH = videoHeight
-            if let ratio = aspectOverride.numericRatio, ratio > 0 {
-                srcW = (srcH * ratio).rounded()
-            }
-            if swapsAxes {
-                swap(&srcW, &srcH)
-            }
-            let factor = floor(min(viewWidth / max(srcW, 1), viewHeight / max(srcH, 1)))
-            if factor >= 1.0 {
-                return SIMD2<Float>((srcW * factor) / viewWidth, (srcH * factor) / viewHeight)
-            }
-            // Fall back cleanly to Fit when the window is smaller than 1x native resolution.
-            if videoAspect > viewAspect {
-                return SIMD2<Float>(1.0, viewAspect / videoAspect)
-            } else {
-                return SIMD2<Float>(videoAspect / viewAspect, 1.0)
-            }
-        }
     }
 }

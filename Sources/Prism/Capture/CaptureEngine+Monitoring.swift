@@ -14,6 +14,7 @@ extension CaptureEngine {
                 if let diag = self.renderer?.rendererDiagnostics() {
                     self.latencyTracker.updateRendererDiagnostics(
                         vsyncSkips: diag.vsyncSkips,
+                        renderSkips: diag.renderSkips,
                         pathLabel: diag.pathLabel
                     )
                 }

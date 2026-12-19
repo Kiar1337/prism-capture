@@ -140,7 +140,13 @@ struct LatencyHUDView: View {
                             value: vsyncTrimText(for: s),
                             valueColor: vsyncTrimColor(for: s)
                         )
-                        .help("Excess preview frames trimmed by the VSync anti-buildup guard to prevent display queue latency. Under 3% is normal clock-drift pacing; does not affect recording.")
+                        .help("Excess preview frames trimmed by the VSync anti-buildup guard to prevent display queue latency. Occasional trims occur from clock drift or background presentation delays; does not affect recording.")
+                        metricLabel(
+                            title: "Render Skips",
+                            value: "\(s.renderSkippedFrames)",
+                            valueColor: s.renderSkippedFrames > 0 ? .yellow : .white.opacity(0.82)
+                        )
+                        .help("Preview frames the renderer could not draw because the GPU was still busy with earlier frames or no display buffer was free. Does not affect recording.")
                         metricLabel(
                             title: "Frames",
                             value: "\(s.totalFrames)",

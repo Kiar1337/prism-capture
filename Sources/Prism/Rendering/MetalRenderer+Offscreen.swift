@@ -26,100 +26,95 @@ extension MetalRenderer {
     }
 
     public func resetRecordingTemporalState() {
-        recordingPath.lock.lock()
-        recordingPath.passState.hasPrevious = false
-        recordingPath.lock.unlock()
+        recordingPath.withLock { $0.passState.hasPrevious = false }
     }
 
     /// Renders a processed offscreen CGImage matching the active aspect override, color pipeline, and GPU filters/LUTs.
     public func renderSnapshotCGImage(pixelBuffer: CVPixelBuffer) -> CGImage? {
-        snapshotPath.lock.lock()
-        defer { snapshotPath.lock.unlock() }
+        snapshotPath.withLock { pathState in
+            let width = CVPixelBufferGetWidth(pixelBuffer)
+            let height = CVPixelBufferGetHeight(pixelBuffer)
+            let pixelFormat = CVPixelBufferGetPixelFormatType(pixelBuffer)
+            guard width >= 2, height >= 2,
+                  PixelFormatClassifier.zeroCopySupportedFormats.contains(pixelFormat) else {
+                return nil
+            }
 
-        let textureCache = snapshotPath.textureCache
-        let width = CVPixelBufferGetWidth(pixelBuffer)
-        let height = CVPixelBufferGetHeight(pixelBuffer)
-        let pixelFormat = CVPixelBufferGetPixelFormatType(pixelBuffer)
-        guard width >= 2, height >= 2,
-              PixelFormatClassifier.zeroCopySupportedFormats.contains(pixelFormat) else {
-            return nil
+            let config = captureFrameConfig()
+            var outHeight = height
+            var outWidth: Int
+            if let ratio = config.display.aspectRatioOverride.numericRatio, ratio > 0 {
+                outWidth = max(2, Int((Float(outHeight) * ratio).rounded()))
+            } else {
+                outWidth = width
+            }
+            if config.display.effects.isQuarterTurnRotated {
+                swap(&outWidth, &outHeight)
+            }
+
+            let resolvedColor = resolveColorPipeline(
+                pixelBuffer: pixelBuffer,
+                width: width,
+                height: height,
+                mode: config.display.colorSpaceMode
+            )
+            let useHDR = config.display.colorSpaceMode.isHDR || (config.display.colorSpaceMode == .auto && resolvedColor.isHDR)
+            let targetPixelFormat: MTLPixelFormat = useHDR ? .rgba16Float : .bgra8Unorm
+
+            // Upscale 2x (capped at 4K) when pixel-grid filters are active so CRT scanlines, aperture grilles,
+            // and LCD grids resolve crisply instead of aliasing at 1:1 native pixel centers.
+            let needsPixelGridHeadroom = config.display.effects.crtScanlinesEnabled
+                || config.display.effects.crtPhosphorEnabled
+                || config.display.effects.lcdGridEnabled
+            if needsPixelGridHeadroom && outWidth <= 1920 && outHeight <= 1080 {
+                outWidth *= 2
+                outHeight *= 2
+            }
+
+            guard let targetAllocation = ensureOffscreenTexture(
+                &pathState.snapshotTexture,
+                width: outWidth,
+                height: outHeight,
+                pixelFormat: targetPixelFormat,
+                storageMode: .shared
+            ) else {
+                return nil
+            }
+            let targetTexture = targetAllocation.texture
+
+            guard let commandBuffer = encodeFrame(
+                source: FrameSource(pixelBuffer),
+                target: FrameTarget(texture: targetTexture),
+                scale: SIMD2<Float>(1, 1),
+                timeSeconds: 0,
+                config: config,
+                resolvedColor: resolvedColor,
+                pathState: &pathState,
+                isPreviewPath: false,
+                options: FrameOptions(allowGhosting: false)
+            ) else {
+                return nil
+            }
+
+            commandBuffer.commit()
+            commandBuffer.waitUntilCompleted()
+            CVMetalTextureCacheFlush(pathState.textureCache, 0)
+
+            let csName: CFString = if useHDR {
+                CGColorSpace.extendedLinearDisplayP3
+            } else if config.display.colorSpaceMode == .displayP3 || resolvedColor.primaries == 1 {
+                CGColorSpace.displayP3
+            } else {
+                CGColorSpace.sRGB
+            }
+            let colorSpace = CGColorSpace(name: csName) ?? CGColorSpaceCreateDeviceRGB()
+
+            guard let ciImage = CIImage(mtlTexture: targetTexture, options: [.colorSpace: colorSpace])?
+                .oriented(.downMirrored) else {
+                return nil
+            }
+            return snapshotCIContext.createCGImage(ciImage, from: ciImage.extent)
         }
-
-        let config = captureFrameConfig()
-        var outHeight = height
-        var outWidth: Int
-        if let ratio = config.display.aspectRatioOverride.numericRatio, ratio > 0 {
-            outWidth = max(2, Int((Float(outHeight) * ratio).rounded()))
-        } else {
-            outWidth = width
-        }
-        if config.display.effects.isQuarterTurnRotated {
-            swap(&outWidth, &outHeight)
-        }
-
-        let resolvedColor = resolveColorPipeline(
-            pixelBuffer: pixelBuffer,
-            width: width,
-            height: height,
-            mode: config.display.colorSpaceMode,
-            updateObservedCache: false
-        )
-        let useHDR = config.display.colorSpaceMode.isHDR || (config.display.colorSpaceMode == .auto && resolvedColor.isHDR)
-        let targetPixelFormat: MTLPixelFormat = useHDR ? .rgba16Float : .bgra8Unorm
-
-        // Upscale 2x (capped at 4K) when pixel-grid filters are active so CRT scanlines, aperture grilles,
-        // and LCD grids resolve crisply instead of aliasing at 1:1 native pixel centers.
-        let needsPixelGridHeadroom = config.display.effects.crtScanlinesEnabled
-            || config.display.effects.crtPhosphorEnabled
-            || config.display.effects.lcdGridEnabled
-        if needsPixelGridHeadroom && outWidth <= 1920 && outHeight <= 1080 {
-            outWidth *= 2
-            outHeight *= 2
-        }
-
-        guard let targetAllocation = ensureOffscreenTexture(
-            &snapshotTexture,
-            width: outWidth,
-            height: outHeight,
-            pixelFormat: targetPixelFormat,
-            storageMode: .shared
-        ) else {
-            return nil
-        }
-        let targetTexture = targetAllocation.texture
-
-        guard let commandBuffer = encodeFrame(
-            source: FrameSource(pixelBuffer),
-            target: FrameTarget(texture: targetTexture),
-            scale: SIMD2<Float>(1, 1),
-            timeSeconds: 0,
-            config: config,
-            resolvedColor: resolvedColor,
-            textureCache: textureCache,
-            path: snapshotPath,
-            options: FrameOptions(allowGhosting: false)
-        ) else {
-            return nil
-        }
-
-        commandBuffer.commit()
-        commandBuffer.waitUntilCompleted()
-        CVMetalTextureCacheFlush(textureCache, 0)
-
-        let csName: CFString = if useHDR {
-            CGColorSpace.extendedLinearDisplayP3
-        } else if config.display.colorSpaceMode == .displayP3 || resolvedColor.primaries == 1 {
-            CGColorSpace.displayP3
-        } else {
-            CGColorSpace.sRGB
-        }
-        let colorSpace = CGColorSpace(name: csName) ?? CGColorSpaceCreateDeviceRGB()
-
-        guard let ciImage = CIImage(mtlTexture: targetTexture, options: [.colorSpace: colorSpace])?
-            .oriented(.downMirrored) else {
-            return nil
-        }
-        return snapshotCIContext.createCGImage(ciImage, from: ciImage.extent)
     }
 
     /// Describes the colour of a processed recording frame so the encoder doesn't have to guess:
@@ -172,112 +167,110 @@ extension MetalRenderer {
         presentationTime: CMTime = .invalid,
         completion: @escaping @Sendable (Bool) -> Void
     ) -> Bool {
-        recordingPath.lock.lock()
-        defer { recordingPath.lock.unlock() }
+        recordingPath.withLock { pathState in
+            let textureCache = pathState.textureCache
+            let srcWidth = CVPixelBufferGetWidth(source)
+            let srcHeight = CVPixelBufferGetHeight(source)
+            let srcFormat = CVPixelBufferGetPixelFormatType(source)
+            let dstWidth = CVPixelBufferGetWidth(destination)
+            let dstHeight = CVPixelBufferGetHeight(destination)
+            let dstFormat = CVPixelBufferGetPixelFormatType(destination)
 
-        let textureCache = recordingPath.textureCache
-        let srcWidth = CVPixelBufferGetWidth(source)
-        let srcHeight = CVPixelBufferGetHeight(source)
-        let srcFormat = CVPixelBufferGetPixelFormatType(source)
-        let dstWidth = CVPixelBufferGetWidth(destination)
-        let dstHeight = CVPixelBufferGetHeight(destination)
-        let dstFormat = CVPixelBufferGetPixelFormatType(destination)
+            guard srcWidth >= 2, srcHeight >= 2, dstWidth >= 2, dstHeight >= 2,
+                  PixelFormatClassifier.zeroCopySupportedFormats.contains(srcFormat) else {
+                return false
+            }
 
-        guard srcWidth >= 2, srcHeight >= 2, dstWidth >= 2, dstHeight >= 2,
-              PixelFormatClassifier.zeroCopySupportedFormats.contains(srcFormat) else {
-            return false
-        }
+            let dstMTLPixelFormat: MTLPixelFormat
+            switch dstFormat {
+            case kCVPixelFormatType_32BGRA:
+                dstMTLPixelFormat = .bgra8Unorm
+            case kCVPixelFormatType_64RGBAHalf:
+                dstMTLPixelFormat = .rgba16Float
+            default:
+                return false
+            }
 
-        let dstMTLPixelFormat: MTLPixelFormat
-        switch dstFormat {
-        case kCVPixelFormatType_32BGRA:
-            dstMTLPixelFormat = .bgra8Unorm
-        case kCVPixelFormatType_64RGBAHalf:
-            dstMTLPixelFormat = .rgba16Float
-        default:
-            return false
-        }
+            var dstCVTex: CVMetalTexture?
+            let status = CVMetalTextureCacheCreateTextureFromImage(
+                kCFAllocatorDefault,
+                textureCache,
+                destination,
+                nil,
+                dstMTLPixelFormat,
+                dstWidth,
+                dstHeight,
+                0,
+                &dstCVTex
+            )
+            guard status == kCVReturnSuccess,
+                  let dstCVTex,
+                  let dstTexture = CVMetalTextureGetTexture(dstCVTex) else {
+                return false
+            }
 
-        var dstCVTex: CVMetalTexture?
-        let status = CVMetalTextureCacheCreateTextureFromImage(
-            kCFAllocatorDefault,
-            textureCache,
-            destination,
-            nil,
-            dstMTLPixelFormat,
-            dstWidth,
-            dstHeight,
-            0,
-            &dstCVTex
-        )
-        guard status == kCVReturnSuccess,
-              let dstCVTex,
-              let dstTexture = CVMetalTextureGetTexture(dstCVTex) else {
-            return false
-        }
+            let config = captureFrameConfig()
 
-        let config = captureFrameConfig()
-
-        let resolvedColor = resolveColorPipeline(
-            pixelBuffer: source,
-            width: srcWidth,
-            height: srcHeight,
-            mode: config.display.colorSpaceMode,
-            updateObservedCache: false
-        )
-
-        let baseTargetAspect = config.display.aspectRatioOverride.numericRatio ?? (Float(srcWidth) / Float(srcHeight))
-        let targetAspect = config.display.effects.isQuarterTurnRotated ? (1.0 / baseTargetAspect) : baseTargetAspect
-        let canvasAspect = Float(dstWidth) / Float(dstHeight)
-        let recordingScale: SIMD2<Float> = abs(targetAspect - canvasAspect) < 0.01
-            ? SIMD2<Float>(1, 1)
-            : Self.computeAspectScale(
-                videoWidth: Float(srcWidth),
-                videoHeight: Float(srcHeight),
-                viewWidth: Float(dstWidth),
-                viewHeight: Float(dstHeight),
-                mode: .fit,
-                aspectOverride: config.display.aspectRatioOverride,
-                swapsAxes: config.display.effects.isQuarterTurnRotated
+            let resolvedColor = resolveColorPipeline(
+                pixelBuffer: source,
+                width: srcWidth,
+                height: srcHeight,
+                mode: config.display.colorSpaceMode
             )
 
-        let timeSec: Float
-        if presentationTime.isValid, presentationTime.isNumeric {
-            let s = CMTimeGetSeconds(presentationTime)
-            timeSec = (s.isFinite && s > 0) ? Float(s.truncatingRemainder(dividingBy: 3600)) : 0
-        } else {
-            timeSec = 0
-        }
+            let baseTargetAspect = config.display.aspectRatioOverride.numericRatio ?? (Float(srcWidth) / Float(srcHeight))
+            let targetAspect = config.display.effects.isQuarterTurnRotated ? (1.0 / baseTargetAspect) : baseTargetAspect
+            let canvasAspect = Float(dstWidth) / Float(dstHeight)
+            let recordingScale: SIMD2<Float> = abs(targetAspect - canvasAspect) < 0.01
+                ? SIMD2<Float>(1, 1)
+                : Self.computeAspectScale(
+                    videoWidth: Float(srcWidth),
+                    videoHeight: Float(srcHeight),
+                    viewWidth: Float(dstWidth),
+                    viewHeight: Float(dstHeight),
+                    mode: .fit,
+                    aspectOverride: config.display.aspectRatioOverride,
+                    swapsAxes: config.display.effects.isQuarterTurnRotated
+                )
 
-        guard let commandBuffer = encodeFrame(
-            source: FrameSource(source),
-            target: FrameTarget(texture: dstTexture),
-            scale: recordingScale,
-            timeSeconds: timeSec,
-            config: config,
-            resolvedColor: resolvedColor,
-            textureCache: textureCache,
-            path: recordingPath,
-            options: FrameOptions(
-                allowGhosting: true,
-                encodePQForRecording: dstFormat == kCVPixelFormatType_64RGBAHalf
-            )
-        ) else {
-            return false
-        }
+            let timeSec: Float
+            if presentationTime.isValid, presentationTime.isNumeric {
+                let s = CMTimeGetSeconds(presentationTime)
+                timeSec = (s.isFinite && s > 0) ? Float(s.truncatingRemainder(dividingBy: 3600)) : 0
+            } else {
+                timeSec = 0
+            }
 
-        let isHDRBuffer = (dstFormat == kCVPixelFormatType_64RGBAHalf)
-        let isDisplayP3Buffer = !isHDRBuffer && (config.display.colorSpaceMode == .displayP3 || resolvedColor.primaries == 1)
-        Self.tagProcessedRecordingBuffer(destination, isHDR: isHDRBuffer, isDisplayP3: isDisplayP3Buffer)
+            guard let commandBuffer = encodeFrame(
+                source: FrameSource(source),
+                target: FrameTarget(texture: dstTexture),
+                scale: recordingScale,
+                timeSeconds: timeSec,
+                config: config,
+                resolvedColor: resolvedColor,
+                pathState: &pathState,
+                isPreviewPath: false,
+                options: FrameOptions(
+                    allowGhosting: true,
+                    encodePQForRecording: dstFormat == kCVPixelFormatType_64RGBAHalf
+                )
+            ) else {
+                return false
+            }
 
-        nonisolated(unsafe) let pinnedDst = destination
-        nonisolated(unsafe) let pinnedDstTex = dstCVTex
-        commandBuffer.addCompletedHandler { buffer in
-            _ = (pinnedDst, pinnedDstTex)
-            completion(buffer.status == .completed)
+            let isHDRBuffer = (dstFormat == kCVPixelFormatType_64RGBAHalf)
+            let isDisplayP3Buffer = !isHDRBuffer && (config.display.colorSpaceMode == .displayP3 || resolvedColor.primaries == 1)
+            Self.tagProcessedRecordingBuffer(destination, isHDR: isHDRBuffer, isDisplayP3: isDisplayP3Buffer)
+
+            let boxedDst = UncheckedSendableBox(destination)
+            let boxedTex = UncheckedSendableBox(dstCVTex)
+            commandBuffer.addCompletedHandler { buffer in
+                _ = (boxedDst.value, boxedTex.value)
+                completion(buffer.status == .completed)
+            }
+            commandBuffer.commit()
+            CVMetalTextureCacheFlush(textureCache, 0)
+            return true
         }
-        commandBuffer.commit()
-        CVMetalTextureCacheFlush(textureCache, 0)
-        return true
     }
 }

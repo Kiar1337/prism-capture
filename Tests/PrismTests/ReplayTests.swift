@@ -10,6 +10,7 @@ import UniformTypeIdentifiers
 extension PrismTests {
     @Test("ReplayBufferManager selects recent segments, deduplicates URLs, and saves valid MP4 replays")
     func replayBufferSegmentSelectionAndExport() async throws {
+        try await VideoEncoderTestLock.shared.withExclusiveAccess {
         // Pure segment selection
         #expect(ReplayBufferManager.selectRecentSegments(durations: [5, 5, 5, 5, 5, 5, 5], targetDurationSeconds: 15) == 4..<7)
         #expect(ReplayBufferManager.selectRecentSegments(durations: [5, 5, 2], targetDurationSeconds: 15) == 0..<3)
@@ -84,10 +85,12 @@ extension PrismTests {
             manager.stop { cont.resume() }
         }
         #expect(manager.isArmed == false)
+        }
     }
 
     @Test("Instant Replay audio is one continuous track with no glitch at segment joins")
     func replayAudioHasNoTicksAtSegmentJoins() async throws {
+        try await VideoEncoderTestLock.shared.withExclusiveAccess {
         let tempDir = FileManager.default.temporaryDirectory
             .appendingPathComponent("PrismReplayAudioTest-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
@@ -227,10 +230,12 @@ extension PrismTests {
             }
         }
         #expect(maxJump < 0.1, "largest sample-to-sample jump \(maxJump) suggests a glitch at a segment join")
+        }
     }
 
     @Test("Battle: ReplayBufferManager survives rapid start/stop/save storms without deadlocking or leaking stale segments")
     func battleReplayBufferStartStopSaveStorm() async throws {
+        try await VideoEncoderTestLock.shared.withExclusiveAccess {
         let replay = ReplayBufferManager(segmentDurationSeconds: 1.0)
         let outDir = FileManager.default.temporaryDirectory
             .appendingPathComponent("prism-replay-storm-\(UUID().uuidString)", isDirectory: true)
@@ -267,6 +272,7 @@ extension PrismTests {
             replay.whenIdle { cont.resume() }
         }
         #expect(!replay.hasActiveExport)
+        }
     }
 
     @Test("Replay stale directory sweep removes dead old sessions and preserves live or recent ones")
@@ -349,6 +355,7 @@ extension PrismTests {
 
     @Test("ReplayBufferManager renders processed GPU frames when includeEffectsInRecordings is enabled")
     func replayBufferProcessedFramesEndToEnd() async throws {
+        try await VideoEncoderTestLock.shared.withExclusiveAccess {
         let renderer = try #require(MetalRenderer())
         var effects = EffectSettings()
         effects.monochromeEnabled = true
@@ -361,6 +368,8 @@ extension PrismTests {
         config.includeEffectsInRecordings = true
         manager.start(width: 160, height: 120, hasAudio: false, durationSeconds: 15, config: config)
         #expect(manager.usesProcessedVideoFrames)
+        // Allow the pre-warmed initial segment to finish starting under parallel test load.
+        try await Task.sleep(for: .milliseconds(150))
 
         let attrs: [String: Any] = [
             kCVPixelBufferIOSurfacePropertiesKey as String: [:],
@@ -414,6 +423,7 @@ extension PrismTests {
 
         await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
             manager.stop { cont.resume() }
+        }
         }
     }
 
@@ -496,5 +506,349 @@ extension PrismTests {
         )
         #expect(issue == nil)
         #expect(FileManager.default.fileExists(atPath: outURL.path))
+    }
+
+    @Test("ReplayBufferManager drains in-flight GPU frames across joins without writer-mismatch drops and tracks drop counts")
+    func replayProcessedDrainsAcrossJoinsAndTracksDrops() async throws {
+        try await VideoEncoderTestLock.shared.withExclusiveAccess {
+        let renderer = try #require(MetalRenderer())
+        var effects = EffectSettings()
+        effects.crtPhosphorEnabled = true
+        renderer.setEffectSettings(effects)
+
+        let width = 320
+        let height = 180
+        let poolCount = 8
+        var pool: [CVPixelBuffer] = []
+        let attrs: [String: Any] = [
+            kCVPixelBufferWidthKey as String: width,
+            kCVPixelBufferHeightKey as String: height,
+            kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
+            kCVPixelBufferIOSurfacePropertiesKey as String: [:],
+            kCVPixelBufferMetalCompatibilityKey as String: true
+        ]
+        for _ in 0..<poolCount {
+            var pb: CVPixelBuffer?
+            #expect(CVPixelBufferCreate(kCFAllocatorDefault, width, height, kCVPixelFormatType_32BGRA, attrs as CFDictionary, &pb) == kCVReturnSuccess)
+            if let pb { pool.append(pb) }
+        }
+        #expect(pool.count == poolCount)
+
+        func makeSample(index: Int, ptsValue: CMTimeValue) -> CMSampleBuffer? {
+            let pb = pool[index % poolCount]
+            var formatDesc: CMVideoFormatDescription?
+            CMVideoFormatDescriptionCreateForImageBuffer(allocator: kCFAllocatorDefault, imageBuffer: pb, formatDescriptionOut: &formatDesc)
+            guard let desc = formatDesc else { return nil }
+            var timing = CMSampleTimingInfo(
+                duration: CMTime(value: 1, timescale: 60),
+                presentationTimeStamp: CMTime(value: ptsValue, timescale: 60),
+                decodeTimeStamp: .invalid
+            )
+            var sb: CMSampleBuffer?
+            CMSampleBufferCreateReadyWithImageBuffer(
+                allocator: kCFAllocatorDefault,
+                imageBuffer: pb,
+                formatDescription: desc,
+                sampleTiming: &timing,
+                sampleBufferOut: &sb
+            )
+            return sb
+        }
+
+        let manager = ReplayBufferManager(segmentDurationSeconds: 1.0)
+        var config = RecordingConfig()
+        config.codec = .hevc
+        config.includeAudio = false
+        config.includeEffectsInRecordings = true
+        manager.start(width: width, height: height, hasAudio: false, durationSeconds: 15, config: config)
+
+        // Wait briefly for the pre-warmed initial segment and any parallel RenderTests burst to finish
+        // before starting the 60 fps wall-clock loop.
+        try await Task.sleep(for: .milliseconds(400))
+
+        // Feed ~2.2 s @ 60 fps (132 frames) across 2 segment joins.
+        // Clamp inter-frame wall spacing to >= 15 ms so macOS Task.sleep timer overshoot never
+        // bursts 3 frames in <1 ms and artificially trips maxPendingProcessedFrames = 2.
+        let totalFrames = 132
+        let frameIntervalNs: UInt64 = 16_666_667
+        let startClock = ContinuousClock.now
+        var lastSent: ContinuousClock.Instant?
+        for i in 0..<totalFrames {
+            let nominal = startClock + .nanoseconds(Int64(UInt64(i) * frameIntervalNs))
+            let target = lastSent.map { max(nominal, $0 + .milliseconds(15)) } ?? nominal
+            let now = ContinuousClock.now
+            if target > now {
+                try await Task.sleep(for: target - now)
+            }
+            lastSent = ContinuousClock.now
+            if let sb = makeSample(index: i, ptsValue: CMTimeValue(i)) {
+                manager.appendProcessedVideoFrame(sampleBuffer: sb, renderer: renderer)
+            }
+        }
+
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("PrismReplayDrainTest-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let savedURL: URL = try await withCheckedThrowingContinuation { cont in
+            manager.saveReplay(to: tempDir) { result in
+                cont.resume(with: result)
+            }
+        }
+
+        let isCI = ProcessInfo.processInfo.environment["CI"] != nil
+        let drops = manager.dropCounts
+        #expect(drops.writerMismatch == 0, "unexpected writerMismatch drops; drops=\(drops)")
+        #expect(drops.nonMonotonicPTS == 0, "unexpected nonMonotonicPTS drops; drops=\(drops)")
+        #expect(drops.gpuFailed == 0, "unexpected gpuFailed drops; drops=\(drops)")
+        #expect(drops.sparePreparing == 0, "unexpected sparePreparing drops; drops=\(drops)")
+        #expect(drops.sinkNotReady == 0, "unexpected sinkNotReady drops; drops=\(drops)")
+        if isCI {
+            #expect(drops.encoderBackpressure <= 4, "excessive encoderBackpressure drops on CI; drops=\(drops)")
+        } else {
+            #expect(drops.encoderBackpressure == 0, "unexpected encoderBackpressure drops; drops=\(drops)")
+            #expect(drops.backlogCap <= 4, "excessive backlogCap drops (possible throughput regression); drops=\(drops)")
+        }
+
+        let asset = AVURLAsset(url: savedURL)
+        let vTrack = try #require(try await asset.loadTracks(withMediaType: .video).first)
+        let reader = try AVAssetReader(asset: asset)
+        let output = AVAssetReaderTrackOutput(track: vTrack, outputSettings: nil)
+        reader.add(output)
+        #expect(reader.startReading())
+
+        var ptsList: [Double] = []
+        while let sb = output.copyNextSampleBuffer() {
+            let t = CMTimeGetSeconds(CMSampleBufferGetPresentationTimeStamp(sb))
+            if t.isFinite { ptsList.append(t) }
+        }
+        let minExpectedFrames = isCI
+            ? 120 - drops.backlogCap - drops.encoderBackpressure
+            : 120 - drops.backlogCap
+        #expect(ptsList.count >= minExpectedFrames, "expected >= \(minExpectedFrames) frames, got \(ptsList.count); drops=\(drops)")
+        if isCI {
+            for idx in 1..<ptsList.count {
+                let dt = ptsList[idx] - ptsList[idx - 1]
+                #expect(
+                    dt < 0.060,
+                    "gap \(String(format: "%.1f", dt * 1000))ms at frame \(idx) (t=\(String(format: "%.3f", ptsList[idx - 1]))s); drops=\(drops)"
+                )
+            }
+        } else {
+            let gaps = Self.accountedMissingFrames(in: ptsList, fps: 60.0)
+            #expect(
+                gaps.missingFrames <= drops.backlogCap,
+                "unaccounted frame gaps: missing=\(gaps.missingFrames) frames (maxGap=\(String(format: "%.1f", gaps.maxGapMs))ms at t=\(String(format: "%.3f", gaps.worstTime))s) exceeds backlogCap=\(drops.backlogCap); drops=\(drops)"
+            )
+        }
+
+        // Verify nonMonotonicPTS telemetry increments on duplicate PTS and resets on start().
+        if let dup = makeSample(index: 0, ptsValue: 0) {
+            manager.appendProcessedVideoFrame(sampleBuffer: dup, renderer: renderer)
+            manager.appendProcessedVideoFrame(sampleBuffer: dup, renderer: renderer)
+        }
+        try await Task.sleep(for: .milliseconds(80))
+        #expect(manager.dropCounts.nonMonotonicPTS >= 1)
+
+        manager.start(width: width, height: height, hasAudio: false, durationSeconds: 15, config: config)
+        #expect(manager.dropCounts == ReplayBufferManager.DropCounts())
+
+        await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+            manager.stop { cont.resume() }
+        }
+        }
+    }
+
+    @Test("ReplayBufferManager saveReplay immediately after a segment join waits for earlier finishing segments")
+    func replaySaveImmediatelyAfterJoinIncludesAllSegments() async throws {
+        try await VideoEncoderTestLock.shared.withExclusiveAccess {
+        let isCI = ProcessInfo.processInfo.environment["CI"] != nil
+        let renderer = try #require(MetalRenderer())
+        renderer.setEffectSettings(EffectSettings())
+
+        let width = 320
+        let height = 180
+        let poolCount = 8
+        var pool: [CVPixelBuffer] = []
+        let attrs: [String: Any] = [
+            kCVPixelBufferWidthKey as String: width,
+            kCVPixelBufferHeightKey as String: height,
+            kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
+            kCVPixelBufferIOSurfacePropertiesKey as String: [:],
+            kCVPixelBufferMetalCompatibilityKey as String: true
+        ]
+        for _ in 0..<poolCount {
+            var pb: CVPixelBuffer?
+            #expect(CVPixelBufferCreate(kCFAllocatorDefault, width, height, kCVPixelFormatType_32BGRA, attrs as CFDictionary, &pb) == kCVReturnSuccess)
+            if let pb { pool.append(pb) }
+        }
+        #expect(pool.count == poolCount)
+
+        func makeSample(index: Int, ptsValue: CMTimeValue) -> CMSampleBuffer? {
+            let pb = pool[index % poolCount]
+            var formatDesc: CMVideoFormatDescription?
+            CMVideoFormatDescriptionCreateForImageBuffer(allocator: kCFAllocatorDefault, imageBuffer: pb, formatDescriptionOut: &formatDesc)
+            guard let desc = formatDesc else { return nil }
+            var timing = CMSampleTimingInfo(
+                duration: CMTime(value: 1, timescale: 60),
+                presentationTimeStamp: CMTime(value: ptsValue, timescale: 60),
+                decodeTimeStamp: .invalid
+            )
+            var sb: CMSampleBuffer?
+            CMSampleBufferCreateReadyWithImageBuffer(
+                allocator: kCFAllocatorDefault,
+                imageBuffer: pb,
+                formatDescription: desc,
+                sampleTiming: &timing,
+                sampleBufferOut: &sb
+            )
+            return sb
+        }
+
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("PrismReplayJoinSave-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let manager = ReplayBufferManager(segmentDurationSeconds: 1.0)
+        var config = RecordingConfig()
+        config.codec = .hevc
+        config.includeAudio = false
+        config.includeEffectsInRecordings = true
+
+        // 5 iterations with a forced 0.5 s delay on regular-join segment finishes (longer than the
+        // 0.15 s audio settle + save-segment finish, shorter than the 1.0 s barrier timeout).
+        // Feed 68 frames @ 60 fps (1.133 s) so segment 1 (1.0 s) is still finishing when saveReplay
+        // runs and segment 2 (~0.13 s) finishes immediately.
+        manager.testFinishDelaySeconds = 0.5
+        let iterations = 5
+        let framesPerIteration = 68
+        let frameIntervalNs: UInt64 = 16_666_667
+
+        for iter in 0..<iterations {
+            manager.start(width: width, height: height, hasAudio: false, durationSeconds: 15, config: config)
+            try await Task.sleep(for: .milliseconds(iter == 0 ? 400 : 200))
+
+            let startClock = ContinuousClock.now
+            var lastSent: ContinuousClock.Instant?
+            for i in 0..<framesPerIteration {
+                let nominal = startClock + .nanoseconds(Int64(UInt64(i) * frameIntervalNs))
+                let target = lastSent.map { max(nominal, $0 + .milliseconds(15)) } ?? nominal
+                let now = ContinuousClock.now
+                if target > now {
+                    try await Task.sleep(for: target - now)
+                }
+                lastSent = ContinuousClock.now
+                if let sb = makeSample(index: i, ptsValue: CMTimeValue(i)) {
+                    manager.appendProcessedVideoFrame(sampleBuffer: sb, renderer: renderer)
+                }
+            }
+
+            let savedURL: URL = try await withCheckedThrowingContinuation { cont in
+                manager.saveReplay(to: tempDir) { result in
+                    cont.resume(with: result)
+                }
+            }
+
+            let asset = AVURLAsset(url: savedURL)
+            let duration = CMTimeGetSeconds(try await asset.load(.duration))
+            #expect(duration >= 0.95)
+
+            let vTrack = try #require(try await asset.loadTracks(withMediaType: .video).first)
+            let reader = try AVAssetReader(asset: asset)
+            let output = AVAssetReaderTrackOutput(track: vTrack, outputSettings: nil)
+            reader.add(output)
+            #expect(reader.startReading())
+
+            var ptsList: [Double] = []
+            while let sb = output.copyNextSampleBuffer() {
+                let t = CMTimeGetSeconds(CMSampleBufferGetPresentationTimeStamp(sb))
+                if t.isFinite { ptsList.append(t) }
+            }
+            let drops = manager.dropCounts
+            #expect(drops.writerMismatch == 0, "unexpected writerMismatch drops; drops=\(drops)")
+            #expect(drops.nonMonotonicPTS == 0, "unexpected nonMonotonicPTS drops; drops=\(drops)")
+            #expect(drops.gpuFailed == 0, "unexpected gpuFailed drops; drops=\(drops)")
+            #expect(drops.sparePreparing == 0, "unexpected sparePreparing drops; drops=\(drops)")
+            #expect(drops.sinkNotReady == 0, "unexpected sinkNotReady drops; drops=\(drops)")
+            if isCI {
+                #expect(drops.encoderBackpressure <= 4, "excessive encoderBackpressure drops on CI; drops=\(drops)")
+            } else {
+                #expect(drops.encoderBackpressure == 0, "unexpected encoderBackpressure drops; drops=\(drops)")
+                #expect(drops.backlogCap <= 4, "excessive backlogCap drops (possible throughput regression); drops=\(drops)")
+            }
+            let minExpectedFrames = isCI
+                ? 60 - drops.backlogCap - drops.encoderBackpressure
+                : 60 - drops.backlogCap
+            #expect(ptsList.count >= minExpectedFrames, "expected >= \(minExpectedFrames) frames, got \(ptsList.count); drops=\(drops)")
+            if !isCI {
+                let gaps = Self.accountedMissingFrames(in: ptsList, fps: 60.0)
+                #expect(
+                    gaps.missingFrames <= drops.backlogCap,
+                    "unaccounted frame gaps: missing=\(gaps.missingFrames) frames (maxGap=\(String(format: "%.1f", gaps.maxGapMs))ms at t=\(String(format: "%.3f", gaps.worstTime))s) exceeds backlogCap=\(drops.backlogCap); drops=\(drops)"
+                )
+            }
+
+            await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+                manager.stop { cont.resume() }
+            }
+        }
+
+        // Timeout case: delay > 1.0 s save barrier timeout. Save must still complete without
+        // hanging, exporting the segment already on disk, and whenIdle must resolve cleanly.
+        manager.testFinishDelaySeconds = 1.4
+        manager.start(width: width, height: height, hasAudio: false, durationSeconds: 15, config: config)
+        try await Task.sleep(for: .milliseconds(120))
+
+        let timeoutFrames = 75 // 1.25 s: segment 1 (1.0 s, delayed 1.4 s) + segment 2 (0.25 s, immediate)
+        let timeoutClock = ContinuousClock.now
+        for i in 0..<timeoutFrames {
+            let target = timeoutClock + .nanoseconds(Int64(UInt64(i) * frameIntervalNs))
+            let now = ContinuousClock.now
+            if target > now {
+                try await Task.sleep(for: target - now)
+            }
+            if let sb = makeSample(index: i, ptsValue: CMTimeValue(i)) {
+                manager.appendProcessedVideoFrame(sampleBuffer: sb, renderer: renderer)
+            }
+        }
+
+        let timedOutURL: URL = try await withCheckedThrowingContinuation { cont in
+            manager.saveReplay(to: tempDir) { result in
+                cont.resume(with: result)
+            }
+        }
+        #expect(FileManager.default.fileExists(atPath: timedOutURL.path))
+        let timedOutDuration = CMTimeGetSeconds(try await AVURLAsset(url: timedOutURL).load(.duration))
+        #expect(timedOutDuration >= 0.10)
+
+        await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+            manager.stop { cont.resume() }
+        }
+        await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+            manager.whenIdle { cont.resume() }
+        }
+        }
+    }
+
+    private static func accountedMissingFrames(
+        in ptsList: [Double],
+        fps: Double
+    ) -> (missingFrames: Int, maxGapMs: Double, worstTime: Double) {
+        var missingFrames = 0
+        var maxGapMs = 0.0
+        var worstTime = 0.0
+        for idx in 1..<ptsList.count {
+            let dt = ptsList[idx] - ptsList[idx - 1]
+            let missing = max(0, Int((dt * fps).rounded()) - 1)
+            missingFrames += missing
+            let gapMs = dt * 1000.0
+            if gapMs > maxGapMs {
+                maxGapMs = gapMs
+                worstTime = ptsList[idx - 1]
+            }
+        }
+        return (missingFrames, maxGapMs, worstTime)
     }
 }

@@ -17,13 +17,16 @@ extension MetalRenderer {
                 span.y > 1e-6 ? 1.0 / span.y : 1.0,
                 span.z > 1e-6 ? 1.0 / span.z : 1.0
             )
-            configLock.lock()
-            self.customLUTTexture = texture
-            self.customLUTSize = Float(parsed.size)
-            self.customLUTDomainMin = parsed.domainMin
-            self.customLUTDomainInvRange = invRange
-            self.display.effects.customCubeEnabled = true
-            configLock.unlock()
+            let boxedTexture = UncheckedSendableBox(texture)
+            let lutSize = Float(parsed.size)
+            let domainMin = parsed.domainMin
+            configState.withLock { state in
+                state.customLUTTexture = boxedTexture
+                state.customLUTSize = lutSize
+                state.customLUTDomainMin = domainMin
+                state.customLUTDomainInvRange = invRange
+                state.display.effects.customCubeEnabled = true
+            }
         } catch {
             PrismLog.render.error(
                 "Custom .cube LUT load failed: error=\(error.localizedDescription, privacy: .private) path=\(url.path, privacy: .private)"
@@ -33,13 +36,13 @@ extension MetalRenderer {
     }
 
     public func clearCubeLUT() {
-        configLock.lock()
-        self.customLUTTexture = nil
-        self.customLUTSize = 0
-        self.customLUTDomainMin = SIMD3<Float>(0, 0, 0)
-        self.customLUTDomainInvRange = SIMD3<Float>(1, 1, 1)
-        self.display.effects.customCubeEnabled = false
-        configLock.unlock()
+        configState.withLock { state in
+            state.customLUTTexture = nil
+            state.customLUTSize = 0
+            state.customLUTDomainMin = SIMD3<Float>(0, 0, 0)
+            state.customLUTDomainInvRange = SIMD3<Float>(1, 1, 1)
+            state.display.effects.customCubeEnabled = false
+        }
     }
 
     public func loadCustomMetalShader(url: URL) throws {
@@ -71,11 +74,13 @@ extension MetalRenderer {
             desc.colorAttachments[0].pixelFormat = .bgra8Unorm
             let offscreenPipeline = try device.makeRenderPipelineState(descriptor: desc)
 
-            configLock.lock()
-            self.customEffectPipeline = pipeline
-            self.customEffectOffscreenPipeline = offscreenPipeline
-            self.display.effects.customMetalEnabled = true
-            configLock.unlock()
+            let boxedPipeline = UncheckedSendableBox(pipeline)
+            let boxedOffscreen = UncheckedSendableBox(offscreenPipeline)
+            configState.withLock { state in
+                state.customEffectPipeline = boxedPipeline
+                state.customEffectOffscreenPipeline = boxedOffscreen
+                state.display.effects.customMetalEnabled = true
+            }
         } catch {
             PrismLog.render.error(
                 "Custom .metal shader load failed: error=\(error.localizedDescription, privacy: .private) path=\(url.path, privacy: .private)"
@@ -85,10 +90,10 @@ extension MetalRenderer {
     }
 
     public func clearCustomMetalShader() {
-        configLock.lock()
-        self.customEffectPipeline = nil
-        self.customEffectOffscreenPipeline = nil
-        self.display.effects.customMetalEnabled = false
-        configLock.unlock()
+        configState.withLock { state in
+            state.customEffectPipeline = nil
+            state.customEffectOffscreenPipeline = nil
+            state.display.effects.customMetalEnabled = false
+        }
     }
 }

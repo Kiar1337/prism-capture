@@ -15,6 +15,8 @@ public struct LatencySnapshot: Sendable, Equatable {
     public var droppedFrames: Int = 0
     public var mailboxSupersededFrames: Int = 0
     public var vsyncSkippedFrames: Int = 0
+    /// Preview frames the renderer gave up on (GPU still busy with 2 frames, or no drawable).
+    public var renderSkippedFrames: Int = 0
     public var totalFrames: Int = 0
     public var activeResolution: String = "—"
     public var activePixelFormat: String = "—"
@@ -39,6 +41,7 @@ public struct LatencySnapshot: Sendable, Equatable {
         droppedFrames: Int = 0,
         mailboxSupersededFrames: Int = 0,
         vsyncSkippedFrames: Int = 0,
+        renderSkippedFrames: Int = 0,
         totalFrames: Int = 0,
         activeResolution: String = "—",
         activePixelFormat: String = "—",
@@ -56,6 +59,7 @@ public struct LatencySnapshot: Sendable, Equatable {
         self.droppedFrames = droppedFrames
         self.mailboxSupersededFrames = mailboxSupersededFrames
         self.vsyncSkippedFrames = vsyncSkippedFrames
+        self.renderSkippedFrames = renderSkippedFrames
         self.totalFrames = totalFrames
         self.activeResolution = activeResolution
         self.activePixelFormat = activePixelFormat
@@ -80,6 +84,7 @@ public final class LatencyTracker: Sendable {
         var droppedFrames: Int = 0
         var mailboxSupersededFrames: Int = 0
         var vsyncSkippedFrames: Int = 0
+        var renderSkippedFrames: Int = 0
         var totalFrames: Int = 0
         var lastWidth: Int = 0
         var lastHeight: Int = 0
@@ -208,9 +213,10 @@ public final class LatencyTracker: Sendable {
         }
     }
 
-    public func updateRendererDiagnostics(vsyncSkips: Int, pathLabel: String) {
+    public func updateRendererDiagnostics(vsyncSkips: Int, renderSkips: Int, pathLabel: String) {
         lock.withLock { state in
             state.vsyncSkippedFrames = vsyncSkips
+            state.renderSkippedFrames = renderSkips
             state.renderPathLabel = pathLabel
         }
     }
@@ -243,6 +249,7 @@ public final class LatencyTracker: Sendable {
                 droppedFrames: state.droppedFrames,
                 mailboxSupersededFrames: state.mailboxSupersededFrames,
                 vsyncSkippedFrames: state.vsyncSkippedFrames,
+                renderSkippedFrames: state.renderSkippedFrames,
                 totalFrames: state.totalFrames,
                 activeResolution: state.resolution,
                 activePixelFormat: state.pixelFormat,

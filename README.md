@@ -16,7 +16,7 @@ Zero third-party dependencies — Apple system frameworks only.
 - **Scaling & Signal Controls:** Fit, Fill, and Integer scaling; Bicubic (Catmull-Rom), Smooth, Pixel, and Apple MetalFX (up to 2×) filters; zero-delay Blend/Bob deinterlacing; Anamorphic 4:3 → 16:9 with automatic black-bar Overscan Trim; optional VSync and Automatic Latency Compensator.
 - **Composable GPU Effects:** Linear-light CRT Scanlines & Phosphor optics, LCD Grid, LCD Ghosting (+1 frame), Monochrome, Vivid, Picture adjustments, 90° TATE Rotation/Flip, `.cube` 3D LUTs, and custom `.metal` shaders.
 - **Low-Latency Audio Routing:** Dedicated audio capture session with a non-blocking real-time ring buffer, automatic USB capture audio matching, selectable output device, `0–200%` monitoring gain, and `0–250 ms` audio sync delay.
-- **Recording, Instant Replay & Stills:** Hardware-accelerated H.264, HEVC (10-bit HDR), and ProRes 422 recording (`⌘⇧R`); `15s`/`30s`/`60s` Instant Replay buffer (`⌘⇧L`) where segments are joined without re-encoding; PNG/JPEG/HEIC screenshots (`⌘S`) and clipboard copy (`⌘⇧C`), with optional baked-in filters.
+- **Recording, Instant Replay & Stills:** Hardware-accelerated H.264, HEVC (10-bit HDR), and ProRes 422 recording (`⌘⇧R`) with 2-second fragmented movie flushing for crash resilience; `15s`/`30s`/`60s` Instant Replay buffer (`⌘⇧L`) where pre-warmed segments are joined without re-encoding; PNG/JPEG/HEIC screenshots (`⌘S`) and clipboard copy (`⌘⇧C`), with optional baked-in filters.
 - **Presets & Telemetry:** Saved per-device presets that follow capture cards across USB ports, IOKit USB link speed inspection (USB 1.0–USB4), and an optional Telemetry / Debug HUD (`⌘I`).
 
 ## Requirements
@@ -27,11 +27,11 @@ Zero third-party dependencies — Apple system frameworks only.
 
 ## Building & Running
 
-Build and package `build/Prism.app` (release build, precompiled Metal shaders, Apple Help book, and ad-hoc code signing for Camera/Microphone permissions):
+Build and package `build/Prism Capture.app` (release build, precompiled Metal shaders, Apple Help book, and ad-hoc code signing for Camera/Microphone permissions):
 
 ```bash
 ./build_app.sh
-open build/Prism.app
+open "build/Prism Capture.app"
 ```
 
 Run the unit test suite:
@@ -48,9 +48,9 @@ open Package.swift
 
 > **Note:** macOS treats UVC capture cards as camera and microphone devices. Grant **Camera** and **Microphone** access when prompted (or in *System Settings → Privacy & Security*).
 >
-> **Downloaded release builds:** Release archives are currently ad-hoc signed rather than notarized with an Apple Developer ID. If macOS reports that Prism.app is damaged or from an unidentified developer, clear the quarantine attribute before opening:
+> **Downloaded release builds:** Release archives are currently ad-hoc signed rather than notarized with an Apple Developer ID. If macOS reports that Prism Capture.app is damaged or from an unidentified developer, clear the quarantine attribute before opening:
 > ```bash
-> xattr -dr com.apple.quarantine /Applications/Prism.app
+> xattr -dr com.apple.quarantine "/Applications/Prism Capture.app"
 > ```
 
 ## Documentation
