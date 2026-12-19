@@ -1189,6 +1189,7 @@ extension PrismVideoEncoderTests {
             ) == noErr)
             manager.appendVideoSampleBuffer(try #require(sb))
             await manager.drainWriteQueue()
+            try await Task.sleep(for: .milliseconds(16))
         }
 
         let savedURL = await withCheckedContinuation { (cont: CheckedContinuation<URL?, Never>) in
