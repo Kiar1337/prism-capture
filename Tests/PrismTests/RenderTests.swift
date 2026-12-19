@@ -655,7 +655,7 @@ extension PrismTests {
         #expect(recRight[1] > 200 && recRight[2] < 30)
     }
 
-    @Test("Zero-delay GPU Picture adjustments and 90-degree rotation transform render accurately")
+    @Test("Same-frame GPU Picture adjustments and 90-degree rotation transform render accurately")
     func zeroDelayPictureAndRotationTransform() throws {
         #expect(!EffectKind.picture.hasAddedLatency)
         #expect(!EffectKind.transform.hasAddedLatency)
@@ -974,10 +974,10 @@ extension PrismTests {
         #expect(edgeRightG > 230)
     }
 
-    // MARK: - Battle Tests (Extreme & Concurrent Edge Cases)
+    // MARK: - Stress & Edge Case Tests
 
-    @Test("Battle: MetalRenderer survives every pixel format, stacked effects, extreme dimensions, and concurrent paths")
-    func battleMetalRendererFullPipelineChaos() async throws {
+    @Test("Stress & edge cases: MetalRenderer survives every pixel format, stacked effects, extreme dimensions, and concurrent paths")
+    func stressMetalRendererFullPipelineChaos() async throws {
         let renderer = try #require(MetalRenderer())
         let attrs = [kCVPixelBufferMetalCompatibilityKey: true] as CFDictionary
 

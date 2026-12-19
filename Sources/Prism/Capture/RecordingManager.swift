@@ -659,6 +659,15 @@ public final class RecordingManager: Sendable {
         }
     }
 
+    /// Test helper: awaits until queued writes and in-flight GPU encodes have drained on `writeQueue`.
+    func drainWriteQueue() async {
+        await withCheckedContinuation { cont in
+            inFlightVideoFrames.notify(queue: writeQueue) {
+                cont.resume()
+            }
+        }
+    }
+
     /// Invokes `completion` once the recording queue is completely idle (after any in-flight stop finishes).
     public func whenIdle(completion: @escaping @Sendable () -> Void) {
         // Goes through the in-flight group (like stopRecording) so it runs after any pending stop.

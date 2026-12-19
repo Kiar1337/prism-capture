@@ -240,6 +240,30 @@ public final class ReplayBufferManager: Sendable {
         activeExportCountLock.withLock { $0 > 0 }
     }
 
+    /// Test helper: true once an active or pre-warmed spare segment is ready to accept frames.
+    var hasPreparedSegment: Bool {
+        writerState.sync { $0.activeSegment != nil || $0.spareSegment != nil }
+    }
+
+    /// Test helper: true while a pre-warmed spare segment is staged for the next rotation.
+    var hasSpareSegment: Bool {
+        writerState.sync { $0.spareSegment != nil }
+    }
+
+    /// Test helper: true when no raw or processed video frames are pending in the replay backlog.
+    var hasNoPendingFrames: Bool {
+        fastState.withLock { $0.pendingVideoFrames == 0 }
+    }
+
+    /// Test helper: awaits until all work currently enqueued on `writerQueue` has executed.
+    func drainWriterQueue() async {
+        await withCheckedContinuation { cont in
+            writerQueue.async {
+                cont.resume()
+            }
+        }
+    }
+
     func noteDrop(_ reason: DropReason) {
         fastState.withLock { state in
             switch reason {

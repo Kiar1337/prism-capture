@@ -148,7 +148,7 @@ struct ControlBarView: View {
                 .fixedSize(horizontal: true, vertical: false)
             }
             .buttonStyle(ToolbarPillButtonStyle(isActive: showEffectsPopover))
-            .help("Apply zero-delay GPU CRT/LCD filters, custom .cube 3D LUTs, or .metal shaders")
+            .help("Apply GPU CRT/LCD filters (0 added frames unless LCD Ghosting is on), custom .cube 3D LUTs, or .metal shaders")
             .popover(isPresented: $showEffectsPopover, arrowEdge: .top) {
                 EffectsPopoverView(renderer: engine.renderer, effectSettings: $display.effects)
             }

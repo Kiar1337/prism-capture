@@ -17,9 +17,9 @@
     </div>
 
     <h1>Chapter 4: Filter Effects &amp; Frame Latency</h1>
-    <p>Open <strong>Effects</strong> in the floating control bar to combine multiple Metal GPU shaders at once. Every effect card shows its active state and exact latency cost, and the header summarizes the total combined impact (<code>Frame Latency: 0 frames</code> or <code>Frame Latency: +1 frame</code>).</p>
+    <p>Open <strong>Effects</strong> in the floating control bar to combine multiple Metal GPU shaders at once. Every effect card shows its active state and added frame cost, and the header summarizes the total combined impact (<code>Frame Latency: 0 frames</code> or <code>Frame Latency: +1 frame</code>). Frame latency counts extra frames of delay an effect adds: <code>0 frames</code> means the effect is processed in the same frame as the live preview, and does not include capture-card, USB, or display latency.</p>
 
-    <h2>Zero-Delay GPU Effects <span class="badge badge-zero">0 frames</span></h2>
+    <h2>No Added Frame Latency <span class="badge badge-zero">0 frames</span></h2>
     <ul>
         <li><strong>CRT Scanlines &amp; CRT Phosphor:</strong> Physical linear-light CRT model featuring intensity-bloomed Gaussian electron beams, cyclic RGB aperture grille and staggered slot mask, quarter-resolution optical faceplate halation scatter, P22 phosphor warmth/shadow curve, and live raster beam timing.</li>
         <li><strong>LCD Grid:</strong> Crisp subpixel matrix overlay tailored for handheld console feeds.</li>

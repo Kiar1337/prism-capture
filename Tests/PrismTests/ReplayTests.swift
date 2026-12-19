@@ -7,10 +7,9 @@ import Testing
 import UniformTypeIdentifiers
 @testable import Prism
 
-extension PrismTests {
+extension PrismVideoEncoderTests {
     @Test("ReplayBufferManager selects recent segments, deduplicates URLs, and saves valid MP4 replays")
     func replayBufferSegmentSelectionAndExport() async throws {
-        try await VideoEncoderTestLock.shared.withExclusiveAccess {
         // Pure segment selection
         #expect(ReplayBufferManager.selectRecentSegments(durations: [5, 5, 5, 5, 5, 5, 5], targetDurationSeconds: 15) == 4..<7)
         #expect(ReplayBufferManager.selectRecentSegments(durations: [5, 5, 2], targetDurationSeconds: 15) == 0..<3)
@@ -62,10 +61,13 @@ extension PrismTests {
                 sampleTiming: &timing,
                 sampleBufferOut: &sb
             )
+            if i == 30 {
+                #expect(await waitUntil { manager.hasSpareSegment })
+            }
             if let sb {
                 manager.appendVideoSampleBuffer(sb)
             }
-            try await Task.sleep(for: .milliseconds(12))
+            await manager.drainWriterQueue()
         }
 
         let exportDir = tempDir.appendingPathComponent("Exports", isDirectory: true)
@@ -85,12 +87,10 @@ extension PrismTests {
             manager.stop { cont.resume() }
         }
         #expect(manager.isArmed == false)
-        }
     }
 
     @Test("Instant Replay audio is one continuous track with no glitch at segment joins")
     func replayAudioHasNoTicksAtSegmentJoins() async throws {
-        try await VideoEncoderTestLock.shared.withExclusiveAccess {
         let tempDir = FileManager.default.temporaryDirectory
             .appendingPathComponent("PrismReplayAudioTest-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
@@ -165,10 +165,13 @@ extension PrismTests {
             var sb: CMSampleBuffer?
             CMSampleBufferCreateReadyWithImageBuffer(allocator: kCFAllocatorDefault, imageBuffer: pixelBuffer,
                                                      formatDescription: desc, sampleTiming: &timing, sampleBufferOut: &sb)
+            if i > 0 && i % 30 == 0 {
+                #expect(await waitUntil { manager.hasSpareSegment })
+            }
             if let sb {
                 manager.appendVideoSampleBuffer(sb)
             }
-            try await Task.sleep(for: .milliseconds(12))
+            await manager.drainWriterQueue()
         }
 
         let exportDir = tempDir.appendingPathComponent("Exports", isDirectory: true)
@@ -230,12 +233,10 @@ extension PrismTests {
             }
         }
         #expect(maxJump < 0.1, "largest sample-to-sample jump \(maxJump) suggests a glitch at a segment join")
-        }
     }
 
-    @Test("Battle: ReplayBufferManager survives rapid start/stop/save storms without deadlocking or leaking stale segments")
-    func battleReplayBufferStartStopSaveStorm() async throws {
-        try await VideoEncoderTestLock.shared.withExclusiveAccess {
+    @Test("Stress & edge cases: ReplayBufferManager survives rapid start/stop/save storms without deadlocking or leaking stale segments")
+    func stressReplayBufferStartStopSaveStorm() async throws {
         let replay = ReplayBufferManager(segmentDurationSeconds: 1.0)
         let outDir = FileManager.default.temporaryDirectory
             .appendingPathComponent("prism-replay-storm-\(UUID().uuidString)", isDirectory: true)
@@ -272,9 +273,10 @@ extension PrismTests {
             replay.whenIdle { cont.resume() }
         }
         #expect(!replay.hasActiveExport)
-        }
     }
+}
 
+extension PrismTests {
     @Test("Replay stale directory sweep removes dead old sessions and preserves live or recent ones")
     func replayStaleDirectorySweep() throws {
         let fm = FileManager.default
@@ -347,15 +349,17 @@ extension PrismTests {
 
         // Sustained normal pressure resumes Instant Replay and posts an info notice.
         engine.handleMemoryPressureEvent(.normal, recoveryDelay: .milliseconds(40))
-        try? await Task.sleep(for: .milliseconds(100))
-        #expect(!engine.isReplaySuspendedForMemoryPressure)
+        #expect(await waitUntil {
+            await MainActor.run { !engine.isReplaySuspendedForMemoryPressure }
+        })
         #expect(engine.replayBufferEnabled)
         #expect(engine.notices.contains { $0.source == .replay && $0.severity == .info && $0.message.localizedCaseInsensitiveContains("resumed") })
     }
+}
 
+extension PrismVideoEncoderTests {
     @Test("ReplayBufferManager renders processed GPU frames when includeEffectsInRecordings is enabled")
     func replayBufferProcessedFramesEndToEnd() async throws {
-        try await VideoEncoderTestLock.shared.withExclusiveAccess {
         let renderer = try #require(MetalRenderer())
         var effects = EffectSettings()
         effects.monochromeEnabled = true
@@ -368,8 +372,7 @@ extension PrismTests {
         config.includeEffectsInRecordings = true
         manager.start(width: 160, height: 120, hasAudio: false, durationSeconds: 15, config: config)
         #expect(manager.usesProcessedVideoFrames)
-        // Allow the pre-warmed initial segment to finish starting under parallel test load.
-        try await Task.sleep(for: .milliseconds(150))
+        #expect(await waitUntil { manager.hasPreparedSegment })
 
         let attrs: [String: Any] = [
             kCVPixelBufferIOSurfacePropertiesKey as String: [:],
@@ -399,8 +402,12 @@ extension PrismTests {
                 sampleTiming: &timing,
                 sampleBufferOut: &sb
             ) == noErr)
+            if i == 30 {
+                #expect(await waitUntil { manager.hasSpareSegment })
+            }
             manager.appendProcessedVideoFrame(sampleBuffer: try #require(sb), renderer: renderer)
-            try? await Task.sleep(for: .milliseconds(10))
+            #expect(await waitUntil { manager.hasNoPendingFrames })
+            await manager.drainWriterQueue()
         }
 
         let tempDir = FileManager.default.temporaryDirectory
@@ -424,9 +431,10 @@ extension PrismTests {
         await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
             manager.stop { cont.resume() }
         }
-        }
     }
+}
 
+extension PrismTests {
     @Test("ReplayBufferManager audio encoder ignores stray mismatched-format PCM buffers instead of failing with -12737")
     func replayBufferAudioEncoderFiltersMismatchedPCMFormat() async throws {
         func makePCM(asbd: AudioStreamBasicDescription, sampleCount: Int, byteCount: Int, pts: CMTime) throws -> CMSampleBuffer {
@@ -507,10 +515,14 @@ extension PrismTests {
         #expect(issue == nil)
         #expect(FileManager.default.fileExists(atPath: outURL.path))
     }
+}
 
-    @Test("ReplayBufferManager drains in-flight GPU frames across joins without writer-mismatch drops and tracks drop counts")
+extension PrismVideoEncoderTests {
+    @Test(
+        "ReplayBufferManager drains in-flight GPU frames across joins without writer-mismatch drops and tracks drop counts",
+        .tags(.realtime)
+    )
     func replayProcessedDrainsAcrossJoinsAndTracksDrops() async throws {
-        try await VideoEncoderTestLock.shared.withExclusiveAccess {
         let renderer = try #require(MetalRenderer())
         var effects = EffectSettings()
         effects.crtPhosphorEnabled = true
@@ -562,9 +574,7 @@ extension PrismTests {
         config.includeEffectsInRecordings = true
         manager.start(width: width, height: height, hasAudio: false, durationSeconds: 15, config: config)
 
-        // Wait briefly for the pre-warmed initial segment and any parallel RenderTests burst to finish
-        // before starting the 60 fps wall-clock loop.
-        try await Task.sleep(for: .milliseconds(400))
+        #expect(await waitUntil { manager.hasPreparedSegment })
 
         // Feed ~2.2 s @ 60 fps (132 frames) across 2 segment joins.
         // Clamp inter-frame wall spacing to >= 15 ms so macOS Task.sleep timer overshoot never
@@ -648,8 +658,8 @@ extension PrismTests {
             manager.appendProcessedVideoFrame(sampleBuffer: dup, renderer: renderer)
             manager.appendProcessedVideoFrame(sampleBuffer: dup, renderer: renderer)
         }
-        try await Task.sleep(for: .milliseconds(80))
-        #expect(manager.dropCounts.nonMonotonicPTS >= 1)
+        await manager.drainWriterQueue()
+        #expect(await waitUntil { manager.dropCounts.nonMonotonicPTS >= 1 })
 
         manager.start(width: width, height: height, hasAudio: false, durationSeconds: 15, config: config)
         #expect(manager.dropCounts == ReplayBufferManager.DropCounts())
@@ -657,12 +667,13 @@ extension PrismTests {
         await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
             manager.stop { cont.resume() }
         }
-        }
     }
 
-    @Test("ReplayBufferManager saveReplay immediately after a segment join waits for earlier finishing segments")
+    @Test(
+        "ReplayBufferManager saveReplay immediately after a segment join waits for earlier finishing segments",
+        .tags(.realtime)
+    )
     func replaySaveImmediatelyAfterJoinIncludesAllSegments() async throws {
-        try await VideoEncoderTestLock.shared.withExclusiveAccess {
         let isCI = ProcessInfo.processInfo.environment["CI"] != nil
         let renderer = try #require(MetalRenderer())
         renderer.setEffectSettings(EffectSettings())
@@ -726,9 +737,9 @@ extension PrismTests {
         let framesPerIteration = 68
         let frameIntervalNs: UInt64 = 16_666_667
 
-        for iter in 0..<iterations {
+        for _ in 0..<iterations {
             manager.start(width: width, height: height, hasAudio: false, durationSeconds: 15, config: config)
-            try await Task.sleep(for: .milliseconds(iter == 0 ? 400 : 200))
+            #expect(await waitUntil { manager.hasPreparedSegment })
 
             let startClock = ContinuousClock.now
             var lastSent: ContinuousClock.Instant?
@@ -799,7 +810,7 @@ extension PrismTests {
         // hanging, exporting the segment already on disk, and whenIdle must resolve cleanly.
         manager.testFinishDelaySeconds = 1.4
         manager.start(width: width, height: height, hasAudio: false, durationSeconds: 15, config: config)
-        try await Task.sleep(for: .milliseconds(120))
+        #expect(await waitUntil { manager.hasPreparedSegment })
 
         let timeoutFrames = 75 // 1.25 s: segment 1 (1.0 s, delayed 1.4 s) + segment 2 (0.25 s, immediate)
         let timeoutClock = ContinuousClock.now
@@ -828,7 +839,6 @@ extension PrismTests {
         }
         await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
             manager.whenIdle { cont.resume() }
-        }
         }
     }
 

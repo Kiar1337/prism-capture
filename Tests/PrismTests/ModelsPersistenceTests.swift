@@ -570,9 +570,9 @@ extension PrismTests {
         #expect(fallback?.value.contains("LUT_3D_SIZE 2") == true)
     }
 
-    @Test("Battle: LUT Latin-1/degenerate domains, invalid custom shaders, corrupt JSON, and compensator toggle")
+    @Test("Stress & edge cases: LUT Latin-1/degenerate domains, invalid custom shaders, corrupt JSON, and compensator toggle")
     @MainActor
-    func battleParsersCorruptStateAndCompensatorToggle() throws {
+    func stressParsersCorruptStateAndCompensatorToggle() throws {
         // 1. Latin-1 .cube file (common in Windows/Resolve LUT packs with © comment) + degenerate DOMAIN_MIN == DOMAIN_MAX
         let latin1Cube = "# Created \u{00A9} Test Pack\nLUT_3D_SIZE 2\nDOMAIN_MIN 0.5 0.5 0.5\nDOMAIN_MAX 0.5 0.5 0.5\n"
             + "0 0 0\n1 0 0\n0 1 0\n1 1 0\n0 0 1\n1 0 1\n0 1 1\n1 1 1\n"

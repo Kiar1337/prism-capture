@@ -36,7 +36,7 @@
     </ul>
 
     <h2>Under the Hood</h2>
-    <p>Incoming PCM audio (<code>Float32</code>, <code>Int16</code>, packed or container <code>Int24</code>, and <code>Int32</code>) flows through a non-blocking real-time stereo ring buffer with automatic crossfaded clock-drift clamping, non-finite sample sanitization, and Apple's Mastering-grade sample-rate converter whenever your capture card and DAC run at different sample rates. When recording or using Instant Replay, audio timestamps are retimed onto the video session's master clock so recordings stay locked in sync over hours of capture.</p>
+    <p>Incoming PCM audio (<code>Float32</code>, <code>Int16</code>, packed or container <code>Int24</code>, and <code>Int32</code>) flows through a non-blocking real-time stereo ring buffer with automatic crossfaded clock-drift clamping, non-finite sample sanitization, and CoreAudio sample-rate conversion whenever your capture card and DAC run at different sample rates. When recording or using Instant Replay, audio timestamps are retimed onto the video session's master clock so recordings stay locked in sync over hours of capture.</p>
     <script src="sidebar.js"></script>
 </body>
 </html>

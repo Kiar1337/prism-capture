@@ -293,8 +293,8 @@ extension PrismTests {
         }
     }
 
-    @Test("Battle: RecordingManager survives zero-frame cancel, duplicate/backwards PTS, double start, and read-only folder")
-    func battleRecordingManagerEdgeCases() async throws {
+    @Test("Stress & edge cases: RecordingManager survives zero-frame cancel, duplicate/backwards PTS, double start, and read-only folder")
+    func stressRecordingManagerEdgeCases() async throws {
         let manager = RecordingManager()
         let tempDir = FileManager.default.temporaryDirectory
             .appendingPathComponent("prism-rec-battle-\(UUID().uuidString)", isDirectory: true)
@@ -357,10 +357,10 @@ extension PrismTests {
 
         // Feed increasing, duplicate, backwards, then increasing again
         manager.appendVideoSampleBuffer(try makeSample(ptsSeconds: 1.00))
-        try? await Task.sleep(for: .milliseconds(30))
+        await manager.drainWriteQueue()
         manager.appendVideoSampleBuffer(try makeSample(ptsSeconds: 1.00)) // duplicate -> dropped cleanly
         manager.appendVideoSampleBuffer(try makeSample(ptsSeconds: 0.90)) // backwards -> dropped cleanly
-        try? await Task.sleep(for: .milliseconds(30))
+        await manager.drainWriteQueue()
         manager.appendVideoSampleBuffer(try makeSample(ptsSeconds: 1.05))
         manager.appendVideoSampleBuffer(try makeSample(ptsSeconds: 1.10))
 
@@ -387,10 +387,11 @@ extension PrismTests {
         #expect(roFailed)
         #expect(!manager.hasActiveOrFinalizingRecording)
     }
+}
 
+extension PrismVideoEncoderTests {
     @Test("RecordingManager encodes processed GPU frames via PixelBufferSink into a playable MP4")
     func recordingManagerProcessedPixelBufferSinkEndToEnd() async throws {
-        try await VideoEncoderTestLock.shared.withExclusiveAccess {
         let renderer = try #require(MetalRenderer())
         let manager = RecordingManager()
         let tempDir = FileManager.default.temporaryDirectory
@@ -439,7 +440,9 @@ extension PrismTests {
             kCVPixelBufferIOSurfacePropertiesKey as String: [:],
             kCVPixelBufferMetalCompatibilityKey as String: true
         ]
-        for i in 0..<18 {
+        // Deterministic correctness: feed synthetic 60 fps timestamps and drain after each frame
+        // so video + audio track creation and duration never depend on wall-clock speed.
+        for i in 0..<24 {
             var pb: CVPixelBuffer?
             #expect(CVPixelBufferCreate(
                 kCFAllocatorDefault, 64, 64, kCVPixelFormatType_32BGRA, attrs as CFDictionary, &pb
@@ -487,8 +490,135 @@ extension PrismTests {
                 sampleBufferOut: &audioSB
             ) == noErr)
             manager.appendAudioSampleBuffer(try #require(audioSB))
-            // Leave headroom for paravirtualized CI GPUs running parallel Metal tests.
-            try? await Task.sleep(for: .milliseconds(45))
+            await manager.drainWriteQueue()
+        }
+
+        let savedURL = await withCheckedContinuation { (cont: CheckedContinuation<URL?, Never>) in
+            manager.stopRecording { url in cont.resume(returning: url) }
+        }
+        let finalURL = try #require(savedURL)
+        #expect(FileManager.default.fileExists(atPath: finalURL.path))
+
+        let asset = AVURLAsset(url: finalURL)
+        let videoTracks = try await asset.loadTracks(withMediaType: .video)
+        let audioTracks = try await asset.loadTracks(withMediaType: .audio)
+        let duration = try await asset.load(.duration)
+        #expect(videoTracks.count == 1)
+        #expect(audioTracks.count == 1)
+        #expect(CMTimeGetSeconds(duration) > 0.3)
+    }
+
+    @Test(
+        "RecordingManager sustains real-time 60 fps processed GPU recording with zero drops",
+        .tags(.realtime),
+        .enabled(
+            if: ProcessInfo.processInfo.environment["CI"] == nil,
+            "Real-time GPU throughput requires native Apple Silicon hardware rather than paravirtualized CI VMs"
+        )
+    )
+    func recordingManagerProcessedRealTimeThroughput() async throws {
+        let renderer = try #require(MetalRenderer())
+        let manager = RecordingManager()
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("prism-rec-realtime-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        var config = RecordingConfig()
+        config.codec = .h264
+        config.includeAudio = true
+        config.includeEffectsInRecordings = true
+        config.customDirectory = tempDir
+
+        _ = try await withCheckedThrowingContinuation { (cont: CheckedContinuation<URL, Error>) in
+            manager.startRecording(width: 64, height: 64, hasAudio: true, config: config) { result in
+                cont.resume(with: result)
+            }
+        }
+
+        var asbd = AudioStreamBasicDescription(
+            mSampleRate: 48_000,
+            mFormatID: kAudioFormatLinearPCM,
+            mFormatFlags: kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked,
+            mBytesPerPacket: 8,
+            mFramesPerPacket: 1,
+            mBytesPerFrame: 8,
+            mChannelsPerFrame: 2,
+            mBitsPerChannel: 32,
+            mReserved: 0
+        )
+        var audioFmt: CMAudioFormatDescription?
+        #expect(CMAudioFormatDescriptionCreate(
+            allocator: kCFAllocatorDefault,
+            asbd: &asbd,
+            layoutSize: 0,
+            layout: nil,
+            magicCookieSize: 0,
+            magicCookie: nil,
+            extensions: nil,
+            formatDescriptionOut: &audioFmt
+        ) == noErr)
+        let unwrappedAudioFmt = try #require(audioFmt)
+
+        let attrs: [String: Any] = [
+            kCVPixelBufferIOSurfacePropertiesKey as String: [:],
+            kCVPixelBufferMetalCompatibilityKey as String: true
+        ]
+        let startClock = ContinuousClock.now
+        let frameIntervalNs: UInt64 = 16_666_667
+        for i in 0..<24 {
+            let target = startClock + .nanoseconds(Int64(UInt64(i) * frameIntervalNs))
+            let now = ContinuousClock.now
+            if target > now {
+                try await Task.sleep(for: target - now)
+            }
+            var pb: CVPixelBuffer?
+            #expect(CVPixelBufferCreate(
+                kCFAllocatorDefault, 64, 64, kCVPixelFormatType_32BGRA, attrs as CFDictionary, &pb
+            ) == kCVReturnSuccess)
+            let pixelBuffer = try #require(pb)
+            var fmtDesc: CMVideoFormatDescription?
+            #expect(CMVideoFormatDescriptionCreateForImageBuffer(
+                allocator: kCFAllocatorDefault, imageBuffer: pixelBuffer, formatDescriptionOut: &fmtDesc
+            ) == noErr)
+            var timing = CMSampleTimingInfo(
+                duration: CMTime(value: 1, timescale: 60),
+                presentationTimeStamp: CMTime(value: CMTimeValue(i), timescale: 60),
+                decodeTimeStamp: .invalid
+            )
+            var sb: CMSampleBuffer?
+            #expect(CMSampleBufferCreateReadyWithImageBuffer(
+                allocator: kCFAllocatorDefault,
+                imageBuffer: pixelBuffer,
+                formatDescription: try #require(fmtDesc),
+                sampleTiming: &timing,
+                sampleBufferOut: &sb
+            ) == noErr)
+            manager.appendProcessedVideoFrame(sampleBuffer: try #require(sb), renderer: renderer)
+
+            var block: CMBlockBuffer?
+            #expect(CMBlockBufferCreateWithMemoryBlock(
+                allocator: kCFAllocatorDefault,
+                memoryBlock: nil,
+                blockLength: 1024 * 8,
+                blockAllocator: kCFAllocatorDefault,
+                customBlockSource: nil,
+                offsetToData: 0,
+                dataLength: 1024 * 8,
+                flags: 0,
+                blockBufferOut: &block
+            ) == kCMBlockBufferNoErr)
+            var audioSB: CMSampleBuffer?
+            #expect(CMAudioSampleBufferCreateReadyWithPacketDescriptions(
+                allocator: kCFAllocatorDefault,
+                dataBuffer: try #require(block),
+                formatDescription: unwrappedAudioFmt,
+                sampleCount: 1024,
+                presentationTimeStamp: CMTime(value: CMTimeValue(i * 1024), timescale: 48_000),
+                packetDescriptions: nil,
+                sampleBufferOut: &audioSB
+            ) == noErr)
+            manager.appendAudioSampleBuffer(try #require(audioSB))
         }
 
         let savedURL = await withCheckedContinuation { (cont: CheckedContinuation<URL?, Never>) in
@@ -497,22 +627,12 @@ extension PrismTests {
         let finalURL = try #require(savedURL)
         #expect(FileManager.default.fileExists(atPath: finalURL.path))
         // Multi-track real-time recording must not be throttled by offline interleaving
-        // (without expectsMediaDataInRealTime, >55% of frames drop even at slow cadence).
-        #expect(manager.droppedVideoFrameCount <= 4)
-
-        let asset = AVURLAsset(url: finalURL)
-        let videoTracks = try await asset.loadTracks(withMediaType: .video)
-        let audioTracks = try await asset.loadTracks(withMediaType: .audio)
-        let duration = try await asset.load(.duration)
-        #expect(videoTracks.count == 1)
-        #expect(audioTracks.count == 1)
-        #expect(CMTimeGetSeconds(duration) > 0.2)
-        }
+        // (without expectsMediaDataInRealTime, >55% of frames drop).
+        #expect(manager.droppedVideoFrameCount == 0)
     }
 
     @Test("RecordingManager preserves playable fragmented MP4 on disk when writer fails mid-recording")
     func recordingManagerPreservesPlayablePartialFileOnWriterFailure() async throws {
-        try await VideoEncoderTestLock.shared.withExclusiveAccess {
         let manager = RecordingManager()
         let tempDir = FileManager.default.temporaryDirectory
             .appendingPathComponent("prism-rec-failure-partial-\(UUID().uuidString)", isDirectory: true)
@@ -539,7 +659,7 @@ extension PrismTests {
         // Append one valid interleaved 48 kHz stereo PCM audio buffer at session start, then
         // feed a mismatched planar PCM buffer after 3.0 s of video so AVAssetWriter fails cleanly
         // (e.g. -12737) without throwing an ObjC NSInvalidArgumentException.
-        func makePCM(asbd: AudioStreamBasicDescription, sampleCount: Int, byteCount: Int, pts: CMTime) throws -> CMSampleBuffer {
+        @Sendable func makePCM(asbd: AudioStreamBasicDescription, sampleCount: Int, byteCount: Int, pts: CMTime) throws -> CMSampleBuffer {
             var mutableASBD = asbd
             var fmt: CMAudioFormatDescription?
             #expect(CMAudioFormatDescriptionCreate(
@@ -631,7 +751,15 @@ extension PrismTests {
                 sampleTiming: &timing,
                 sampleBufferOut: &sb
             ) == noErr)
-            manager.appendVideoSampleBuffer(try #require(sb))
+            let sample = try #require(sb)
+            let boxedSample = UncheckedSendableBox(sample)
+            // Retry the same frame only if AVAssetWriterInput reports backpressure (no fixed sleep).
+            #expect(await waitUntil(timeout: .seconds(5), pollInterval: .milliseconds(5)) {
+                let dropsBefore = manager.droppedVideoFrameCount
+                manager.appendVideoSampleBuffer(boxedSample.value)
+                await manager.drainWriteQueue()
+                return manager.droppedVideoFrameCount == dropsBefore
+            })
             let videoTime = Double(i) / 30.0
             while nextAudioChunk < audioChunks && Double(nextAudioChunk * 1024) / 48_000.0 <= videoTime {
                 manager.appendAudioSampleBuffer(try makePCM(
@@ -642,30 +770,33 @@ extension PrismTests {
                 ))
                 nextAudioChunk += 1
             }
-            try? await Task.sleep(for: .milliseconds(8))
+            await manager.drainWriteQueue()
         }
 
         // Trigger a real AVAssetWriter failure by feeding a mismatched planar PCM buffer, then
-        // follow up with a few more frames so the writer observes `.failed` and runs
-        // `handleWriterFailureLocked`.
-        for k in 0..<6 {
-            manager.appendAudioSampleBuffer(try makePCM(
+        // follow up until the writer observes `.failed` and runs `handleWriterFailureLocked`.
+        let mismatchCounter = OSAllocatedUnfairLock(initialState: 0)
+        let baseAudioChunk = nextAudioChunk
+        #expect(await waitUntil(timeout: .seconds(5), pollInterval: .milliseconds(15)) {
+            if errorReceived.withLock({ $0 }) && !manager.hasActiveOrFinalizingRecording {
+                return true
+            }
+            let offset = mismatchCounter.withLock { count -> Int in
+                let current = count
+                count += 1
+                return current
+            }
+            if let badPCM = try? makePCM(
                 asbd: mismatchedPlanarPCM,
                 sampleCount: 1024,
                 byteCount: 1024 * 4,
-                pts: CMTime(value: CMTimeValue((nextAudioChunk + k) * 1024), timescale: 48_000)
-            ))
-            try? await Task.sleep(for: .milliseconds(25))
-            if errorReceived.withLock({ $0 }) { break }
-        }
-
-        // Wait for handleWriterFailureLocked to run and release the writer.
-        for _ in 0..<50 {
-            if errorReceived.withLock({ $0 }) && !manager.hasActiveOrFinalizingRecording {
-                break
+                pts: CMTime(value: CMTimeValue((baseAudioChunk + offset) * 1024), timescale: 48_000)
+            ) {
+                manager.appendAudioSampleBuffer(badPCM)
+                await manager.drainWriteQueue()
             }
-            try? await Task.sleep(for: .milliseconds(20))
-        }
+            return errorReceived.withLock { $0 } && !manager.hasActiveOrFinalizingRecording
+        })
 
         #expect(errorReceived.withLock { $0 })
         #expect(!manager.isRecordingActive)
@@ -689,6 +820,5 @@ extension PrismTests {
             decodedFrames += 1
         }
         #expect(decodedFrames >= 45)
-        }
     }
 }

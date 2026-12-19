@@ -365,7 +365,7 @@ struct DisplayPopoverView: View {
                 }
 
                 VStack(alignment: .leading, spacing: 5) {
-                    Text("Deinterlacing (Zero-Delay)")
+                    Text("Deinterlacing (0 Added Frames)")
                         .font(.caption)
                         .foregroundStyle(DesignSurfaceTokens.secondaryText(for: colorScheme))
                     AnimatedSegmentedControl(

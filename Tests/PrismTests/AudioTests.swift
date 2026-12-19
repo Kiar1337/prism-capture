@@ -275,8 +275,8 @@ extension PrismTests {
         #expect(decoded.display.scalingMode == .integer)
     }
 
-    @Test("Battle: AudioRingBuffer & PCM converter survive NaN/Inf poisoning, overflow frameCounts, and concurrent stress")
-    func battleAudioPoisoningAndConcurrency() async {
+    @Test("Stress & edge cases: AudioRingBuffer & PCM converter survive NaN/Inf poisoning, overflow frameCounts, and concurrent stress")
+    func stressAudioPoisoningAndConcurrency() async {
         // 1. NaN, +Inf, -Inf, and huge amplitude samples at muted (0.0), unity (1.0), and 200% boost (2.0)
         let ring = AudioRingBuffer(capacityFrames: 4096, prebufferFrames: 64, maxBufferedFrames: 1024, targetClampFrames: 256)
         var poisoned = [Float](repeating: 0, count: 512 * 2)

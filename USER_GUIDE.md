@@ -47,9 +47,9 @@ Open **Display** in the floating control bar:
 
 ## Chapter 4: Filter Effects & Frame Latency
 
-Open **Effects** in the floating control bar to combine multiple Metal GPU shaders while tracking exact combined latency (`Frame Latency: 0 frames` or `+1 frame`):
+Open **Effects** in the floating control bar to combine multiple Metal GPU shaders while tracking exact combined latency (`Frame Latency: 0 frames` or `+1 frame`). Frame latency counts extra frames of delay an effect adds: `0 frames` means the effect is processed in the same frame as the live preview, and does not include capture-card, USB, or display latency.
 
-- **Zero-Delay GPU Effects (`0 frames`):**
+- **No Added Frame Latency (`0 frames`):**
   - **CRT Scanlines & CRT Phosphor:** Linear-light CRT simulation with intensity-bloomed Gaussian electron beams, cyclic RGB aperture grille and staggered slot mask, quarter-resolution optical faceplate halation scatter, P22 phosphor warmth/shadow curve, and live raster beam timing.
   - **LCD Grid:** Subpixel matrix overlay for handheld console feeds.
   - **Monochrome:** Adjustable grayscale to Green (P1) and Amber (P3) phosphor tinting.
@@ -71,7 +71,7 @@ Prism captures audio in a dedicated session decoupled from video so USB audio cr
 - **Input & Output Routing:** Click the audio meter pill to pick any **Input Device** (automatically pairs the matching USB capture audio interface while skipping microphones/headsets, including delayed enumeration) and route monitoring to any **Output Device** (Speakers, Headphones, Bluetooth, external USB DAC, or System Default, with clean hot-swap fallback).
 - **Monitoring Gain (`0%–200%`):** Click-free gain de-zipping plus a transparent soft-knee peak limiter above `-0.7 dBFS` to prevent digital clipping.
 - **Audio Sync Delay (`0–250 ms`):** Adjust live monitoring delay in `1 ms` steps to compensate for external scalers or display latency (saved per configuration).
-- **Real-Time Engine:** Non-blocking stereo ring buffer supporting `Float32`, `Int16`, packed/container `Int24`, and `Int32` PCM, with crossfaded clock-drift clamping, non-finite sample sanitization, Mastering-grade sample-rate conversion, and video-clock retiming for recordings and Instant Replays.
+- **Real-Time Engine:** Non-blocking stereo ring buffer supporting `Float32`, `Int16`, packed/container `Int24`, and `Int32` PCM, with crossfaded clock-drift clamping, non-finite sample sanitization, sample-rate conversion via CoreAudio, and video-clock retiming for recordings and Instant Replays.
 
 ---
 

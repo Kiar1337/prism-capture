@@ -12,8 +12,8 @@ Zero third-party dependencies — Apple system frameworks only.
 
 ## Features
 
-- **Zero-Copy Metal & HDR Pipeline:** Wraps native capture buffers (`2vuy`, `yuvs`, `420v`/`420f`, 10-bit `x420`/`x422`, `l10r`, `RGhA`, `BGRA`) directly into Metal textures with SDR, Display P3, and HDR10 (PQ) / HLG EDR support.
-- **Scaling & Signal Controls:** Fit, Fill, and Integer scaling; Bicubic (Catmull-Rom), Smooth, Pixel, and Apple MetalFX (up to 2×) filters; zero-delay Blend/Bob deinterlacing; Anamorphic 4:3 → 16:9 with automatic black-bar Overscan Trim; optional VSync and Automatic Latency Compensator.
+- **Zero-Copy Metal & HDR Pipeline:** Wraps native capture buffers (`2vuy`, `yuvs`, `420v`/`420f`, 10-bit `x420`/`x422`, `l10r`, `RGhA`, `BGRA`) directly into Metal textures without a CPU copy, with SDR, Display P3, and HDR10 (PQ) / HLG EDR support.
+- **Scaling & Signal Controls:** Fit, Fill, and Integer scaling; Bicubic (Catmull-Rom), Smooth, Pixel, and Apple MetalFX (up to 2×) filters; same-frame Blend/Bob deinterlacing (0 added frames); Anamorphic 4:3 → 16:9 with automatic black-bar Overscan Trim; optional VSync and Automatic Latency Compensator.
 - **Composable GPU Effects:** Linear-light CRT Scanlines & Phosphor optics, LCD Grid, LCD Ghosting (+1 frame), Monochrome, Vivid, Picture adjustments, 90° TATE Rotation/Flip, `.cube` 3D LUTs, and custom `.metal` shaders.
 - **Low-Latency Audio Routing:** Dedicated audio capture session with a non-blocking real-time ring buffer, automatic USB capture audio matching, selectable output device, `0–200%` monitoring gain, and `0–250 ms` audio sync delay.
 - **Recording, Instant Replay & Stills:** Hardware-accelerated H.264, HEVC (10-bit HDR), and ProRes 422 recording (`⌘⇧R`) with 2-second fragmented movie flushing for crash resilience; `15s`/`30s`/`60s` Instant Replay buffer (`⌘⇧L`) where pre-warmed segments are joined without re-encoding; PNG/JPEG/HEIC screenshots (`⌘S`) and clipboard copy (`⌘⇧C`), with optional baked-in filters.
@@ -53,10 +53,18 @@ open Package.swift
 > xattr -dr com.apple.quarantine "/Applications/Prism Capture.app"
 > ```
 
+## Measured Results & Known Limits
+
+- **Verified capture soak (v0.5.3):** Tested on Apple Silicon macOS with live 1280×720 60 fps HEVC + AAC console capture across 6 clips (two 60 s Instant Replays and four 63–152 s recordings, including saving an Instant Replay while a recording was active): **32,645 frames, 0 dropped frames, 0 audio breaks**, monotonic 15.0–18.3 ms frame intervals.
+- **Frame latency vs. glass-to-glass latency:** The in-app `Frame Latency` indicator (`0 frames` or `+1 frame`) counts extra frames added by Prism Capture's own GPU/VSync pipeline. Total glass-to-glass latency also depends on your capture card's hardware delay, USB transport, and display response time, and has not been benchmarked across a fixed card matrix yet.
+- **Live-preview priority under GPU load:** Processed Instant Replay intentionally caps in-flight offscreen frames (`maxPendingProcessedFrames = 2`) so capture-pool buffers are returned quickly and live preview stays smooth; under heavy GPU load, Replay may drop an individual frame rather than stall preview.
+- **Signing:** Release builds are currently ad-hoc signed rather than notarized with an Apple Developer ID (see quarantine command below).
+
 ## Documentation
 
 - See [USER_GUIDE.md](USER_GUIDE.md) for setup, display/HDR options, filter effects, recording, Instant Replay, and keyboard shortcuts.
 - See [ARCHITECTURE.md](ARCHITECTURE.md) for a visual map of the project structure, zero-copy Metal/audio pipeline, and threading model.
+- See [CHANGELOG.md](CHANGELOG.md) for release history and versioning notes.
 - Inside the app, press `⌘?` (*Help → Prism Capture Help*) to open the built-in Help Book.
 
 ## Architecture
