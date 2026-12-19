@@ -61,6 +61,7 @@ public final class ReplayBufferManager: Sendable {
 
     struct FastState: Sendable {
         var isArmed = false
+        var isSavePending = false
         var pendingVideoFrames = 0
         var includeAudio = true
         var includeEffects = false
@@ -169,6 +170,7 @@ public final class ReplayBufferManager: Sendable {
         var hdrSignalDetected: Bool = false
         var detectedHDRMode: ColorSpaceMode?
         var isSavingReplay = false
+        var consecutiveSegmentFailures = 0
         var hasSweptStaleDirectories = false
         /// Incremented on every teardown so in-flight segment finalizers or settle timers from a
         /// previous session cannot leak deleted segment URLs or state into a newer session.
@@ -205,6 +207,11 @@ public final class ReplayBufferManager: Sendable {
     )
     let segmentDurationSeconds: Double
     let audioIssueLock = OSAllocatedUnfairLock<String?>(initialState: nil)
+    private let errorHandlerLock = OSAllocatedUnfairLock<(@Sendable (String) -> Void)?>(initialState: nil)
+    public var onReplayError: (@Sendable (String) -> Void)? {
+        get { errorHandlerLock.withLock { $0 } }
+        set { errorHandlerLock.withLock { $0 = newValue } }
+    }
     private let activeExports = DispatchGroup()
     private let activeExportCountLock = OSAllocatedUnfairLock(initialState: 0)
 
@@ -320,6 +327,7 @@ public final class ReplayBufferManager: Sendable {
 
         fastState.withLock { state in
             state.isArmed = true
+            state.isSavePending = false
             state.pendingVideoFrames = 0
             state.includeAudio = includeAudio
             state.includeEffects = useProcessed
@@ -346,10 +354,12 @@ public final class ReplayBufferManager: Sendable {
                     "Instant Replay failed to create session directory: error=\(error.localizedDescription, privacy: .private) path=\(dir.path, privacy: .private)"
                 )
                 self.fastState.withLock { $0.isArmed = false }
+                self.onReplayError?("Instant Replay could not start: \(error.localizedDescription)")
                 return
             }
 
             state.sessionDir = dir
+            state.consecutiveSegmentFailures = 0
             state.hasAudio = includeAudio
             state.includeEffects = useProcessed
             state.processedWidth = outWidth
@@ -372,10 +382,19 @@ public final class ReplayBufferManager: Sendable {
         }
     }
 
+    /// Stops admitting new video/audio frames into the current buffer WITHOUT tearing down the
+    /// session directory or cancelling an in-flight `saveReplay`. Call `stop()` once the save completes.
+    public func disarmIngress() {
+        fastState.withLock { state in
+            state.isArmed = false
+        }
+    }
+
     /// Disarms the rolling buffer and removes temporary segment files.
     public func stop(completion: (@Sendable () -> Void)? = nil) {
         fastState.withLock { state in
             state.isArmed = false
+            state.isSavePending = false
             state.pendingVideoFrames = 0
         }
         writerState.async { [weak self] state in
@@ -478,8 +497,24 @@ public final class ReplayBufferManager: Sendable {
         to outputDirectory: URL,
         completion: @escaping @Sendable (Result<URL, Error>) -> Void
     ) {
+        let canSave = fastState.withLock { state -> Bool in
+            guard state.isArmed, !state.isSavePending else { return false }
+            state.isSavePending = true
+            return true
+        }
+        guard canSave else {
+            let err = NSError(
+                domain: "Prism.ReplayBuffer",
+                code: 1,
+                userInfo: [NSLocalizedDescriptionKey: "Instant Replay buffer is not active or already saving."]
+            )
+            completion(.failure(err))
+            return
+        }
+
         let countLock = activeExportCountLock
         let exportsGroup = activeExports
+        let fastLock = fastState
         countLock.withLock { $0 += 1 }
         exportsGroup.enter()
         let finishOnceFlag = OSAllocatedUnfairLock(initialState: false)
@@ -490,6 +525,7 @@ public final class ReplayBufferManager: Sendable {
                 return true
             }
             guard first else { return }
+            fastLock.withLock { $0.isSavePending = false }
             countLock.withLock { $0 = max(0, $0 - 1) }
             exportsGroup.leave()
             completion(result)
@@ -504,7 +540,7 @@ public final class ReplayBufferManager: Sendable {
                 )))
                 return
             }
-            guard self.fastState.withLock({ $0.isArmed }), !state.isSavingReplay else {
+            guard !state.isSavingReplay, state.sessionDir != nil else {
                 let err = NSError(
                     domain: "Prism.ReplayBuffer",
                     code: 1,

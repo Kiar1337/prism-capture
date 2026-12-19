@@ -1,7 +1,7 @@
 import AppKit
 import SwiftUI
 
-// MARK: - Unified Dropdown Picker (Right-Aligned Checkmark + Rounded Highlight)
+// MARK: - Unified Dropdown Picker (Styled Recessed Trigger + Native macOS Floating Menu)
 
 struct DropdownMenuOption<Value: Hashable>: Identifiable {
     let value: Value
@@ -15,87 +15,83 @@ struct RecessedDropdownMenu<Value: Hashable>: View {
     let title: String
     let options: [DropdownMenuOption<Value>]
     @Binding var selection: Value
-    @Binding var isExpanded: Bool
-    var onExpand: (() -> Void)? = nil
+    var horizontalPadding: CGFloat = 10
+    var verticalPadding: CGFloat = 6
 
     @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Button {
-                withAnimation(.easeInOut(duration: 0.16)) {
-                    let opening = !isExpanded
-                    if opening { onExpand?() }
-                    isExpanded = opening
+        Menu {
+            ForEach(options) { option in
+                if option.showDividerBefore {
+                    Divider()
                 }
-            } label: {
-                HStack(spacing: 8) {
-                    Text(title)
-                        .font(.callout)
-                        .foregroundStyle(.primary)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                    Spacer(minLength: 6)
-                    Image(systemName: "chevron.up.chevron.down")
-                        .font(.caption2)
-                        .foregroundStyle(DesignSurfaceTokens.secondaryText(for: colorScheme))
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.horizontal, 10)
-                .padding(.vertical, 6)
-                .modifier(SelectableCardSurfaceModifier(cornerRadius: 8, isSelected: isExpanded))
+                Toggle(
+                    option.title,
+                    isOn: Binding(
+                        get: { selection == option.value },
+                        set: { _ in selection = option.value }
+                    )
+                )
             }
-            .buttonStyle(.plain)
-
-            if isExpanded {
-                AdaptiveScrollContainer(
-                    maxHeight: 165,
-                    topFade: 14,
-                    bottomFade: 16,
-                    overflowTopPadding: 8,
-                    overflowBottomPadding: 10
-                ) {
-                    VStack(spacing: 2) {
-                        ForEach(options) { option in
-                            if option.showDividerBefore {
-                                Divider()
-                                    .padding(.vertical, 3)
-                                    .padding(.horizontal, 6)
-                            }
-                            let isSelected = (selection == option.value)
-                            Button {
-                                selection = option.value
-                                withAnimation(.easeInOut(duration: 0.14)) {
-                                    isExpanded = false
-                                }
-                            } label: {
-                                HStack(spacing: 8) {
-                                    Text(option.title)
-                                        .font(.callout.weight(isSelected ? .semibold : .regular))
-                                        .foregroundStyle(.primary)
-                                        .lineLimit(1)
-                                        .truncationMode(.middle)
-
-                                    Spacer(minLength: 8)
-
-                                    if isSelected {
-                                        Image(systemName: "checkmark")
-                                            .font(.caption.weight(.semibold))
-                                            .foregroundStyle(Color.accentColor)
-                                    }
-                                }
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 6)
-                                .modifier(ListRowHighlightModifier(cornerRadius: 8, isSelected: isSelected))
-                            }
-                            .buttonStyle(.plain)
-                        }
-                    }
-                    .padding(4)
-                }
-                .modifier(RecessedFieldSurfaceModifier(cornerRadius: 9))
-                .transition(.opacity.combined(with: .scale(scale: 0.98, anchor: .top)))
+        } label: {
+            HStack(spacing: 6) {
+                Text(title)
+                    .font(.callout)
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                Spacer(minLength: 4)
+                Image(systemName: "chevron.up.chevron.down")
+                    .font(.caption2)
+                    .foregroundStyle(DesignSurfaceTokens.secondaryText(for: colorScheme))
             }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, horizontalPadding)
+            .padding(.vertical, verticalPadding)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .menuIndicator(.hidden)
+        .modifier(SelectableCardSurfaceModifier(cornerRadius: 8, isSelected: false))
+    }
+}
+
+/// Compact single-row inspector control pairing a leading label with a right-aligned
+/// native macOS floating dropdown menu (`RecessedDropdownMenu`).
+struct PopoverDropdownRow<Value: Hashable>: View {
+    let label: String
+    var badge: String? = nil
+    var badgeColor: Color = .yellow
+    let title: String
+    let options: [DropdownMenuOption<Value>]
+    @Binding var selection: Value
+    var menuWidth: CGFloat = 152
+
+    var body: some View {
+        HStack(spacing: 10) {
+            HStack(spacing: 6) {
+                Text(label)
+                    .font(.callout)
+                    .lineLimit(1)
+                if let badge {
+                    Text(badge)
+                        .font(.caption2.bold())
+                        .foregroundStyle(badgeColor)
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1)
+                        .background(badgeColor.opacity(0.18), in: Capsule())
+                }
+            }
+            Spacer(minLength: 4)
+            RecessedDropdownMenu(
+                title: title,
+                options: options,
+                selection: $selection,
+                horizontalPadding: 9,
+                verticalPadding: 5
+            )
+            .frame(width: menuWidth)
         }
     }
 }
@@ -105,12 +101,17 @@ struct RecessedDropdownMenu<Value: Hashable>: View {
 struct AnimatedSegmentedControl<Option: Identifiable & Hashable>: View {
     let options: [Option]
     @Binding var selection: Option
-    var accent: Color = .accentColor
+    var accent: Color? = nil
     var useCapsule: Bool = false
     var useGlassTrack: Bool = false
     let label: (Option) -> String
 
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.prismAccent) private var prismAccent
+
+    private var resolvedAccent: Color {
+        accent ?? prismAccent
+    }
 
     private var selectedIndex: Int? {
         options.firstIndex(of: selection)
@@ -157,10 +158,10 @@ struct AnimatedSegmentedControl<Option: Identifiable & Hashable>: View {
                 let segmentWidth = max(0, (geo.size.width - totalSpacing) / CGFloat(count))
                 if let selectedIndex {
                     thumbShape
-                        .fill(accent.opacity(colorScheme == .dark ? 0.34 : 0.24))
+                        .fill(resolvedAccent.opacity(colorScheme == .dark ? 0.34 : 0.24))
                         .overlay(
                             thumbShape
-                                .strokeBorder(accent.opacity(0.90), lineWidth: 1)
+                                .strokeBorder(resolvedAccent.opacity(0.90), lineWidth: 1)
                         )
                         .frame(width: segmentWidth, height: geo.size.height)
                         .offset(x: CGFloat(selectedIndex) * (segmentWidth + 2))
@@ -209,6 +210,7 @@ struct EditableNumberPill: View {
     @FocusState private var isFocused: Bool
     @State private var isHovered = false
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.prismAccent) private var prismAccent
 
     var body: some View {
         HStack(spacing: 4) {
@@ -247,7 +249,7 @@ struct EditableNumberPill: View {
             RoundedRectangle(cornerRadius: 7, style: .continuous)
                 .strokeBorder(
                     (isEditing || isHovered)
-                        ? Color.accentColor.opacity(isEditing ? 0.90 : 0.55)
+                        ? prismAccent.opacity(isEditing ? 0.90 : 0.55)
                         : DesignSurfaceTokens.recessedBorder(for: colorScheme),
                     lineWidth: isEditing ? 1.25 : 1
                 )

@@ -1,4 +1,3 @@
-import AVFoundation
 import CoreVideo
 import Foundation
 
@@ -231,6 +230,20 @@ public enum VideoConnectionKind: String, Hashable, Sendable {
         case .externalOther: return "cable.connector"
         }
     }
+
+    /// Launcher ordering & default-selection priority:
+    /// wired capture cards first, then local built-in hardware cameras, then virtual cameras,
+    /// and wireless Continuity Camera (iPhone/iPad) last so Prism never wakes an iPhone unless
+    /// it is the only available source.
+    public var launcherPriority: Int {
+        switch self {
+        case .usbCapture: return 0
+        case .externalOther: return 1
+        case .builtInCamera: return 2
+        case .virtualCamera: return 3
+        case .continuityCamera: return 4
+        }
+    }
 }
 
 public struct VideoDeviceOption: Identifiable, Hashable, Sendable {
@@ -283,16 +296,33 @@ public struct VideoDeviceOption: Identifiable, Hashable, Sendable {
         if lowerName.contains("virtual") || lowerMfg.contains("obs") || lowerMfg.contains("virtual") {
             return .virtualCamera
         }
-        if usbLink != nil {
-            return .usbCapture
-        }
         if lowerName.contains("iphone") || lowerName.contains("ipad") || lowerName.contains("continuity") {
             return .continuityCamera
+        }
+        if usbLink != nil {
+            return .usbCapture
         }
         if isExternal {
             return .externalOther
         }
         return .builtInCamera
+    }
+
+    /// Sorts capture sources for the Home menu: wired USB/external capture hardware first,
+    /// then built-in cameras, then virtual cameras, and wireless Continuity Cameras last.
+    public static func sortedForLauncher(_ devices: [VideoDeviceOption]) -> [VideoDeviceOption] {
+        devices.sorted { lhs, rhs in
+            if lhs.connectionKind.launcherPriority != rhs.connectionKind.launcherPriority {
+                return lhs.connectionKind.launcherPriority < rhs.connectionKind.launcherPriority
+            }
+            return lhs.localizedName.localizedCaseInsensitiveCompare(rhs.localizedName) == .orderedAscending
+        }
+    }
+
+    /// Picks the default source for the Home menu without waking wireless Continuity Cameras
+    /// whenever any wired capture card, built-in camera, or virtual camera is available.
+    public static func preferredDefault(from devices: [VideoDeviceOption]) -> VideoDeviceOption? {
+        sortedForLauncher(devices).first
     }
 }
 

@@ -11,12 +11,17 @@ struct UncheckedSendableBox<Value>: @unchecked Sendable {
     }
 }
 
-/// Holds a weak reference to a non-`Sendable` class inside a lock-protected `Sendable` struct.
+/// Holds a read-only weak reference to a non-`Sendable` class inside a `Sendable` container.
+///
+/// The underlying reference is initialized once and never reassigned; ARC weak reads are atomic
+/// via the Swift runtime side table.
 struct WeakBox<Object: AnyObject>: @unchecked Sendable {
-    weak var value: Object?
+    private weak var storage: Object?
+
+    var value: Object? { storage }
 
     init(_ value: Object? = nil) {
-        self.value = value
+        self.storage = value
     }
 }
 

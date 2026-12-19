@@ -102,6 +102,88 @@ struct AdaptiveGlassContainer<Content: View>: View {
     }
 }
 
+// MARK: - Prism Optical Brand Palette & User Accent Preference
+
+/// User-selectable accent color override. Defaults to `.system` so macOS's System Settings
+/// accent color is respected out of the box, with optional Prism optical presets in Settings.
+enum AccentColorPreference: String, CaseIterable, Identifiable, Hashable {
+    case system = "System"
+    case prismBlue = "Prism Blue"
+    case cyan = "Cyan"
+    case indigo = "Indigo"
+    case magenta = "Magenta"
+
+    var id: String { rawValue }
+    var label: String { rawValue }
+
+    /// Concrete override color when the user picks a Prism preset; `nil` in `.system` mode so
+    /// macOS's native accent tint is left untouched.
+    var tintOverride: Color? {
+        switch self {
+        case .system: return nil
+        case .prismBlue: return PrismTheme.prismBlue
+        case .cyan: return PrismTheme.cyan
+        case .indigo: return PrismTheme.indigo
+        case .magenta: return PrismTheme.magenta
+        }
+    }
+
+    /// Resolved color injected into `\.prismAccent` for custom SwiftUI surfaces and icons.
+    var resolvedColor: Color {
+        tintOverride ?? .accentColor
+    }
+}
+
+private struct PrismAccentColorKey: EnvironmentKey {
+    static let defaultValue: Color = .accentColor
+}
+
+extension EnvironmentValues {
+    var prismAccent: Color {
+        get { self[PrismAccentColorKey.self] }
+        set { self[PrismAccentColorKey.self] = newValue }
+    }
+}
+
+struct OptionalTintModifier: ViewModifier {
+    let color: Color?
+
+    @ViewBuilder
+    func body(content: Content) -> some View {
+        if let color {
+            content.tint(color)
+        } else {
+            content
+        }
+    }
+}
+
+/// Cohesive optical dispersion palette matching the Prism Capture icon (electric cobalt,
+/// refracted cyan, and subtle violet-magenta spectral highlights).
+enum PrismTheme {
+    /// Optical cobalt-blue Prism preset.
+    static let prismBlue = Color(red: 0.24, green: 0.58, blue: 1.0)
+    /// Refracted optical cyan facet.
+    static let cyan = Color(red: 0.14, green: 0.84, blue: 0.96)
+    /// Deep prism cobalt-indigo facet.
+    static let indigo = Color(red: 0.42, green: 0.44, blue: 1.0)
+    /// Refracted violet-magenta facet.
+    static let magenta = Color(red: 0.84, green: 0.30, blue: 0.92)
+
+    static func spectrumBorder(for colorScheme: ColorScheme, opacity: Double? = nil) -> LinearGradient {
+        let alpha = opacity ?? (colorScheme == .dark ? 0.42 : 0.36)
+        return LinearGradient(
+            colors: [
+                cyan.opacity(alpha),
+                prismBlue.opacity(alpha * 0.85),
+                magenta.opacity(alpha * 0.90)
+            ],
+            startPoint: .topLeading,
+            endPoint: .bottomTrailing
+        )
+    }
+}
+
 // MARK: - Unified Design Surface Contrast Tokens
 
 enum DesignSurfaceTokens {
@@ -184,15 +266,20 @@ struct ListRowHighlightModifier: ViewModifier {
     var isSelected: Bool = false
     var isEnabled: Bool = true
     var selectedBorderOpacity: Double = 0
-    var accent: Color = .accentColor
+    var accent: Color? = nil
 
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.prismAccent) private var prismAccent
     @State private var isHovered = false
+
+    private var resolvedAccent: Color {
+        accent ?? prismAccent
+    }
 
     private var fillColor: Color {
         guard isEnabled else { return .clear }
         if isSelected {
-            return accent.opacity(colorScheme == .dark ? 0.18 : 0.13)
+            return resolvedAccent.opacity(colorScheme == .dark ? 0.18 : 0.13)
         }
         if isHovered {
             return Color.primary.opacity(colorScheme == .dark ? 0.08 : 0.06)
@@ -210,7 +297,7 @@ struct ListRowHighlightModifier: ViewModifier {
                 RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
                     .strokeBorder(
                         (isSelected && selectedBorderOpacity > 0)
-                            ? accent.opacity(selectedBorderOpacity)
+                            ? resolvedAccent.opacity(selectedBorderOpacity)
                             : .clear,
                         lineWidth: 1
                     )
@@ -230,10 +317,15 @@ struct SelectableCardSurfaceModifier: ViewModifier {
     var cornerRadius: CGFloat = 12
     var isSelected: Bool = false
     var isEnabled: Bool = true
-    var accent: Color = .accentColor
+    var accent: Color? = nil
 
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.prismAccent) private var prismAccent
     @State private var isHovered = false
+
+    private var resolvedAccent: Color {
+        accent ?? prismAccent
+    }
 
     private var baseFill: Color {
         DesignSurfaceTokens.recessedFill(for: colorScheme, isEnabled: isEnabled)
@@ -241,17 +333,17 @@ struct SelectableCardSurfaceModifier: ViewModifier {
 
     private var fillOverlay: Color {
         if !isEnabled { return .clear }
-        if isSelected { return accent.opacity(colorScheme == .dark ? 0.16 : 0.12) }
-        if isHovered { return accent.opacity(colorScheme == .dark ? 0.09 : 0.07) }
+        if isSelected { return resolvedAccent.opacity(colorScheme == .dark ? 0.16 : 0.12) }
+        if isHovered { return resolvedAccent.opacity(colorScheme == .dark ? 0.09 : 0.07) }
         return .clear
     }
 
     private var borderColor: Color {
         if isSelected {
-            return accent.opacity(0.95)
+            return resolvedAccent.opacity(0.95)
         }
         if isEnabled && isHovered {
-            return accent.opacity(0.60)
+            return resolvedAccent.opacity(0.60)
         }
         return DesignSurfaceTokens.recessedBorder(for: colorScheme, isEnabled: isEnabled)
     }
@@ -281,16 +373,16 @@ struct SelectableCardSurfaceModifier: ViewModifier {
 
 extension View {
     @ViewBuilder
-    func adaptiveGlassButton(prominent: Bool = false, tint: Color = .accentColor) -> some View {
+    func adaptiveGlassButton(prominent: Bool = false, tint: Color? = nil) -> some View {
         if #available(macOS 26.0, *) {
             if prominent {
-                self.buttonStyle(.glassProminent).tint(tint)
+                self.buttonStyle(.glassProminent).modifier(OptionalTintModifier(color: tint))
             } else {
                 self.buttonStyle(.glass)
             }
         } else {
             if prominent {
-                self.buttonStyle(.borderedProminent).tint(tint)
+                self.buttonStyle(.borderedProminent).modifier(OptionalTintModifier(color: tint))
             } else {
                 self.buttonStyle(.bordered)
             }
@@ -324,18 +416,19 @@ struct ContrastedCapsulePillStyle: ButtonStyle {
         let usesGlassEffect: Bool
 
         @Environment(\.colorScheme) private var colorScheme
+        @Environment(\.prismAccent) private var prismAccent
         @State private var isHovered = false
 
         private var fillOverlay: Color {
             if configuration.isPressed { return Color.primary.opacity(0.10) }
-            if isActive { return Color.accentColor.opacity(colorScheme == .dark ? 0.18 : 0.14) }
-            if isHovered { return Color.accentColor.opacity(colorScheme == .dark ? 0.09 : 0.07) }
+            if isActive { return prismAccent.opacity(colorScheme == .dark ? 0.20 : 0.14) }
+            if isHovered { return prismAccent.opacity(colorScheme == .dark ? 0.10 : 0.08) }
             return .clear
         }
 
         private var borderColor: Color {
-            if isActive { return Color.accentColor.opacity(0.88) }
-            if isHovered { return Color.accentColor.opacity(0.55) }
+            if isActive { return prismAccent.opacity(0.88) }
+            if isHovered { return prismAccent.opacity(0.55) }
             return DesignSurfaceTokens.recessedBorder(for: colorScheme)
         }
 
@@ -348,8 +441,8 @@ struct ContrastedCapsulePillStyle: ButtonStyle {
                 if #available(macOS 26.0, *), usesGlassEffect {
                     let activeTint: Color? = {
                         if configuration.isPressed { return Color.primary.opacity(0.14) }
-                        if isActive { return Color.accentColor.opacity(colorScheme == .dark ? 0.34 : 0.24) }
-                        if isHovered { return Color.accentColor.opacity(colorScheme == .dark ? 0.14 : 0.10) }
+                        if isActive { return prismAccent.opacity(colorScheme == .dark ? 0.36 : 0.24) }
+                        if isHovered { return prismAccent.opacity(colorScheme == .dark ? 0.15 : 0.10) }
                         return nil
                     }()
                     pillContent

@@ -32,6 +32,8 @@ final class VideoSampleDelegate: NSObject, AVCaptureVideoDataOutputSampleBufferD
     private struct ControlState: Sendable {
         var isFrozen = false
         var needsFreezePixelBuffer = false
+        var freezeGeneration: UInt64 = 0
+        var lastRenderedPixelBuffer: UncheckedSendableBox<CVPixelBuffer>?
         var frozenPixelBuffer: UncheckedSendableBox<CVPixelBuffer>?
         var pendingScreenshots: [ScreenshotRequest] = []
         var pendingOverscanRequests: [OverscanRequest] = []
@@ -110,10 +112,78 @@ final class VideoSampleDelegate: NSObject, AVCaptureVideoDataOutputSampleBufferD
             pending = nil
             return current
         }
-        guard let buffer = boxed?.value else { return }
+        guard let boxed else { return }
+        controlState.withLock { state in
+            if !state.isFrozen {
+                state.lastRenderedPixelBuffer = boxed
+            }
+        }
+        let buffer = boxed.value
         let tracker = latencyTracker
         renderer?.render(pixelBuffer: buffer) { gpuDuration in
             tracker.recordRenderDuration(gpuDuration)
+        }
+    }
+
+    /// Deep-copies a capture-pool `CVPixelBuffer` (and its color attachments) into a standalone
+    /// buffer so holding a frozen frame never pins an `AVCaptureVideoDataOutput` pool IOSurface.
+    private static func copyPixelBuffer(_ source: CVPixelBuffer) -> CVPixelBuffer? {
+        let width = CVPixelBufferGetWidth(source)
+        let height = CVPixelBufferGetHeight(source)
+        let pixelFormat = CVPixelBufferGetPixelFormatType(source)
+        let attrs: [String: Any] = [
+            kCVPixelBufferMetalCompatibilityKey as String: true,
+            kCVPixelBufferIOSurfacePropertiesKey as String: [:]
+        ]
+        var copyOut: CVPixelBuffer?
+        guard CVPixelBufferCreate(kCFAllocatorDefault, width, height, pixelFormat, attrs as CFDictionary, &copyOut) == kCVReturnSuccess,
+              let dst = copyOut else {
+            return nil
+        }
+
+        CVPixelBufferLockBaseAddress(source, .readOnly)
+        CVPixelBufferLockBaseAddress(dst, [])
+        defer {
+            CVPixelBufferUnlockBaseAddress(dst, [])
+            CVPixelBufferUnlockBaseAddress(source, .readOnly)
+        }
+
+        let planeCount = CVPixelBufferGetPlaneCount(source)
+        if planeCount == 0 {
+            guard let srcBase = CVPixelBufferGetBaseAddress(source),
+                  let dstBase = CVPixelBufferGetBaseAddress(dst) else {
+                return nil
+            }
+            let srcStride = CVPixelBufferGetBytesPerRow(source)
+            let dstStride = CVPixelBufferGetBytesPerRow(dst)
+            let copyBytes = min(srcStride, dstStride)
+            for row in 0..<height {
+                memcpy(dstBase.advanced(by: row * dstStride), srcBase.advanced(by: row * srcStride), copyBytes)
+            }
+        } else {
+            for plane in 0..<planeCount {
+                guard let srcBase = CVPixelBufferGetBaseAddressOfPlane(source, plane),
+                      let dstBase = CVPixelBufferGetBaseAddressOfPlane(dst, plane) else {
+                    return nil
+                }
+                let srcStride = CVPixelBufferGetBytesPerRowOfPlane(source, plane)
+                let dstStride = CVPixelBufferGetBytesPerRowOfPlane(dst, plane)
+                let planeHeight = min(CVPixelBufferGetHeightOfPlane(source, plane), CVPixelBufferGetHeightOfPlane(dst, plane))
+                let copyBytes = min(srcStride, dstStride)
+                for row in 0..<planeHeight {
+                    memcpy(dstBase.advanced(by: row * dstStride), srcBase.advanced(by: row * srcStride), copyBytes)
+                }
+            }
+        }
+
+        CVBufferPropagateAttachments(source, dst)
+        return dst
+    }
+
+    /// Test helper: awaits until any queued render work on `renderQueue` has completed.
+    func drainRenderQueue() async {
+        await withCheckedContinuation { cont in
+            renderQueue.async { cont.resume() }
         }
     }
 
@@ -122,17 +192,40 @@ final class VideoSampleDelegate: NSObject, AVCaptureVideoDataOutputSampleBufferD
     }
 
     func setFrozen(_ frozen: Bool) {
-        controlState.withLock { state in
+        if frozen {
+            // Stop any unrendered frame from replacing what is already on screen.
+            clearPendingRenderFrame()
+        }
+        let copyJob: (buffer: UncheckedSendableBox<CVPixelBuffer>, generation: UInt64)? = controlState.withLock { state in
             state.isFrozen = frozen
+            state.freezeGeneration &+= 1
             if frozen {
-                state.needsFreezePixelBuffer = true
+                if let lastRendered = state.lastRenderedPixelBuffer {
+                    state.frozenPixelBuffer = lastRendered
+                    state.needsFreezePixelBuffer = false
+                    return (lastRendered, state.freezeGeneration)
+                } else {
+                    state.needsFreezePixelBuffer = true
+                    return nil
+                }
             } else {
                 state.needsFreezePixelBuffer = false
                 state.frozenPixelBuffer = nil
+                return nil
             }
         }
-        if frozen {
-            clearPendingRenderFrame()
+        if let copyJob {
+            // Immediately replace the pool-backed reference with an off-pool copy so freezing
+            // indefinitely never starves AVFoundation's capture buffer pool.
+            snapshotQueue.async { [weak self] in
+                guard let self, let copied = Self.copyPixelBuffer(copyJob.buffer.value) else { return }
+                let boxedCopy = UncheckedSendableBox(copied)
+                self.controlState.withLock { state in
+                    if state.isFrozen && state.freezeGeneration == copyJob.generation {
+                        state.frozenPixelBuffer = boxedCopy
+                    }
+                }
+            }
         }
     }
 
@@ -143,6 +236,7 @@ final class VideoSampleDelegate: NSObject, AVCaptureVideoDataOutputSampleBufferD
             let oReqs = state.pendingOverscanRequests
             state.pendingScreenshots.removeAll()
             state.pendingOverscanRequests.removeAll()
+            state.lastRenderedPixelBuffer = nil
             state.frozenPixelBuffer = nil
             state.needsFreezePixelBuffer = false
             return (sReqs, oReqs)
@@ -200,7 +294,32 @@ final class VideoSampleDelegate: NSObject, AVCaptureVideoDataOutputSampleBufferD
             return processed
         }
         let ciImage = CIImage(cvPixelBuffer: pixelBuffer)
+        if let hdrColorSpace = rawHDRColorSpace(for: pixelBuffer) {
+            return ciContext.createCGImage(
+                ciImage,
+                from: ciImage.extent,
+                format: .RGBA16,
+                colorSpace: hdrColorSpace
+            )
+        }
         return ciContext.createCGImage(ciImage, from: ciImage.extent)
+    }
+
+    private static func rawHDRColorSpace(for pixelBuffer: CVPixelBuffer) -> CGColorSpace? {
+        guard let transfer = CVBufferCopyAttachment(
+            pixelBuffer,
+            kCVImageBufferTransferFunctionKey,
+            nil
+        ) else {
+            return nil
+        }
+        if CFEqual(transfer, kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ) {
+            return CGColorSpace(name: CGColorSpace.itur_2100_PQ)
+        }
+        if CFEqual(transfer, kCVImageBufferTransferFunction_ITU_R_2100_HLG) {
+            return CGColorSpace(name: CGColorSpace.itur_2100_HLG)
+        }
+        return nil
     }
 
     func captureOutput(
@@ -217,11 +336,22 @@ final class VideoSampleDelegate: NSObject, AVCaptureVideoDataOutputSampleBufferD
             return
         }
 
+        // Filter uninitialized startup frames BEFORE consuming pending screenshot/overscan requests
+        // or updating frozen/rendered buffers, so requests are never silently dropped on a blank frame.
+        let inspectStartup = controlState.withLock { $0.startupFramesToInspect > 0 }
+        if inspectStartup {
+            if CaptureEngine.isUninitializedYUVFrame(pixelBuffer) {
+                controlState.withLock { $0.startupFramesToInspect = max(0, $0.startupFramesToInspect - 1) }
+                return
+            } else {
+                controlState.withLock { $0.startupFramesToInspect = 0 }
+            }
+        }
+
         // Single unfair-lock acquisition for all hot-path state flags.
         let boxedPixelBuffer = UncheckedSendableBox(pixelBuffer)
-        let (inspectStartup, frozen, captureFreezeFrame, screenshotRequests, overscanRequests) = controlState.withLock {
-            state -> (Bool, Bool, Bool, [ScreenshotRequest], [OverscanRequest]) in
-            let inspect = state.startupFramesToInspect > 0
+        let (frozen, captureFreezeFrame, freezeGen, screenshotRequests, overscanRequests) = controlState.withLock {
+            state -> (Bool, Bool, UInt64, [ScreenshotRequest], [OverscanRequest]) in
             let isFrozen = state.isFrozen
             let captureFreeze = state.needsFreezePixelBuffer
             if captureFreeze {
@@ -244,15 +374,18 @@ final class VideoSampleDelegate: NSObject, AVCaptureVideoDataOutputSampleBufferD
             if captureFreeze && isFrozen {
                 state.frozenPixelBuffer = boxedPixelBuffer
             }
-            return (inspect, isFrozen, captureFreeze, sReqs, oReqs)
+            return (isFrozen, captureFreeze, state.freezeGeneration, sReqs, oReqs)
         }
 
-        if inspectStartup {
-            if CaptureEngine.isUninitializedYUVFrame(pixelBuffer) {
-                controlState.withLock { $0.startupFramesToInspect = max(0, $0.startupFramesToInspect - 1) }
-                return
-            } else {
-                controlState.withLock { $0.startupFramesToInspect = 0 }
+        if captureFreezeFrame && frozen {
+            snapshotQueue.async { [weak self] in
+                guard let self, let copied = Self.copyPixelBuffer(boxedPixelBuffer.value) else { return }
+                let boxedCopy = UncheckedSendableBox(copied)
+                self.controlState.withLock { state in
+                    if state.isFrozen && state.freezeGeneration == freezeGen {
+                        state.frozenPixelBuffer = boxedCopy
+                    }
+                }
             }
         }
 

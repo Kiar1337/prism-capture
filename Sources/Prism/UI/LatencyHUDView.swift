@@ -10,6 +10,7 @@ struct LatencyHUDView: View {
     let scalingFilter: ScalingFilter
     let vsyncEnabled: Bool
     let showDebugInfo: Bool
+    @Environment(\.prismAccent) private var prismAccent
 
     var body: some View {
         let s = engine.stats
@@ -47,7 +48,7 @@ struct LatencyHUDView: View {
                 } else if colorSpaceMode != .auto {
                     Text(colorSpaceMode.label)
                         .font(.system(.caption2, design: .monospaced))
-                        .foregroundStyle(Color.accentColor)
+                        .foregroundStyle(prismAccent)
                 }
             }
 
@@ -58,7 +59,7 @@ struct LatencyHUDView: View {
                     value: String(format: "%.2f ms", s.renderTimeMs),
                     valueColor: gpuElevated ? .orange : .white.opacity(0.92)
                 )
-                .help("Metal GPU render time from submission to completion")
+                .help("Total preview render time including drawable wait, CPU encoding, and GPU completion")
 
                 metricLabel(
                     title: "Capture",
@@ -84,19 +85,19 @@ struct LatencyHUDView: View {
                 }
 
                 if vsyncEnabled {
-                    hudPill(icon: "display.2", label: "VSync", tint: Color.accentColor)
+                    hudPill(icon: "display.2", label: "VSync", tint: prismAccent)
                 }
                 if scalingFilter == .metalFX {
-                    hudPill(icon: "sparkles", label: "MetalFX", tint: Color.accentColor)
+                    hudPill(icon: "sparkles", label: "MetalFX", tint: prismAccent)
                 }
                 if engine.isReplayBufferActive {
-                    hudPill(icon: "arrow.counterclockwise.circle.fill", label: "Replay \(engine.replayBufferSeconds)s", tint: Color.accentColor)
+                    hudPill(icon: "arrow.counterclockwise.circle.fill", label: "Replay \(engine.replayBufferSeconds)s", tint: prismAccent)
                 }
                 if engine.autoBandwidthAdaptation {
                     hudPill(
                         icon: "bolt.badge.clock.fill",
                         label: "Auto Comp",
-                        tint: engine.bottleneckStatusMessage != nil ? .orange : Color.accentColor
+                        tint: engine.bottleneckStatusMessage != nil ? .orange : prismAccent
                     )
                 }
             }

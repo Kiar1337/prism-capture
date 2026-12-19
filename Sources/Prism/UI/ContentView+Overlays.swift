@@ -5,30 +5,7 @@ extension ContentView {
     // MARK: - Splash & Permission Views
 
     var splashBackground: some View {
-        let base = colorScheme == .dark
-            ? Color(red: 0.055, green: 0.06, blue: 0.08)
-            : Color(red: 0.92, green: 0.94, blue: 0.97)
-        return ZStack {
-            base
-            RadialGradient(
-                colors: [
-                    Color.accentColor.opacity(colorScheme == .dark ? 0.16 : 0.14),
-                    Color.clear
-                ],
-                center: .topLeading,
-                startRadius: 20,
-                endRadius: 680
-            )
-            RadialGradient(
-                colors: [
-                    Color.indigo.opacity(colorScheme == .dark ? 0.14 : 0.10),
-                    Color.clear
-                ],
-                center: .bottomTrailing,
-                startRadius: 30,
-                endRadius: 620
-            )
-        }
+        PrismAuroraBackgroundView()
     }
 
     var permissionCheckingView: some View {
@@ -200,7 +177,7 @@ extension ContentView {
             formatID: format?.id,
             formatSummary: format?.displayName ?? "Default",
             audioDeviceID: engine.selectedAudioDeviceID,
-            audioOutputDeviceID: engine.selectedOutputDeviceID,
+            audioOutputDeviceID: engine.preferredOutputDeviceID,
             volume: engine.volume,
             isMuted: engine.isMuted,
             audioDelayMs: engine.audioDelayMs,
@@ -235,7 +212,11 @@ extension ContentView {
         let bundleURL = Bundle.main.bundleURL
         let config = NSWorkspace.OpenConfiguration()
         config.createsNewApplicationInstance = true
-        NSWorkspace.shared.openApplication(at: bundleURL, configuration: config) { _, _ in
+        NSWorkspace.shared.openApplication(at: bundleURL, configuration: config) { app, error in
+            guard app != nil, error == nil else {
+                PrismLog.lifecycle.error("Relaunch failed: \(error?.localizedDescription ?? "unknown error", privacy: .private)")
+                return
+            }
             Task { @MainActor in
                 NSApp.terminate(nil)
             }

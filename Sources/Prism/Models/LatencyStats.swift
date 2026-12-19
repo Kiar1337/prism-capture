@@ -71,6 +71,7 @@ public struct LatencySnapshot: Sendable, Equatable {
 public final class LatencyTracker: Sendable {
     private struct State {
         var lastFrameHostSeconds: Double = 0
+        var lastFrameWallUptimeNs: UInt64 = 0
         var peakWindowStartSeconds: Double = 0
         var smoothedFPS: Double = 0
         var targetFPS: Double = 0
@@ -149,21 +150,19 @@ public final class LatencyTracker: Sendable {
             if state.lastFrameHostSeconds > 0 {
                 let delta = nowSeconds - state.lastFrameHostSeconds
                 if delta > 0.0005 && delta < 2.0 {
-                    let instantFPS = 1.0 / delta
                     let instantIntervalMs = delta * 1000.0
                     let alpha = 0.15
-                    state.smoothedFPS = state.smoothedFPS == 0
-                        ? instantFPS
-                        : state.smoothedFPS * (1.0 - alpha) + instantFPS * alpha
                     state.smoothedIntervalMs = state.smoothedIntervalMs == 0
                         ? instantIntervalMs
                         : state.smoothedIntervalMs * (1.0 - alpha) + instantIntervalMs * alpha
+                    state.smoothedFPS = state.smoothedIntervalMs > 0 ? (1000.0 / state.smoothedIntervalMs) : 0
                     if instantIntervalMs > state.maxIntervalMs {
                         state.maxIntervalMs = instantIntervalMs
                     }
                 }
             }
             state.lastFrameHostSeconds = nowSeconds
+            state.lastFrameWallUptimeNs = DispatchTime.now().uptimeNanoseconds
 
             let alpha = 0.2
             if let renderMs {
@@ -234,12 +233,15 @@ public final class LatencyTracker: Sendable {
         }
     }
 
-    public func snapshot() -> LatencySnapshot {
+    public func snapshot(nowUptimeNs: UInt64 = DispatchTime.now().uptimeNanoseconds) -> LatencySnapshot {
         lock.withLock { state in
-            LatencySnapshot(
-                fps: state.smoothedFPS,
+            let isStale = state.lastFrameWallUptimeNs > 0
+                && nowUptimeNs > state.lastFrameWallUptimeNs
+                && (nowUptimeNs - state.lastFrameWallUptimeNs) > 1_500_000_000
+            return LatencySnapshot(
+                fps: isStale ? 0 : state.smoothedFPS,
                 targetFPS: state.targetFPS,
-                frameIntervalMs: state.smoothedIntervalMs,
+                frameIntervalMs: isStale ? 0 : state.smoothedIntervalMs,
                 maxIntervalMs: state.maxIntervalMs,
                 renderTimeMs: state.smoothedRenderMs,
                 peakRenderTimeMs: state.peakRenderMs,

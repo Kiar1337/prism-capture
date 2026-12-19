@@ -106,7 +106,7 @@
   <rect x="44" y="384" width="552" height="104" rx="14" fill="#191324" stroke="#533175" stroke-width="1.4"/>
   <text x="62" y="410" class="section" fill="#c084fc">SWIFTUI INTERFACE  (PrismApp + UI/)</text>
   <text x="62" y="436" class="title">Adaptive Liquid Glass UI</text>
-  <text x="62" y="458" class="sub">Home Launcher (Sources &amp; Presets)  ·  Floating Control Bar &amp; 4 Popovers</text>
+  <text x="62" y="458" class="sub">Home Launcher (Click-to-Preview &amp; Backdrop)  ·  Control Bar &amp; 4 Popovers</text>
   <text x="62" y="476" class="sub">10 Hz Isolated Telemetry HUD  ·  macOS Settings  ·  Apple Help Book</text>
 
   <!-- Models Card -->
@@ -124,10 +124,10 @@
 
   <!-- 5 clean columns -->
   <g transform="translate(62, 556)">
-    <text x="0" y="0" class="folder mono" fill="#7dd3fc">Sources/Prism/Capture/ (18)</text>
+    <text x="0" y="0" class="folder mono" fill="#7dd3fc">Sources/Prism/Capture/ (19)</text>
     <text x="0" y="18" class="files">CaptureEngine (+Session/Media/Mon),</text>
     <text x="0" y="34" class="files">AudioEngine (+Devices/PCM/Ring),</text>
-    <text x="0" y="50" class="files">Recording, Replay (+Seg/Exp), USB</text>
+    <text x="0" y="50" class="files">Recording, Replay, PreviewCtrl, USB</text>
 
     <text x="234" y="0" class="folder mono" fill="#fdba74">Sources/Prism/Rendering/ (9)</text>
     <text x="234" y="18" class="files">MetalRenderer (+Preview/Encoding/</text>
@@ -139,9 +139,9 @@
     <text x="466" y="34" class="files">Profiles, Prefs, DeviceInfo, Stats,</text>
     <text x="466" y="50" class="files">Concurrency, Notice, Log, Quit</text>
 
-    <text x="684" y="0" class="folder mono" fill="#d8b4fe">Sources/Prism/UI/ (16)</text>
-    <text x="684" y="18" class="files">Content (+Overlays), HUD, Chrome,</text>
-    <text x="684" y="34" class="files">Launcher, ControlBar, 4 Popovers,</text>
+    <text x="684" y="0" class="folder mono" fill="#d8b4fe">Sources/Prism/UI/ (18)</text>
+    <text x="684" y="18" class="files">Content, HUD, Chrome, AuroraBG,</text>
+    <text x="684" y="34" class="files">Launcher (+Preview), Bar, 4 Popovers,</text>
     <text x="684" y="50" class="files">Settings, Glass &amp; Scroll Helpers</text>
 
     <text x="896" y="0" class="folder mono" fill="#86efac">Resources / Tests / Root</text>

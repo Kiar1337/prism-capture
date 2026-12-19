@@ -75,6 +75,7 @@ extension ReplayBufferManager {
 
         do {
             if try videoSink.appendImmediately(sampleBuffer) {
+                state.consecutiveSegmentFailures = 0
                 seg.lastVideoPTS = pts
                 let duration = CMSampleBufferGetDuration(sampleBuffer)
                 if duration.isValid, duration.isNumeric, duration > .zero {
@@ -86,6 +87,7 @@ extension ReplayBufferManager {
             }
         } catch {
             cancelSegmentLocked(seg, state: state)
+            recordSegmentFailureLocked(state: state)
         }
     }
 
@@ -178,6 +180,7 @@ extension ReplayBufferManager {
                 }
                 do {
                     if try pSink.appendImmediately(boxedRendered.value, with: pts) {
+                        state.consecutiveSegmentFailures = 0
                         targetSegment.lastVideoPTS = pts
                         if duration.isValid, duration.isNumeric, duration > .zero {
                             targetSegment.lastVideoDuration = duration
@@ -190,6 +193,7 @@ extension ReplayBufferManager {
                     }
                 } catch {
                     self.cancelSegmentLocked(targetSegment, state: state)
+                    self.recordSegmentFailureLocked(state: state)
                 }
             }
         }
@@ -222,11 +226,13 @@ extension ReplayBufferManager {
                 try AssetWriterBridge.start(seg.writer, errorDomain: "Prism.ReplayBuffer")
             } catch {
                 cancelSegmentLocked(seg, state: state)
+                recordSegmentFailureLocked(state: state)
                 return false
             }
         }
         guard seg.writer.status == .writing else {
             cancelSegmentLocked(seg, state: state)
+            recordSegmentFailureLocked(state: state)
             return false
         }
         seg.writer.startSession(atSourceTime: pts)
@@ -294,9 +300,25 @@ extension ReplayBufferManager {
     /// Opens the next segment synchronously (used when no spare is ready or being prepared).
     private func openNextSegmentLocked(state: WriterState) {
         dispatchPrecondition(condition: .onQueue(writerQueue))
-        guard let spec = makeSegmentSpecLocked(state: state),
-              let segment = Self.buildSegment(spec, startWriting: false) else { return }
+        guard let spec = makeSegmentSpecLocked(state: state) else { return }
+        guard let segment = Self.buildSegment(spec, startWriting: false) else {
+            recordSegmentFailureLocked(state: state)
+            return
+        }
         installSegmentLocked(segment, state: state)
+    }
+
+    private func recordSegmentFailureLocked(state: WriterState) {
+        dispatchPrecondition(condition: .onQueue(writerQueue))
+        state.consecutiveSegmentFailures += 1
+        guard state.consecutiveSegmentFailures >= 5 else { return }
+        PrismLog.replay.error("Instant Replay disarmed after \(state.consecutiveSegmentFailures) consecutive encoder failures")
+        fastState.withLock {
+            $0.isArmed = false
+            $0.isSavePending = false
+        }
+        teardownLocked(removeDirectory: true, state: state)
+        onReplayError?("Instant Replay stopped after repeated encoder failures.")
     }
 
     private func installSegmentLocked(_ segment: PreparedSegment, state: WriterState) {
@@ -314,10 +336,12 @@ extension ReplayBufferManager {
         let url = sessionDir.appendingPathComponent(String(format: "seg-%05d.mp4", state.segmentIndex))
         try? FileManager.default.removeItem(at: url)
 
-        let codecType: AVVideoCodecType = (state.codec == .hevc) ? .hevc : .h264
-        let isProcessedHDR = state.includeEffects
-            && (state.colorSpaceMode.isHDR || (state.colorSpaceMode == .auto && state.hdrSignalDetected))
+        let isHDR = state.colorSpaceMode.isHDR
+            || (state.colorSpaceMode == .auto && state.hdrSignalDetected)
+        let isProcessedHDR = state.includeEffects && isHDR
         let useTenBit = state.includeEffects ? isProcessedHDR : (state.sourceFormat?.isTenBit ?? false)
+        let effectiveCodec = RecordingManager.resolvedCodec(for: state.codec, isHDR: isHDR || useTenBit)
+        let codecType: AVVideoCodecType = (effectiveCodec == .hevc) ? .hevc : .h264
 
         var compression: [String: Any] = [
             AVVideoAverageBitRateKey: state.bitrateMbps * 1_000_000,
@@ -325,7 +349,7 @@ extension ReplayBufferManager {
             AVVideoMaxKeyFrameIntervalKey: 60,
             AVVideoAllowFrameReorderingKey: false
         ]
-        if state.codec == .hevc, useTenBit {
+        if effectiveCodec == .hevc, useTenBit {
             compression[AVVideoProfileLevelKey] = kVTProfileLevel_HEVC_Main10_AutoLevel as String
         }
 

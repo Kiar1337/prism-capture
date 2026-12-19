@@ -14,6 +14,7 @@ struct DisplayPopoverView: View {
     private static let heightStorageKey = "prism.displayPopoverHeight"
 
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.prismAccent) private var prismAccent
     @State private var popoverHeight: CGFloat = {
         let saved = UserDefaults.standard.double(forKey: DisplayPopoverView.heightStorageKey)
         return saved >= Double(DisplayPopoverView.minPopoverHeight) ? CGFloat(saved) : DisplayPopoverView.defaultPopoverHeight
@@ -24,7 +25,6 @@ struct DisplayPopoverView: View {
     @State private var isScrolling = false
     @State private var scrollHideTask: Task<Void, Never>?
     @State private var scrollController = PopoverScrollController()
-    @State private var showColorSpaceDropdown = false
     @State private var isNamingProfile = false
     @State private var profileName = ""
     @State private var showSavedFeedback = false
@@ -117,7 +117,7 @@ struct DisplayPopoverView: View {
                 )
             }
         }
-        .frame(minWidth: 345, idealWidth: 365, maxWidth: 385)
+        .frame(minWidth: 355, idealWidth: 370, maxWidth: 390)
         .onDisappear {
             scrollHideTask?.cancel()
             scrollHideTask = nil
@@ -142,36 +142,33 @@ struct DisplayPopoverView: View {
     }
 
     private var contentBody: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        VStack(alignment: .leading, spacing: 10) {
             Text("Display & Latency")
                 .font(.headline)
 
-            PopoverSectionCard {
+            PopoverSectionCard(spacing: 8) {
                 let isAnamorphic = (display.aspectRatioOverride == .anamorphic16x9)
 
-                VStack(alignment: .leading, spacing: 5) {
-                    Text("Aspect Ratio")
-                        .font(.caption)
-                        .foregroundStyle(DesignSurfaceTokens.secondaryText(for: colorScheme))
-                    AnimatedSegmentedControl(
-                        options: AspectRatioOverride.standardCases,
-                        selection: $display.aspectRatioOverride,
-                        label: { $0.rawValue }
-                    )
-                    .disabled(isAnamorphic)
-                    .opacity(isAnamorphic ? 0.42 : 1.0)
-                    .help(
-                        isAnamorphic
-                            ? "Turn off Anamorphic 4:3 → 16:9 to select a standard aspect ratio"
-                            : "Lock frame proportions (4:3 for retro consoles, 16:9 widescreen) or match the capture signal automatically"
-                    )
-                }
+                PopoverDropdownRow(
+                    label: "Aspect Ratio",
+                    title: isAnamorphic ? "Anamorphic" : display.aspectRatioOverride.rawValue,
+                    options: AspectRatioOverride.standardCases.map { DropdownMenuOption(value: $0, title: $0.rawValue) },
+                    selection: $display.aspectRatioOverride,
+                    menuWidth: 158
+                )
+                .disabled(isAnamorphic)
+                .opacity(isAnamorphic ? 0.42 : 1.0)
+                .help(
+                    isAnamorphic
+                        ? "Turn off Anamorphic 4:3 → 16:9 to select a standard aspect ratio"
+                        : "Lock frame proportions (4:3 for retro consoles, 16:9 widescreen) or match the capture signal automatically"
+                )
 
                 HStack(spacing: 8) {
                     Image(systemName: "crop")
                         .foregroundStyle(
                             isAnamorphic
-                                ? AnyShapeStyle(Color.accentColor)
+                                ? AnyShapeStyle(prismAccent)
                                 : AnyShapeStyle(DesignSurfaceTokens.secondaryText(for: colorScheme))
                         )
                     VStack(alignment: .leading, spacing: 1) {
@@ -235,7 +232,7 @@ struct DisplayPopoverView: View {
                                     !engine.isRunning
                                         ? AnyShapeStyle(Color.secondary)
                                         : (isAutoActive
-                                            ? AnyShapeStyle(Color.accentColor)
+                                            ? AnyShapeStyle(prismAccent)
                                             : AnyShapeStyle(DesignSurfaceTokens.secondaryText(for: colorScheme)))
                                 )
                             }
@@ -267,30 +264,24 @@ struct DisplayPopoverView: View {
                 }
             }
 
-            PopoverSectionCard {
-                VStack(alignment: .leading, spacing: 5) {
-                    Text("Scaling")
-                        .font(.caption)
-                        .foregroundStyle(DesignSurfaceTokens.secondaryText(for: colorScheme))
-                    AnimatedSegmentedControl(
-                        options: ScalingMode.allCases,
-                        selection: $display.scalingMode,
-                        label: { $0.rawValue }
-                    )
-                    .help("Fit keeps the full image visible; Fill zooms to cover the window; Integer locks crisp 1×/2×/3× pixel multiples")
-                }
+            PopoverSectionCard(spacing: 8) {
+                PopoverDropdownRow(
+                    label: "Scaling",
+                    title: display.scalingMode.rawValue,
+                    options: ScalingMode.allCases.map { DropdownMenuOption(value: $0, title: $0.rawValue) },
+                    selection: $display.scalingMode,
+                    menuWidth: 158
+                )
+                .help("Fit keeps the full image visible; Fill zooms to cover the window; Integer locks crisp 1×/2×/3× pixel multiples")
 
-                VStack(alignment: .leading, spacing: 5) {
-                    Text("Filter")
-                        .font(.caption)
-                        .foregroundStyle(DesignSurfaceTokens.secondaryText(for: colorScheme))
-                    AnimatedSegmentedControl(
-                        options: ScalingFilter.allCases,
-                        selection: $display.scalingFilter,
-                        label: { $0.label }
-                    )
-                    .help("Bicubic sharpens HD menus, Smooth softens scaled video, Pixel preserves crisp pixel art, and MetalFX uses Apple GPU spatial upscaling (up to 2×) for cleaner edges at higher GPU cost")
-                }
+                PopoverDropdownRow(
+                    label: "Filter",
+                    title: display.scalingFilter.label,
+                    options: ScalingFilter.allCases.map { DropdownMenuOption(value: $0, title: $0.label) },
+                    selection: $display.scalingFilter,
+                    menuWidth: 158
+                )
+                .help("Bicubic sharpens HD menus, Smooth softens scaled video, Pixel preserves crisp pixel art, and MetalFX uses Apple GPU spatial upscaling (up to 2×) for cleaner edges at higher GPU cost")
 
                 let isPixelFilter = display.scalingFilter == .pixel
                 VStack(alignment: .leading, spacing: 2) {
@@ -314,67 +305,46 @@ struct DisplayPopoverView: View {
                               : "Contrast-adaptive luma sharpening that restores crispness on soft or compressed feeds without edge halos")
                 }
 
-                VStack(alignment: .leading, spacing: 5) {
-                    Text("Composite Sharpness")
-                        .font(.caption)
-                        .foregroundStyle(DesignSurfaceTokens.secondaryText(for: colorScheme))
-                    AnimatedSegmentedControl(
-                        options: CompositeFilterMode.allCases,
-                        selection: $display.compositeFilter,
-                        label: { $0.label }
-                    )
-                    .help("Recovers crisp luma detail from soft composite or S-Video capture sources without edge ringing")
-                }
+                PopoverDropdownRow(
+                    label: "Composite Sharpness",
+                    title: display.compositeFilter.label,
+                    options: CompositeFilterMode.allCases.map { DropdownMenuOption(value: $0, title: $0.label) },
+                    selection: $display.compositeFilter,
+                    menuWidth: 158
+                )
+                .help("Recovers crisp luma detail from soft composite or S-Video capture sources without edge ringing")
             }
 
-            PopoverSectionCard {
-                VStack(alignment: .leading, spacing: 5) {
-                    Text("Color Range")
-                        .font(.caption)
-                        .foregroundStyle(DesignSurfaceTokens.secondaryText(for: colorScheme))
-                    AnimatedSegmentedControl(
-                        options: ColorRangeOverride.allCases,
-                        selection: $display.colorRangeOverride,
-                        label: { $0.label }
-                    )
-                    .help("Match Limited (16–235) console HDMI output or Full (0–255) PC levels to prevent washed-out or crushed blacks")
-                }
+            PopoverSectionCard(spacing: 8) {
+                let isEDRActive = display.colorSpaceMode.isHDR || (display.colorSpaceMode == .auto && engine.isHDRSignalDetected)
+                PopoverDropdownRow(
+                    label: "Color Space",
+                    badge: isEDRActive ? "EDR" : nil,
+                    badgeColor: .yellow,
+                    title: display.colorSpaceMode.label,
+                    options: ColorSpaceMode.allCases.map { DropdownMenuOption(value: $0, title: $0.label) },
+                    selection: $display.colorSpaceMode,
+                    menuWidth: 158
+                )
+                .help("Match signal color primaries automatically or force Rec.709, Display P3, or BT.2020 HDR (PQ / HLG)")
 
-                VStack(alignment: .leading, spacing: 5) {
-                    HStack(spacing: 8) {
-                        Text("Color Space / HDR")
-                            .font(.caption)
-                            .foregroundStyle(DesignSurfaceTokens.secondaryText(for: colorScheme))
-                        if display.colorSpaceMode.isHDR || (display.colorSpaceMode == .auto && engine.isHDRSignalDetected) {
-                            Text("EDR")
-                                .font(.caption2.bold())
-                                .foregroundStyle(.yellow)
-                                .padding(.horizontal, 5)
-                                .padding(.vertical, 1)
-                                .background(.yellow.opacity(0.18), in: Capsule())
-                        }
-                    }
+                PopoverDropdownRow(
+                    label: "Color Range",
+                    title: display.colorRangeOverride.label,
+                    options: ColorRangeOverride.allCases.map { DropdownMenuOption(value: $0, title: $0.label) },
+                    selection: $display.colorRangeOverride,
+                    menuWidth: 158
+                )
+                .help("Match Limited (16–235) console HDMI output or Full (0–255) PC levels to prevent washed-out or crushed blacks")
 
-                    RecessedDropdownMenu(
-                        title: display.colorSpaceMode.label,
-                        options: ColorSpaceMode.allCases.map { DropdownMenuOption(value: $0, title: $0.label) },
-                        selection: $display.colorSpaceMode,
-                        isExpanded: $showColorSpaceDropdown
-                    )
-                    .help("Match signal color primaries automatically or force Rec.709, Display P3, or BT.2020 HDR (PQ / HLG)")
-                }
-
-                VStack(alignment: .leading, spacing: 5) {
-                    Text("Deinterlacing (0 Added Frames)")
-                        .font(.caption)
-                        .foregroundStyle(DesignSurfaceTokens.secondaryText(for: colorScheme))
-                    AnimatedSegmentedControl(
-                        options: DeinterlaceMode.allCases,
-                        selection: $display.deinterlaceMode,
-                        label: { $0.label }
-                    )
-                    .help("Removes horizontal combing artifacts from 480i/1080i interlaced sources with zero added frame delay")
-                }
+                PopoverDropdownRow(
+                    label: "Deinterlacing",
+                    title: display.deinterlaceMode.label,
+                    options: DeinterlaceMode.allCases.map { DropdownMenuOption(value: $0, title: $0.label) },
+                    selection: $display.deinterlaceMode,
+                    menuWidth: 158
+                )
+                .help("Removes horizontal combing artifacts from 480i/1080i interlaced sources with zero added frame delay")
             }
 
             PopoverSectionCard {
@@ -382,7 +352,7 @@ struct DisplayPopoverView: View {
                     Image(systemName: "display.2")
                         .foregroundStyle(
                             display.vsyncEnabled
-                                ? AnyShapeStyle(Color.accentColor)
+                                ? AnyShapeStyle(prismAccent)
                                 : AnyShapeStyle(DesignSurfaceTokens.secondaryText(for: colorScheme))
                         )
                     Text("VSync (Tear-Free, +1 Frame)")
@@ -399,7 +369,7 @@ struct DisplayPopoverView: View {
                     Image(systemName: engine.autoBandwidthAdaptation ? "bolt.badge.clock.fill" : "bolt.slash")
                         .foregroundStyle(
                             engine.autoBandwidthAdaptation
-                                ? AnyShapeStyle(Color.accentColor)
+                                ? AnyShapeStyle(prismAccent)
                                 : AnyShapeStyle(DesignSurfaceTokens.secondaryText(for: colorScheme))
                         )
                         .contentTransition(.symbolEffect(.replace))

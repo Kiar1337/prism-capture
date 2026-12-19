@@ -102,6 +102,7 @@ public struct RecordingConfig: Equatable, Codable, Sendable {
     public var screenshotFormat: ScreenshotFormat = .png
     public var includeEffectsInScreenshots: Bool = true
     public var includeEffectsInRecordings: Bool = true
+    public var autoSplitRecordingOnHDRSwitch: Bool = false
     public var customDirectory: URL?
 
     public init(
@@ -113,6 +114,7 @@ public struct RecordingConfig: Equatable, Codable, Sendable {
         screenshotFormat: ScreenshotFormat = .png,
         includeEffectsInScreenshots: Bool = true,
         includeEffectsInRecordings: Bool = true,
+        autoSplitRecordingOnHDRSwitch: Bool = false,
         customDirectory: URL? = nil
     ) {
         self.codec = codec
@@ -123,6 +125,7 @@ public struct RecordingConfig: Equatable, Codable, Sendable {
         self.screenshotFormat = screenshotFormat
         self.includeEffectsInScreenshots = includeEffectsInScreenshots
         self.includeEffectsInRecordings = includeEffectsInRecordings
+        self.autoSplitRecordingOnHDRSwitch = autoSplitRecordingOnHDRSwitch
         self.customDirectory = customDirectory
     }
 
@@ -137,6 +140,7 @@ public struct RecordingConfig: Equatable, Codable, Sendable {
         screenshotFormat = (try? container.decodeIfPresent(ScreenshotFormat.self, forKey: .screenshotFormat)) ?? .png
         includeEffectsInScreenshots = (try? container.decodeIfPresent(Bool.self, forKey: .includeEffectsInScreenshots)) ?? true
         includeEffectsInRecordings = (try? container.decodeIfPresent(Bool.self, forKey: .includeEffectsInRecordings)) ?? true
+        autoSplitRecordingOnHDRSwitch = (try? container.decodeIfPresent(Bool.self, forKey: .autoSplitRecordingOnHDRSwitch)) ?? false
         customDirectory = (try? container.decodeIfPresent(URL.self, forKey: .customDirectory))
     }
 

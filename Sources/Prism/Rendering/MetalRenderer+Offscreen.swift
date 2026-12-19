@@ -91,7 +91,10 @@ extension MetalRenderer {
                 resolvedColor: resolvedColor,
                 pathState: &pathState,
                 isPreviewPath: false,
-                options: FrameOptions(allowGhosting: false)
+                options: FrameOptions(
+                    allowGhosting: false,
+                    encodePQForRecording: useHDR
+                )
             ) else {
                 return nil
             }
@@ -99,9 +102,15 @@ extension MetalRenderer {
             commandBuffer.commit()
             commandBuffer.waitUntilCompleted()
             CVMetalTextureCacheFlush(pathState.textureCache, 0)
+            guard commandBuffer.status == .completed else {
+                PrismLog.render.error(
+                    "Snapshot GPU render failed: \(commandBuffer.error?.localizedDescription ?? "status=\(commandBuffer.status.rawValue)", privacy: .private)"
+                )
+                return nil
+            }
 
             let csName: CFString = if useHDR {
-                CGColorSpace.extendedLinearDisplayP3
+                CGColorSpace.itur_2100_PQ
             } else if config.display.colorSpaceMode == .displayP3 || resolvedColor.primaries == 1 {
                 CGColorSpace.displayP3
             } else {
@@ -112,6 +121,16 @@ extension MetalRenderer {
             guard let ciImage = CIImage(mtlTexture: targetTexture, options: [.colorSpace: colorSpace])?
                 .oriented(.downMirrored) else {
                 return nil
+            }
+            if useHDR {
+                // Render into 16-bit RGBA with ITU-R BT.2100 PQ so full HDR dynamic range
+                // (up to 10,000 nits) is preserved instead of clamping to 8-bit SDR.
+                return snapshotCIContext.createCGImage(
+                    ciImage,
+                    from: ciImage.extent,
+                    format: .RGBA16,
+                    colorSpace: colorSpace
+                )
             }
             return snapshotCIContext.createCGImage(ciImage, from: ciImage.extent)
         }

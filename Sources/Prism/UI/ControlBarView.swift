@@ -2,7 +2,9 @@ import SwiftUI
 
 struct ControlBarView: View {
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.prismAccent) private var prismAccent
     @Bindable var engine: CaptureEngine
+    let visibleDevices: [VideoDeviceOption]
     @Binding var display: DisplaySettings
     @Binding var showHUD: Bool
     @Binding var alwaysOnTop: Bool
@@ -41,8 +43,9 @@ struct ControlBarView: View {
                 SourcePopoverButton(
                     isPresented: showSourcePopover,
                     onSetPresented: { showSourcePopover = $0 },
-                    devices: engine.videoDevices,
+                    devices: visibleDevices,
                     selectedDeviceID: engine.selectedVideoDeviceID,
+                    selectedDeviceName: selectedDevice?.localizedName ?? "No Video Device",
                     onSelectDevice: { engine.selectVideoDevice(id: $0) },
                     onRefresh: { engine.refreshDevices(autoSelectIfNeeded: false) }
                 )
@@ -82,7 +85,7 @@ struct ControlBarView: View {
                         .contentTransition(.symbolEffect(.replace))
                 }
                 .buttonStyle(ToolbarPillButtonStyle())
-                .help(engine.isMuted ? "Unmute live audio monitoring (⌘M)" : "Mute live audio monitoring without affecting recordings (⌘M)")
+                .help(engine.isMuted ? "Unmute live audio monitoring (⌘⇧M)" : "Mute live audio monitoring without affecting recordings (⌘⇧M)")
 
                 Button {
                     showAudioPopover.toggle()
@@ -138,7 +141,7 @@ struct ControlBarView: View {
             } label: {
                 HStack(spacing: 5) {
                     Image(systemName: "wand.and.stars")
-                        .foregroundStyle(display.effects.hasAnyEffect ? Color.accentColor : Color.primary)
+                        .foregroundStyle(display.effects.hasAnyEffect ? prismAccent : Color.primary)
                     if !compact {
                         Text("Effects")
                             .font(.callout)
@@ -171,7 +174,7 @@ struct ControlBarView: View {
                     } label: {
                         HStack(spacing: 4) {
                             Image(systemName: "arrow.counterclockwise.circle.fill")
-                                .foregroundStyle(engine.isSavingReplay ? .orange : Color.accentColor)
+                                .foregroundStyle(engine.isSavingReplay ? .orange : prismAccent)
                                 .symbolEffect(.pulse, isActive: engine.isSavingReplay)
                             if !compact {
                                 Text("\(engine.replayBufferSeconds)s")
@@ -200,10 +203,10 @@ struct ControlBarView: View {
                         }
                         .fixedSize(horizontal: true, vertical: false)
                     }
-                    .buttonStyle(ToolbarPillButtonStyle(isActive: engine.isRecording))
-                    // Stopping must stay possible even if capture stopped mid-recording.
-                    .disabled((!engine.isRunning && !engine.isRecording) || engine.isFinalizingRecording)
-                    .help(engine.isRecording ? "Stop video recording and finalize file (⌘⇧R)" : "Start hardware-accelerated video recording (⌘⇧R)")
+                    .buttonStyle(ToolbarPillButtonStyle(isActive: engine.isRecording || engine.isSplittingRecordingForHDR))
+                    // Stopping must stay possible even if capture stopped mid-recording or an HDR split is pending.
+                    .disabled((!engine.isRunning && !engine.isRecording && !engine.isSplittingRecordingForHDR) || (engine.isFinalizingRecording && !engine.isSplittingRecordingForHDR))
+                    .help(engine.isRecording ? "Stop video recording and finalize file (⌘⇧R)" : (engine.isSplittingRecordingForHDR ? "Cancel pending HDR recording restart (⌘⇧R)" : "Start hardware-accelerated video recording (⌘⇧R)"))
 
                     Button {
                         showRecordingPopover.toggle()
@@ -232,7 +235,7 @@ struct ControlBarView: View {
                 showHUD.toggle()
             } label: {
                 Image(systemName: showHUD ? "gauge.with.dots.needle.67percent" : "gauge.with.dots.needle.0percent")
-                    .foregroundStyle(showHUD ? Color.accentColor : DesignSurfaceTokens.secondaryText(for: colorScheme))
+                    .foregroundStyle(showHUD ? prismAccent : DesignSurfaceTokens.secondaryText(for: colorScheme))
                     .contentTransition(.symbolEffect(.replace))
             }
             .buttonStyle(ToolbarPillButtonStyle(isActive: showHUD))
@@ -243,7 +246,7 @@ struct ControlBarView: View {
                 alwaysOnTop.toggle()
             } label: {
                 Image(systemName: alwaysOnTop ? "pin.fill" : "pin")
-                    .foregroundStyle(alwaysOnTop ? Color.accentColor : DesignSurfaceTokens.secondaryText(for: colorScheme))
+                    .foregroundStyle(alwaysOnTop ? prismAccent : DesignSurfaceTokens.secondaryText(for: colorScheme))
                     .contentTransition(.symbolEffect(.replace))
             }
             .buttonStyle(ToolbarPillButtonStyle(isActive: alwaysOnTop))
@@ -273,19 +276,18 @@ private struct SourcePopoverButton: View, Equatable {
     let onSetPresented: (Bool) -> Void
     let devices: [VideoDeviceOption]
     let selectedDeviceID: String?
+    let selectedDeviceName: String
     let onSelectDevice: (String?) -> Void
     let onRefresh: () -> Void
 
     @State private var searchText = ""
+    @Environment(\.prismAccent) private var prismAccent
 
     nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
         lhs.isPresented == rhs.isPresented
             && lhs.devices == rhs.devices
             && lhs.selectedDeviceID == rhs.selectedDeviceID
-    }
-
-    private var selectedDeviceName: String {
-        devices.first(where: { $0.id == selectedDeviceID })?.localizedName ?? "No Video Device"
+            && lhs.selectedDeviceName == rhs.selectedDeviceName
     }
 
     private var filteredDevices: [VideoDeviceOption] {
@@ -303,7 +305,7 @@ private struct SourcePopoverButton: View, Equatable {
         } label: {
             HStack(spacing: 6) {
                 Image(systemName: "cable.connector")
-                    .foregroundStyle(Color.accentColor)
+                    .foregroundStyle(prismAccent)
                     .fixedSize()
                 Text(selectedDeviceName)
                     .font(.callout.weight(.medium))
@@ -378,7 +380,7 @@ private struct SourcePopoverButton: View, Equatable {
                                     HStack(spacing: 9) {
                                         Image(systemName: device.connectionKind.symbolName)
                                             .font(.callout)
-                                            .foregroundStyle(isSelected ? Color.accentColor : .primary.opacity(0.75))
+                                            .foregroundStyle(isSelected ? prismAccent : .primary.opacity(0.75))
                                             .frame(width: 18)
 
                                         VStack(alignment: .leading, spacing: 2) {
@@ -398,7 +400,7 @@ private struct SourcePopoverButton: View, Equatable {
                                         if isSelected {
                                             Image(systemName: "checkmark")
                                                 .font(.caption.weight(.semibold))
-                                                .foregroundStyle(Color.accentColor)
+                                                .foregroundStyle(prismAccent)
                                         }
                                     }
                                     .padding(.horizontal, 8)
@@ -527,16 +529,17 @@ private struct ToolbarPillButtonStyle: ButtonStyle {
         let configuration: Configuration
         let isActive: Bool
         @State private var isHovered = false
+        @Environment(\.prismAccent) private var prismAccent
 
         private var fill: Color {
             if configuration.isPressed { return Color.primary.opacity(0.18) }
-            if isActive { return Color.accentColor.opacity(0.16) }
+            if isActive { return prismAccent.opacity(0.16) }
             if isHovered { return Color.primary.opacity(0.10) }
             return .clear
         }
 
         private var stroke: Color {
-            if isActive { return Color.accentColor.opacity(0.50) }
+            if isActive { return prismAccent.opacity(0.50) }
             if isHovered { return Color.primary.opacity(0.16) }
             return .clear
         }

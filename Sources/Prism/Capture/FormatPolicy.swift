@@ -171,7 +171,7 @@ extension CaptureEngine {
             return audioDevices.first(where: {
                 guard !isVoiceAccessory($0) else { return false }
                 let name = $0.localizedName.lowercased()
-                return name.contains("capture") || name.contains("hdmi") || name.contains("usb")
+                return name.contains("capture") || name.contains("hdmi")
             })
         }
 

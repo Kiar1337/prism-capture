@@ -26,13 +26,21 @@ extension CaptureEngine {
                 if abs(newPeak - self.audioPeakLevel) > 0.002 || (newPeak == 0 && self.audioPeakLevel != 0) {
                     self.audioPeakLevel = newPeak
                 }
-                let hdrDetected = self.renderer?.isHDRSignalDetected ?? false
-                if hdrDetected != self.isHDRSignalDetected {
-                    self.isHDRSignalDetected = hdrDetected
-                }
-                let p3Detected = self.renderer?.isDisplayP3SignalDetected ?? false
-                if p3Detected != self.isDisplayP3SignalDetected {
-                    self.isDisplayP3SignalDetected = p3Detected
+                if let renderer = self.renderer {
+                    let hdrDetected = renderer.isHDRSignalDetected
+                    if hdrDetected != self.isHDRSignalDetected {
+                        self.isHDRSignalDetected = hdrDetected
+                        if self.recordingConfig.colorSpaceMode == .auto && self.isReplayBufferActive {
+                            self.syncReplayBufferState(forceRestart: true)
+                        }
+                        if hdrDetected && self.recordingConfig.colorSpaceMode == .auto {
+                            self.handleHDRTransitionDuringRecording(isManualOverride: false)
+                        }
+                    }
+                    let p3Detected = renderer.isDisplayP3SignalDetected
+                    if p3Detected != self.isDisplayP3SignalDetected {
+                        self.isDisplayP3SignalDetected = p3Detected
+                    }
                 }
                 if self.isRecording, let start = self.recordingStartDate {
                     self.recordingDuration = Date().timeIntervalSince(start)
@@ -71,7 +79,8 @@ extension CaptureEngine {
     private func checkRecordingDiskSpace() {
         guard !isDiskSpaceCheckInFlight else { return }
         isDiskSpaceCheckInFlight = true
-        let saveDir = recordingConfig.effectiveDirectory
+        // Watch the directory of the file actually being written, even if the user changed Save Folder mid-recording.
+        let saveDir = recordingManager.activeOutputURL?.deletingLastPathComponent() ?? recordingConfig.effectiveDirectory
         Task.detached(priority: .utility) { [weak self] in
             let hasSpace = RecordingManager.hasSufficientDiskSpace(
                 at: saveDir,
@@ -96,10 +105,16 @@ extension CaptureEngine {
               !isFormatManuallyOverridden else {
             return
         }
-        let activeConnectionKind = selectedVideoDeviceID.flatMap { id in
-            videoDevices.first(where: { $0.id == id })?.connectionKind
+        let selectedDevice = selectedVideoDeviceID.flatMap { id in
+            videoDevices.first(where: { $0.id == id })
         }
-        if let reason = bandwidthMonitor.evaluate(snapshot: s, connectionKind: activeConnectionKind) {
+        let selectedFormat = selectedDevice?.formats.first(where: { $0.id == selectedFormatID })
+        if let reason = bandwidthMonitor.evaluate(
+            snapshot: s,
+            connectionKind: selectedDevice?.connectionKind,
+            estimatedFormatMbps: selectedFormat?.estimatedBandwidthMbps,
+            usbLink: selectedDevice?.usbLink
+        ) {
             attemptBandwidthFallback(reason: reason)
         }
     }
@@ -293,12 +308,14 @@ extension CaptureEngine {
               let deviceInfo = videoDevices.first(where: { $0.id == videoID }) else {
             return
         }
+        if isSplittingRecordingForHDR {
+            cancelPendingHDRSplitRestart = true
+        }
         if isRecording {
             stopRecording()
         }
         if isReplayBufferActive || replayBufferManager.isArmed {
-            isReplayBufferActive = false
-            replayBufferManager.stop()
+            stopOrDeferReplayBuffer()
         }
         bandwidthMonitor.resetWindow()
         let formatIndex = deviceInfo.formats.first(where: { $0.id == selectedFormatID })?.formatIndex

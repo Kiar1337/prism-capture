@@ -24,7 +24,7 @@ final class PrismAppDelegate: NSObject, NSApplicationDelegate {
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         if let req = QuitRequestPolicy.currentQuitRequest() {
             PrismLog.lifecycle.notice(
-                "Quit AppleEvent from pid \(req.senderPID ?? -1, privacy: .public) path \(req.senderPath ?? "unknown", privacy: .public) quitReason=\(req.hasQuitReason, privacy: .public)"
+                "Quit AppleEvent from pid \(req.senderPID ?? -1, privacy: .public) path \(req.senderPath ?? "unknown", privacy: .private) quitReason=\(req.hasQuitReason, privacy: .public)"
             )
             if QuitRequestPolicy.shouldDecline(
                 eventClass: req.eventClass,
@@ -89,6 +89,7 @@ final class PrismAppDelegate: NSObject, NSApplicationDelegate {
 struct PrismApp: App {
     @NSApplicationDelegateAdaptor(PrismAppDelegate.self) private var appDelegate
     @AppStorage("prism.appearanceMode") private var appearanceMode: AppearanceMode = .auto
+    @AppStorage("prism.accentColor") private var accentColor: AccentColorPreference = .system
     @State private var engine: CaptureEngine
     /// Display options, HUD and float-on-top, shared by the window, the menus and Settings.
     @State private var settings: SettingsModel
@@ -117,6 +118,8 @@ struct PrismApp: App {
     var body: some Scene {
         Window("Prism Capture", id: "main") {
             ContentView(engine: engine, settings: settings)
+            .environment(\.prismAccent, accentColor.resolvedColor)
+            .modifier(OptionalTintModifier(color: accentColor.tintOverride))
             .frame(minWidth: 640, minHeight: 360)
             .onAppear {
                 appDelegate.captureEngine = engine
@@ -144,11 +147,11 @@ struct PrismApp: App {
                 .keyboardShortcut("c", modifiers: [.command, .shift])
                 .disabled(!engine.isRunning)
 
-                Button(engine.isRecording ? "Stop Recording" : "Start Recording") {
+                Button(engine.isRecording ? "Stop Recording" : (engine.isSplittingRecordingForHDR ? "Cancel HDR Split" : "Start Recording")) {
                     engine.toggleRecording()
                 }
                 .keyboardShortcut("r", modifiers: [.command, .shift])
-                .disabled((!engine.isRunning && !engine.isRecording) || engine.isFinalizingRecording)
+                .disabled((!engine.isRunning && !engine.isRecording && !engine.isSplittingRecordingForHDR) || (engine.isFinalizingRecording && !engine.isSplittingRecordingForHDR))
 
                 Button(engine.isReplaySuspendedForMemoryPressure
                        ? "Save Instant Replay (Paused)"
@@ -171,7 +174,7 @@ struct PrismApp: App {
                 Button(engine.isMuted ? "Unmute Audio" : "Mute Audio") {
                     engine.isMuted.toggle()
                 }
-                .keyboardShortcut("m", modifiers: .command)
+                .keyboardShortcut("m", modifiers: [.command, .shift])
 
                 Button("Refresh Capture Devices") {
                     engine.refreshDevices(autoSelectIfNeeded: false)
@@ -219,8 +222,11 @@ struct PrismApp: App {
             PrismSettingsView(
                 engine: engine,
                 settings: settings,
-                appearanceMode: $appearanceMode
+                appearanceMode: $appearanceMode,
+                accentColor: $accentColor
             )
+            .environment(\.prismAccent, accentColor.resolvedColor)
+            .modifier(OptionalTintModifier(color: accentColor.tintOverride))
             .onAppear {
                 appDelegate.captureEngine = engine
                 appDelegate.settingsModel = settings
@@ -229,6 +235,7 @@ struct PrismApp: App {
                 applyAppAppearance(newValue)
             }
         }
+        .windowResizability(.contentMinSize)
     }
 
     @MainActor

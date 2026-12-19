@@ -36,6 +36,7 @@ struct ScrollablePercentageStepper: View {
     var scrollStep: Float = 0.001
 
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.prismAccent) private var prismAccent
     @State private var isHovered = false
     @State private var scrollAccumulator: CGFloat = 0
     @State private var scrollMonitor: Any?
@@ -50,7 +51,7 @@ struct ScrollablePercentageStepper: View {
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(
                     isActive
-                        ? AnyShapeStyle(Color.accentColor)
+                        ? AnyShapeStyle(prismAccent)
                         : AnyShapeStyle(DesignSurfaceTokens.secondaryText(for: colorScheme))
                 )
                 .frame(width: 14, alignment: .leading)
@@ -103,7 +104,7 @@ struct ScrollablePercentageStepper: View {
         .overlay(
             RoundedRectangle(cornerRadius: 8, style: .continuous)
                 .strokeBorder(
-                    isHovered ? Color.accentColor.opacity(0.45) : .clear,
+                    isHovered ? prismAccent.opacity(0.45) : .clear,
                     lineWidth: 1
                 )
         )
@@ -172,6 +173,7 @@ struct ScrollableIntStepper: View {
     var scrollStep: Int = 1
 
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.prismAccent) private var prismAccent
     @State private var isHovered = false
     @State private var scrollAccumulator: CGFloat = 0
     @State private var scrollMonitor: Any?
@@ -184,7 +186,7 @@ struct ScrollableIntStepper: View {
         HStack(spacing: 6) {
             Text(isActive ? "+\(value) \(unit)" : "\(value) \(unit)")
                 .font(.caption.monospacedDigit().weight(isActive ? .semibold : .regular))
-                .foregroundStyle(isActive ? AnyShapeStyle(Color.accentColor) : AnyShapeStyle(.primary))
+                .foregroundStyle(isActive ? AnyShapeStyle(prismAccent) : AnyShapeStyle(.primary))
                 .frame(minWidth: 52, alignment: .trailing)
 
             VStack(spacing: 0) {
@@ -230,7 +232,7 @@ struct ScrollableIntStepper: View {
         .overlay(
             RoundedRectangle(cornerRadius: 8, style: .continuous)
                 .strokeBorder(
-                    isHovered ? Color.accentColor.opacity(0.45) : .clear,
+                    isHovered ? prismAccent.opacity(0.45) : .clear,
                     lineWidth: 1
                 )
         )

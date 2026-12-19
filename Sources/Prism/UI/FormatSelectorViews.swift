@@ -113,6 +113,7 @@ struct FormatSelectorListView: View {
     let onSelectFormat: (String) -> Void
 
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.prismAccent) private var prismAccent
 
     var body: some View {
         let goals = FormatCatalogHelper.availableGoals(for: formats)
@@ -184,7 +185,7 @@ struct FormatSelectorListView: View {
                                         if isSelected {
                                             Image(systemName: "checkmark")
                                                 .font(.caption.weight(.semibold))
-                                                .foregroundStyle(Color.accentColor)
+                                                .foregroundStyle(prismAccent)
                                         }
                                     }
                                     .padding(.horizontal, 10)
@@ -217,6 +218,7 @@ struct FormatPopoverContent: View {
     var maxScrollHeight: CGFloat = 260
     var bottleneckStatusMessage: String? = nil
     let onSelectFormat: (String) -> Void
+    @Environment(\.prismAccent) private var prismAccent
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -227,11 +229,11 @@ struct FormatPopoverContent: View {
                 if let active = formats.first(where: { $0.id == selectedFormatID }) {
                     Text(active.codecOrPixelLabel)
                         .font(.caption2.bold())
-                        .foregroundStyle(active.isPreferredUncompressed ? Color.green : Color.accentColor)
+                        .foregroundStyle(active.isPreferredUncompressed ? Color.green : prismAccent)
                         .padding(.horizontal, 7)
                         .padding(.vertical, 2)
                         .background(
-                            (active.isPreferredUncompressed ? Color.green : Color.accentColor).opacity(0.16),
+                            (active.isPreferredUncompressed ? Color.green : prismAccent).opacity(0.16),
                             in: Capsule()
                         )
                 }

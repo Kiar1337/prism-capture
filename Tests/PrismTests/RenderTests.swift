@@ -1,10 +1,9 @@
 import AppKit
-import AVFoundation
-import CoreAudio
+import CoreImage
 import CoreMedia
 import CoreVideo
+import ImageIO
 import Testing
-import UniformTypeIdentifiers
 @testable import Prism
 
 extension PrismTests {
@@ -1367,5 +1366,639 @@ extension PrismTests {
             maxDiff = max(maxDiff, abs(Int(directPixels[i]) - Int(stageAPixels[i])))
         }
         #expect(maxDiff <= 1)
+    }
+
+    @Test("HDR tone-map shoulder is strictly monotonic and continuous across display headroom")
+    func hdrToneMapKneeIsMonotonicAndContinuous() throws {
+        let renderer = try #require(MetalRenderer())
+        renderer.apply(DisplaySettings(colorSpaceMode: .hdr10PQ), edrHeadroom: 1.0)
+
+        let attrs: [String: Any] = [
+            kCVPixelBufferIOSurfacePropertiesKey as String: [:],
+            kCVPixelBufferMetalCompatibilityKey as String: true
+        ]
+        var srcBuf: CVPixelBuffer?
+        var dstBuf: CVPixelBuffer?
+        #expect(CVPixelBufferCreate(kCFAllocatorDefault, 16, 16, kCVPixelFormatType_64RGBAHalf, attrs as CFDictionary, &srcBuf) == kCVReturnSuccess)
+        #expect(CVPixelBufferCreate(kCFAllocatorDefault, 16, 16, kCVPixelFormatType_32BGRA, attrs as CFDictionary, &dstBuf) == kCVReturnSuccess)
+        let src = try #require(srcBuf)
+        let dst = try #require(dstBuf)
+
+        // Sweep PQ code values in tight 0.01 steps across the 0.8*headroom knee (PQ ~0.558) and
+        // 1.0*headroom (203 nits, PQ ~0.581), then up to 1000 nits (PQ ~0.752).
+        // A discontinuous knee drops sharply just above 0.581; a C1 shoulder stays strictly monotonic.
+        let pqCodes: [Float] = [0.54, 0.55, 0.56, 0.57, 0.58, 0.59, 0.60, 0.65, 0.75]
+        var outputs: [UInt8] = []
+        for code in pqCodes {
+            CVPixelBufferLockBaseAddress(src, [])
+            let base = try #require(CVPixelBufferGetBaseAddress(src))
+            let stride = CVPixelBufferGetBytesPerRow(src)
+            let hVal = Float16(code)
+            for y in 0..<16 {
+                let row = base.advanced(by: y * stride).assumingMemoryBound(to: Float16.self)
+                for x in 0..<16 {
+                    row[x * 4 + 0] = hVal
+                    row[x * 4 + 1] = hVal
+                    row[x * 4 + 2] = hVal
+                    row[x * 4 + 3] = Float16(1.0)
+                }
+            }
+            CVPixelBufferUnlockBaseAddress(src, [])
+
+            #expect(renderer.renderOffscreenPixelBuffer(source: src, destination: dst))
+            CVPixelBufferLockBaseAddress(dst, .readOnly)
+            let dstBase = try #require(CVPixelBufferGetBaseAddress(dst))
+            let px = dstBase.advanced(by: 8 * CVPixelBufferGetBytesPerRow(dst)).assumingMemoryBound(to: UInt8.self)
+            outputs.append(px[8 * 4 + 1]) // green channel
+            CVPixelBufferUnlockBaseAddress(dst, .readOnly)
+        }
+
+        for idx in 1..<outputs.count {
+            #expect(
+                outputs[idx] >= outputs[idx - 1],
+                "tone-map regression at step \(idx): \(outputs[idx - 1]) -> \(outputs[idx]) (all=\(outputs))"
+            )
+            // Tight 0.01 steps across the knee (indices 1...6) must stay smooth (<= 16 levels).
+            if idx <= 6 {
+                #expect(
+                    Int(outputs[idx]) - Int(outputs[idx - 1]) <= 16,
+                    "tone-map jump too steep at step \(idx): \(outputs[idx - 1]) -> \(outputs[idx])"
+                )
+            }
+        }
+        #expect(outputs.last! >= 240, "high PQ luminance should approach display white, got \(outputs.last!)")
+    }
+
+    @Test("HLG nominal diffuse white (0.75) maps to 203-nit EDR white matching PQ and stays bright on SDR")
+    func hlgNominalWhiteMatchesPQReferenceWhite() throws {
+        let renderer = try #require(MetalRenderer())
+        renderer.apply(DisplaySettings(colorSpaceMode: .hlg), edrHeadroom: 1.0)
+
+        let attrs: [String: Any] = [
+            kCVPixelBufferIOSurfacePropertiesKey as String: [:],
+            kCVPixelBufferMetalCompatibilityKey as String: true
+        ]
+        var srcBuf: CVPixelBuffer?
+        var pqDstBuf: CVPixelBuffer?
+        var sdrDstBuf: CVPixelBuffer?
+        #expect(CVPixelBufferCreate(kCFAllocatorDefault, 16, 16, kCVPixelFormatType_64RGBAHalf, attrs as CFDictionary, &srcBuf) == kCVReturnSuccess)
+        #expect(CVPixelBufferCreate(kCFAllocatorDefault, 16, 16, kCVPixelFormatType_64RGBAHalf, attrs as CFDictionary, &pqDstBuf) == kCVReturnSuccess)
+        #expect(CVPixelBufferCreate(kCFAllocatorDefault, 16, 16, kCVPixelFormatType_32BGRA, attrs as CFDictionary, &sdrDstBuf) == kCVReturnSuccess)
+        let src = try #require(srcBuf)
+        let pqDst = try #require(pqDstBuf)
+        let sdrDst = try #require(sdrDstBuf)
+
+        func fillHalf(_ pb: CVPixelBuffer, value: Float) throws {
+            CVPixelBufferLockBaseAddress(pb, [])
+            defer { CVPixelBufferUnlockBaseAddress(pb, []) }
+            let base = try #require(CVPixelBufferGetBaseAddress(pb))
+            let stride = CVPixelBufferGetBytesPerRow(pb)
+            let hVal = Float16(value)
+            for y in 0..<16 {
+                let row = base.advanced(by: y * stride).assumingMemoryBound(to: Float16.self)
+                for x in 0..<16 {
+                    row[x * 4 + 0] = hVal
+                    row[x * 4 + 1] = hVal
+                    row[x * 4 + 2] = hVal
+                    row[x * 4 + 3] = Float16(1.0)
+                }
+            }
+        }
+
+        // 1. HLG E' = 0.75 (BT.2408 reference diffuse white = 203 nits) -> PQ code ~0.5806 in HDR10 recording
+        try fillHalf(src, value: 0.75)
+        #expect(renderer.renderOffscreenPixelBuffer(source: src, destination: pqDst))
+        CVPixelBufferLockBaseAddress(pqDst, .readOnly)
+        let pqRow = try #require(CVPixelBufferGetBaseAddress(pqDst))
+            .advanced(by: 8 * CVPixelBufferGetBytesPerRow(pqDst))
+            .assumingMemoryBound(to: Float16.self)
+        let pqWhite = Float(pqRow[8 * 4 + 1])
+        CVPixelBufferUnlockBaseAddress(pqDst, .readOnly)
+        #expect(abs(pqWhite - 0.5806) < 0.015, "HLG 0.75 should map to ~203 nits (PQ 0.5806), got \(pqWhite)")
+
+        // On an SDR display (headroom = 1.0), HLG 0.75 should map brightly near SDR white (not ~5x dim).
+        #expect(renderer.renderOffscreenPixelBuffer(source: src, destination: sdrDst))
+        CVPixelBufferLockBaseAddress(sdrDst, .readOnly)
+        let sdrPx = try #require(CVPixelBufferGetBaseAddress(sdrDst))
+            .advanced(by: 8 * CVPixelBufferGetBytesPerRow(sdrDst))
+            .assumingMemoryBound(to: UInt8.self)[8 * 4 + 1]
+        CVPixelBufferUnlockBaseAddress(sdrDst, .readOnly)
+        #expect(sdrPx >= 230, "HLG 0.75 on SDR should be bright (>=230/255), got \(sdrPx)")
+
+        // 2. HLG E' = 1.0 (1000-nit reference peak) -> PQ code ~0.7518 in HDR10 recording
+        try fillHalf(src, value: 1.0)
+        #expect(renderer.renderOffscreenPixelBuffer(source: src, destination: pqDst))
+        CVPixelBufferLockBaseAddress(pqDst, .readOnly)
+        let pqPeakRow = try #require(CVPixelBufferGetBaseAddress(pqDst))
+            .advanced(by: 8 * CVPixelBufferGetBytesPerRow(pqDst))
+            .assumingMemoryBound(to: Float16.self)
+        let pqPeak = Float(pqPeakRow[8 * 4 + 1])
+        CVPixelBufferUnlockBaseAddress(pqDst, .readOnly)
+        #expect(abs(pqPeak - 0.7518) < 0.015, "HLG 1.0 should map to ~1000 nits (PQ 0.7518), got \(pqPeak)")
+    }
+
+    @Test("10-bit video-range YCbCr (x420) decodes exact 64..940 black, mid-gray, and white levels")
+    func tenBitVideoRangeYCbCrDecodesSpecExactLevels() throws {
+        let renderer = try #require(MetalRenderer())
+        renderer.apply(DisplaySettings(colorSpaceMode: .rec709), edrHeadroom: 1.0)
+
+        let attrs: [String: Any] = [
+            kCVPixelBufferIOSurfacePropertiesKey as String: [:],
+            kCVPixelBufferMetalCompatibilityKey as String: true
+        ]
+        var x420Buf: CVPixelBuffer?
+        var dstBuf: CVPixelBuffer?
+        #expect(CVPixelBufferCreate(
+            kCFAllocatorDefault, 32, 32,
+            kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange,
+            attrs as CFDictionary, &x420Buf
+        ) == kCVReturnSuccess)
+        #expect(CVPixelBufferCreate(
+            kCFAllocatorDefault, 32, 32,
+            kCVPixelFormatType_32BGRA,
+            attrs as CFDictionary, &dstBuf
+        ) == kCVReturnSuccess)
+        let src = try #require(x420Buf)
+        let dst = try #require(dstBuf)
+
+        func render10BitY(_ code10: UInt16) throws -> UInt8 {
+            CVPixelBufferLockBaseAddress(src, [])
+            let yBase = try #require(CVPixelBufferGetBaseAddressOfPlane(src, 0))
+            let yStride = CVPixelBufferGetBytesPerRowOfPlane(src, 0)
+            let yWord: UInt16 = code10 << 6
+            for row in 0..<32 {
+                let ptr = yBase.advanced(by: row * yStride).assumingMemoryBound(to: UInt16.self)
+                for col in 0..<32 { ptr[col] = yWord }
+            }
+            let uvBase = try #require(CVPixelBufferGetBaseAddressOfPlane(src, 1))
+            let uvStride = CVPixelBufferGetBytesPerRowOfPlane(src, 1)
+            let chromaZero: UInt16 = 512 << 6
+            for row in 0..<16 {
+                let ptr = uvBase.advanced(by: row * uvStride).assumingMemoryBound(to: UInt16.self)
+                for col in 0..<32 { ptr[col] = chromaZero }
+            }
+            CVPixelBufferUnlockBaseAddress(src, [])
+
+            #expect(renderer.renderOffscreenPixelBuffer(source: src, destination: dst))
+            CVPixelBufferLockBaseAddress(dst, .readOnly)
+            defer { CVPixelBufferUnlockBaseAddress(dst, .readOnly) }
+            let dstBase = try #require(CVPixelBufferGetBaseAddress(dst))
+            return dstBase.advanced(by: 16 * CVPixelBufferGetBytesPerRow(dst))
+                .assumingMemoryBound(to: UInt8.self)[16 * 4 + 1]
+        }
+
+        // Exact 10-bit BT.709 video-range codes: 64 = black (0), 502 = mid-gray (~128), 940 = white (255)
+        let black = try render10BitY(64)
+        let midGray = try render10BitY(502)
+        let white = try render10BitY(940)
+        #expect(black <= 1, "10-bit video black (64<<6) should decode to 0, got \(black)")
+        #expect(abs(Int(midGray) - 128) <= 1, "10-bit video mid-gray (502<<6) should decode to 128, got \(midGray)")
+        #expect(white >= 254, "10-bit video white (940<<6) should decode to 255, got \(white)")
+    }
+
+    @Test("SDR recording/snapshot targets tone-map HDR inputs to 1.0 even on high-headroom XDR displays")
+    func sdrTargetToneMapsHDRAtUnitHeadroomEvenOnXDRDisplay() throws {
+        let renderer = try #require(MetalRenderer())
+        // Simulate an XDR MacBook Pro display with 8x EDR headroom.
+        renderer.apply(DisplaySettings(colorSpaceMode: .hdr10PQ), edrHeadroom: 8.0)
+
+        let attrs: [String: Any] = [
+            kCVPixelBufferIOSurfacePropertiesKey as String: [:],
+            kCVPixelBufferMetalCompatibilityKey as String: true
+        ]
+        var srcBuf: CVPixelBuffer?
+        var dstBuf: CVPixelBuffer?
+        #expect(CVPixelBufferCreate(kCFAllocatorDefault, 16, 16, kCVPixelFormatType_64RGBAHalf, attrs as CFDictionary, &srcBuf) == kCVReturnSuccess)
+        #expect(CVPixelBufferCreate(kCFAllocatorDefault, 16, 16, kCVPixelFormatType_32BGRA, attrs as CFDictionary, &dstBuf) == kCVReturnSuccess)
+        let src = try #require(srcBuf)
+        let dst = try #require(dstBuf)
+
+        func renderPQ(_ code: Float) throws -> UInt8 {
+            CVPixelBufferLockBaseAddress(src, [])
+            let base = try #require(CVPixelBufferGetBaseAddress(src))
+            let stride = CVPixelBufferGetBytesPerRow(src)
+            let hVal = Float16(code)
+            for y in 0..<16 {
+                let row = base.advanced(by: y * stride).assumingMemoryBound(to: Float16.self)
+                for x in 0..<16 {
+                    row[x * 4 + 0] = hVal
+                    row[x * 4 + 1] = hVal
+                    row[x * 4 + 2] = hVal
+                    row[x * 4 + 3] = Float16(1.0)
+                }
+            }
+            CVPixelBufferUnlockBaseAddress(src, [])
+            #expect(renderer.renderOffscreenPixelBuffer(source: src, destination: dst))
+            CVPixelBufferLockBaseAddress(dst, .readOnly)
+            defer { CVPixelBufferUnlockBaseAddress(dst, .readOnly) }
+            let dstBase = try #require(CVPixelBufferGetBaseAddress(dst))
+            return dstBase.advanced(by: 8 * CVPixelBufferGetBytesPerRow(dst))
+                .assumingMemoryBound(to: UInt8.self)[8 * 4 + 1]
+        }
+
+        // 250 nits (PQ ~0.60) vs 1000 nits (PQ ~0.752): with unit headroom tone-mapping, 250 nits
+        // stays distinguishable below 1000 nits instead of both hard-clipping to 255.
+        let pq250 = try renderPQ(0.60)
+        let pq1000 = try renderPQ(0.752)
+        #expect(pq250 < 252, "250-nit HDR should roll off smoothly below hard clip on SDR target, got \(pq250)")
+        #expect(pq1000 > pq250, "1000-nit HDR (\(pq1000)) should preserve highlight separation over 250-nit (\(pq250)) on SDR target")
+    }
+
+    @Test("HDR screenshots preserve 16-bit/10-bit PQ dynamic range across PNG, HEIC, and JPEG")
+    func hdrSnapshotPreservesPQDynamicRangeAcrossPNGHEICAndJPEG() throws {
+        let renderer = try #require(MetalRenderer())
+        // Simulate an SDR display (edrHeadroom == 1.0) while capturing HDR10 PQ:
+        // saved stills must still preserve unclipped HDR highlights (1000 nits).
+        renderer.apply(DisplaySettings(colorSpaceMode: .hdr10PQ), edrHeadroom: 1.0)
+
+        let width = 32
+        let height = 16
+        let attrs: [String: Any] = [
+            kCVPixelBufferIOSurfacePropertiesKey as String: [:],
+            kCVPixelBufferMetalCompatibilityKey as String: true
+        ]
+        var srcBuf: CVPixelBuffer?
+        #expect(CVPixelBufferCreate(
+            kCFAllocatorDefault, width, height,
+            kCVPixelFormatType_64RGBAHalf,
+            attrs as CFDictionary, &srcBuf
+        ) == kCVReturnSuccess)
+        let src = try #require(srcBuf)
+
+        // Left half = 203 nits (PQ 0.58069 -> 1.0 EDR), right half = 1000 nits (PQ 0.75183 -> ~4.93 EDR).
+        CVPixelBufferLockBaseAddress(src, [])
+        let base = try #require(CVPixelBufferGetBaseAddress(src))
+        let stride = CVPixelBufferGetBytesPerRow(src)
+        for y in 0..<height {
+            let row = base.advanced(by: y * stride).assumingMemoryBound(to: Float16.self)
+            for x in 0..<width {
+                let code = Float16(x < width / 2 ? 0.58069 : 0.75183)
+                row[x * 4 + 0] = code
+                row[x * 4 + 1] = code
+                row[x * 4 + 2] = code
+                row[x * 4 + 3] = Float16(1.0)
+            }
+        }
+        CVPixelBufferUnlockBaseAddress(src, [])
+
+        let cgImage = try #require(renderer.renderSnapshotCGImage(pixelBuffer: src))
+        #expect(cgImage.bitsPerComponent == 16)
+        #expect(CaptureEngine.isHDRImage(cgImage) == true)
+        let cgCS = try #require(cgImage.colorSpace)
+        #expect(CGColorSpaceUsesITUR_2100TF(cgCS) == true)
+
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("prism-hdr-shots-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let ciCtx = CIContext(options: [.cacheIntermediates: false])
+        let extLinP3 = try #require(CGColorSpace(name: CGColorSpace.extendedLinearDisplayP3))
+
+        func decodeExpandedEDR(at url: URL) throws -> (left: Float, right: Float) {
+            let ci = try #require(CIImage(contentsOf: url, options: [.expandToHDR: true]))
+            var pixels = [Float](repeating: 0, count: width * height * 4)
+            ciCtx.render(
+                ci,
+                toBitmap: &pixels,
+                rowBytes: width * 4 * MemoryLayout<Float>.size,
+                bounds: CGRect(x: 0, y: 0, width: width, height: height),
+                format: .RGBAf,
+                colorSpace: extLinP3
+            )
+            let left = pixels[(height / 2 * width + 4) * 4 + 1]
+            let right = pixels[(height / 2 * width + width - 4) * 4 + 1]
+            return (left, right)
+        }
+
+        // 1. PNG -> 16-bit ITU-R BT.2100 PQ
+        let pngURL = tmpDir.appendingPathComponent("hdr.png")
+        #expect(CaptureEngine.writeScreenshot(cgImage: cgImage, format: .png, to: pngURL) == true)
+        let pngSource = try #require(CGImageSourceCreateWithURL(pngURL as CFURL, nil))
+        let pngProps = try #require(CGImageSourceCopyPropertiesAtIndex(pngSource, 0, nil) as? [CFString: Any])
+        #expect((pngProps[kCGImagePropertyDepth] as? Int) == 16)
+        let pngImg = try #require(CGImageSourceCreateImageAtIndex(pngSource, 0, nil))
+        #expect(CaptureEngine.isHDRImage(pngImg) == true)
+        let pngLin = try decodeExpandedEDR(at: pngURL)
+        #expect(abs(pngLin.left - 1.0) < 0.08, "HDR PNG 203-nit white should decode near 1.0 EDR, got \(pngLin.left)")
+        #expect(abs(pngLin.right - (1000.0 / 203.0)) < 0.25, "HDR PNG 1000-nit highlight should decode near 4.93 EDR, got \(pngLin.right)")
+
+        // 2. HEIC -> 10-bit ITU-R BT.2100 PQ
+        let heicURL = tmpDir.appendingPathComponent("hdr.heic")
+        #expect(CaptureEngine.writeScreenshot(cgImage: cgImage, format: .heic, to: heicURL) == true)
+        let heicSource = try #require(CGImageSourceCreateWithURL(heicURL as CFURL, nil))
+        let heicProps = try #require(CGImageSourceCopyPropertiesAtIndex(heicSource, 0, nil) as? [CFString: Any])
+        #expect(((heicProps[kCGImagePropertyDepth] as? Int) ?? 0) >= 10)
+        let heicImg = try #require(CGImageSourceCreateImageAtIndex(heicSource, 0, nil))
+        #expect(CaptureEngine.isHDRImage(heicImg) == true)
+        let heicLin = try decodeExpandedEDR(at: heicURL)
+        #expect(abs(heicLin.left - 1.0) < 0.12, "HDR HEIC 203-nit white should decode near 1.0 EDR, got \(heicLin.left)")
+        #expect(heicLin.right > 4.0, "HDR HEIC 1000-nit highlight should stay above 4.0 EDR, got \(heicLin.right)")
+
+        // 3. JPEG -> ISO 21496-1 HDR gain map on macOS 15+ (or PQ fallback on macOS 14)
+        let jpgURL = tmpDir.appendingPathComponent("hdr.jpg")
+        #expect(CaptureEngine.writeScreenshot(cgImage: cgImage, format: .jpeg, to: jpgURL) == true)
+        let jpgSource = try #require(CGImageSourceCreateWithURL(jpgURL as CFURL, nil))
+        if #available(macOS 15.0, *) {
+            let hasISOGainMap = CGImageSourceCopyAuxiliaryDataInfoAtIndex(
+                jpgSource, 0, kCGImageAuxiliaryDataTypeISOGainMap
+            ) != nil
+            #expect(hasISOGainMap == true, "macOS 15+ HDR JPEG should include an ISO 21496-1 HDR gain map")
+        }
+        let jpgLin = try decodeExpandedEDR(at: jpgURL)
+        #expect(jpgLin.right > 3.5, "HDR JPEG 1000-nit highlight should expand well above SDR white (>3.5 EDR), got \(jpgLin.right)")
+    }
+
+    @Test("SDR screenshots remain standard 8-bit SDR across PNG, HEIC, and JPEG")
+    func sdrSnapshotRemainsEightBitSDR() throws {
+        let renderer = try #require(MetalRenderer())
+        renderer.apply(DisplaySettings(colorSpaceMode: .rec709), edrHeadroom: 1.0)
+
+        let attrs: [String: Any] = [
+            kCVPixelBufferIOSurfacePropertiesKey as String: [:],
+            kCVPixelBufferMetalCompatibilityKey as String: true
+        ]
+        var srcBuf: CVPixelBuffer?
+        #expect(CVPixelBufferCreate(
+            kCFAllocatorDefault, 16, 16,
+            kCVPixelFormatType_32BGRA,
+            attrs as CFDictionary, &srcBuf
+        ) == kCVReturnSuccess)
+        let src = try #require(srcBuf)
+        CVPixelBufferLockBaseAddress(src, [])
+        let base = try #require(CVPixelBufferGetBaseAddress(src))
+        memset(base, 180, CVPixelBufferGetBytesPerRow(src) * 16)
+        CVPixelBufferUnlockBaseAddress(src, [])
+
+        let cgImage = try #require(renderer.renderSnapshotCGImage(pixelBuffer: src))
+        #expect(cgImage.bitsPerComponent == 8)
+        #expect(CaptureEngine.isHDRImage(cgImage) == false)
+
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("prism-sdr-shots-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        for format in ScreenshotFormat.allCases {
+            let url = tmpDir.appendingPathComponent("sdr.\(format.fileExtension)")
+            #expect(CaptureEngine.writeScreenshot(cgImage: cgImage, format: format, to: url) == true)
+            let source = try #require(CGImageSourceCreateWithURL(url as CFURL, nil))
+            let img = try #require(CGImageSourceCreateImageAtIndex(source, 0, nil))
+            #expect(CaptureEngine.isHDRImage(img) == false)
+        }
+    }
+
+    @Test("T4 regression: custom .metal shaders receive full CustomEffectUniforms (intensity, time, resolution)")
+    func customShaderReceivesIntensityTimeAndResolution() throws {
+        let renderer = try #require(MetalRenderer())
+        let shaderSource = """
+        #include <metal_stdlib>
+        using namespace metal;
+        struct VertexOut {
+            float4 position [[position]];
+            float2 texCoord;
+        };
+        struct CustomEffectUniforms {
+            float intensity;
+            float time;
+            float2 resolution;
+        };
+        fragment float4 fragmentCustomEffect(
+            VertexOut in [[stage_in]],
+            texture2d<float> inputTex [[texture(0)]],
+            constant CustomEffectUniforms& u [[buffer(0)]]
+        ) {
+            float r = clamp(u.intensity, 0.0, 1.0);
+            float g = clamp(u.time / 10.0, 0.0, 1.0);
+            float b = clamp((u.resolution.x == 48.0 && u.resolution.y == 32.0) ? 0.8 : 0.0, 0.0, 1.0);
+            return float4(r, g, b, 1.0);
+        }
+        """
+        let shaderURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("prism-uniforms-\(UUID().uuidString).metal")
+        try shaderSource.write(to: shaderURL, atomically: true, encoding: .utf8)
+        defer { try? FileManager.default.removeItem(at: shaderURL) }
+
+        try renderer.loadCustomMetalShader(url: shaderURL)
+        var fx = EffectSettings()
+        fx.customMetalEnabled = true
+        fx.customMetalShaderPath = shaderURL.path
+        fx.customMetalIntensity = 0.6
+        renderer.setEffectSettings(fx)
+
+        let attrs = [kCVPixelBufferMetalCompatibilityKey: true] as CFDictionary
+        var srcBuf: CVPixelBuffer?
+        var dstBuf: CVPixelBuffer?
+        #expect(CVPixelBufferCreate(kCFAllocatorDefault, 48, 32, kCVPixelFormatType_32BGRA, attrs, &srcBuf) == kCVReturnSuccess)
+        #expect(CVPixelBufferCreate(kCFAllocatorDefault, 48, 32, kCVPixelFormatType_32BGRA, attrs, &dstBuf) == kCVReturnSuccess)
+        let src = try #require(srcBuf)
+        let dst = try #require(dstBuf)
+
+        #expect(renderer.renderOffscreenPixelBuffer(
+            source: src,
+            destination: dst,
+            presentationTime: CMTime(seconds: 4.0, preferredTimescale: 600)
+        ))
+
+        CVPixelBufferLockBaseAddress(dst, .readOnly)
+        defer { CVPixelBufferUnlockBaseAddress(dst, .readOnly) }
+        let base = try #require(CVPixelBufferGetBaseAddress(dst)).assumingMemoryBound(to: UInt8.self)
+        let pixel = base.advanced(by: 16 * CVPixelBufferGetBytesPerRow(dst) + 24 * 4)
+        let b = Float(pixel[0]) / 255.0
+        let g = Float(pixel[1]) / 255.0
+        let r = Float(pixel[2]) / 255.0
+
+        #expect(abs(r - 0.6) < 0.02, "expected intensity ~0.6 in R, got \(r)")
+        #expect(abs(g - 0.4) < 0.02, "expected time/10 ~0.4 in G, got \(g)")
+        #expect(abs(b - 0.8) < 0.02, "expected resolution check 0.8 in B, got \(b)")
+    }
+
+    @Test("T6 regression: CRT Phosphor 0-32 gray ramp is monotonically non-decreasing at 50% and 100% in SDR")
+    func crtPhosphorDarkRampIsMonotonicInSDR() throws {
+        let renderer = try #require(MetalRenderer())
+        let attrs = [kCVPixelBufferMetalCompatibilityKey: true] as CFDictionary
+        var srcBuf: CVPixelBuffer?
+        var dstBuf: CVPixelBuffer?
+        #expect(CVPixelBufferCreate(kCFAllocatorDefault, 32, 32, kCVPixelFormatType_32BGRA, attrs, &srcBuf) == kCVReturnSuccess)
+        #expect(CVPixelBufferCreate(kCFAllocatorDefault, 64, 64, kCVPixelFormatType_32BGRA, attrs, &dstBuf) == kCVReturnSuccess)
+        let src = try #require(srcBuf)
+        let dst = try #require(dstBuf)
+
+        for intensity: Float in [0.5, 1.0] {
+            var fx = EffectSettings()
+            fx.crtPhosphorEnabled = true
+            fx.phosphorIntensity = intensity
+            fx.phosphorGlow = 0.0
+            renderer.setEffectSettings(fx)
+
+            var previousAverage: Double = -1.0
+            for level in 0...32 {
+                CVPixelBufferLockBaseAddress(src, [])
+                let sBase = try #require(CVPixelBufferGetBaseAddress(src)).assumingMemoryBound(to: UInt8.self)
+                let sStride = CVPixelBufferGetBytesPerRow(src)
+                for y in 0..<32 {
+                    let row = sBase.advanced(by: y * sStride)
+                    for x in 0..<32 {
+                        row[x * 4 + 0] = UInt8(level)
+                        row[x * 4 + 1] = UInt8(level)
+                        row[x * 4 + 2] = UInt8(level)
+                        row[x * 4 + 3] = 255
+                    }
+                }
+                CVPixelBufferUnlockBaseAddress(src, [])
+
+                #expect(renderer.renderOffscreenPixelBuffer(source: src, destination: dst))
+
+                CVPixelBufferLockBaseAddress(dst, .readOnly)
+                let dBase = try #require(CVPixelBufferGetBaseAddress(dst)).assumingMemoryBound(to: UInt8.self)
+                let dStride = CVPixelBufferGetBytesPerRow(dst)
+                var sum = 0.0
+                var count = 0
+                for y in 16..<48 {
+                    let row = dBase.advanced(by: y * dStride)
+                    for x in 16..<48 {
+                        sum += Double(row[x * 4 + 0]) + Double(row[x * 4 + 1]) + Double(row[x * 4 + 2])
+                        count += 3
+                    }
+                }
+                CVPixelBufferUnlockBaseAddress(dst, .readOnly)
+                let avg = sum / Double(count)
+                #expect(
+                    avg >= previousAverage - 0.05,
+                    "CRT Phosphor (\(Int(intensity * 100))%) decreased at level \(level): \(avg) < \(previousAverage)"
+                )
+                previousAverage = avg
+            }
+        }
+    }
+
+    @Test("T15 regression: chroma edge aligns identically between packed 2vuy and planar 420v formats")
+    func chromaEdgeAlignsBetweenPackedAndPlanarYUV() throws {
+        let renderer = try #require(MetalRenderer())
+        renderer.setScalingFilter(.smooth)
+        renderer.setEffectSettings(EffectSettings())
+
+        let width = 64
+        let height = 32
+        let attrs: [String: Any] = [
+            kCVPixelBufferIOSurfacePropertiesKey as String: [:],
+            kCVPixelBufferMetalCompatibilityKey as String: true
+        ]
+        var uyvyBuf: CVPixelBuffer?
+        var nv12Buf: CVPixelBuffer?
+        var dstUYVYBuf: CVPixelBuffer?
+        var dstNV12Buf: CVPixelBuffer?
+        #expect(CVPixelBufferCreate(kCFAllocatorDefault, width, height, kCVPixelFormatType_422YpCbCr8, attrs as CFDictionary, &uyvyBuf) == kCVReturnSuccess)
+        #expect(CVPixelBufferCreate(kCFAllocatorDefault, width, height, kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange, attrs as CFDictionary, &nv12Buf) == kCVReturnSuccess)
+        #expect(CVPixelBufferCreate(kCFAllocatorDefault, width, height, kCVPixelFormatType_32BGRA, attrs as CFDictionary, &dstUYVYBuf) == kCVReturnSuccess)
+        #expect(CVPixelBufferCreate(kCFAllocatorDefault, width, height, kCVPixelFormatType_32BGRA, attrs as CFDictionary, &dstNV12Buf) == kCVReturnSuccess)
+
+        let uyvy = try #require(uyvyBuf)
+        let nv12 = try #require(nv12Buf)
+        let dstUYVY = try #require(dstUYVYBuf)
+        let dstNV12 = try #require(dstNV12Buf)
+
+        // Left half neutral gray (Y=128, Cb=128, Cr=128), right half red chroma (Y=128, Cb=90, Cr=240) starting at x=32 (pair 16).
+        CVPixelBufferLockBaseAddress(uyvy, [])
+        let uBase = try #require(CVPixelBufferGetBaseAddress(uyvy)).assumingMemoryBound(to: UInt8.self)
+        let uStride = CVPixelBufferGetBytesPerRow(uyvy)
+        for y in 0..<height {
+            let row = uBase.advanced(by: y * uStride)
+            for pair in 0..<(width / 2) {
+                let isRed = pair >= 16
+                row[pair * 4 + 0] = isRed ? 90 : 128  // Cb
+                row[pair * 4 + 1] = 128               // Y0
+                row[pair * 4 + 2] = isRed ? 240 : 128 // Cr
+                row[pair * 4 + 3] = 128               // Y1
+            }
+        }
+        CVPixelBufferUnlockBaseAddress(uyvy, [])
+
+        CVPixelBufferLockBaseAddress(nv12, [])
+        let yBase = try #require(CVPixelBufferGetBaseAddressOfPlane(nv12, 0)).assumingMemoryBound(to: UInt8.self)
+        let yStride = CVPixelBufferGetBytesPerRowOfPlane(nv12, 0)
+        let uvBase = try #require(CVPixelBufferGetBaseAddressOfPlane(nv12, 1)).assumingMemoryBound(to: UInt8.self)
+        let uvStride = CVPixelBufferGetBytesPerRowOfPlane(nv12, 1)
+        for y in 0..<height {
+            memset(yBase.advanced(by: y * yStride), 128, width)
+        }
+        for y in 0..<(height / 2) {
+            let row = uvBase.advanced(by: y * uvStride)
+            for pair in 0..<(width / 2) {
+                let isRed = pair >= 16
+                row[pair * 2 + 0] = isRed ? 90 : 128
+                row[pair * 2 + 1] = isRed ? 240 : 128
+            }
+        }
+        CVPixelBufferUnlockBaseAddress(nv12, [])
+
+        #expect(renderer.renderOffscreenPixelBuffer(source: uyvy, destination: dstUYVY))
+        #expect(renderer.renderOffscreenPixelBuffer(source: nv12, destination: dstNV12))
+
+        CVPixelBufferLockBaseAddress(dstUYVY, .readOnly)
+        CVPixelBufferLockBaseAddress(dstNV12, .readOnly)
+        defer {
+            CVPixelBufferUnlockBaseAddress(dstUYVY, .readOnly)
+            CVPixelBufferUnlockBaseAddress(dstNV12, .readOnly)
+        }
+        let rUYVY = try #require(CVPixelBufferGetBaseAddress(dstUYVY)).assumingMemoryBound(to: UInt8.self)
+            .advanced(by: 16 * CVPixelBufferGetBytesPerRow(dstUYVY))
+        let rNV12 = try #require(CVPixelBufferGetBaseAddress(dstNV12)).assumingMemoryBound(to: UInt8.self)
+            .advanced(by: 16 * CVPixelBufferGetBytesPerRow(dstNV12))
+
+        for x in 28...36 {
+            let redUYVY = Int(rUYVY[x * 4 + 2])
+            let redNV12 = Int(rNV12[x * 4 + 2])
+            #expect(abs(redUYVY - redNV12) <= 4, "Chroma edge mismatch at x=\(x): 2vuy R=\(redUYVY) vs 420v R=\(redNV12)")
+        }
+    }
+
+    @Test("T16 regression: CRT scanlines rotate onto the vertical axis in 90-degree TATE mode")
+    func crtScanlinesFollowRotationInTATEMode() throws {
+        let renderer = try #require(MetalRenderer())
+        var fx = EffectSettings()
+        fx.crtScanlinesEnabled = true
+        fx.scanlineIntensity = 1.0
+        fx.scanlineWeight = 1.0
+        fx.transformEnabled = true
+        fx.rotationQuarterTurns = 1 // 90 deg CW
+        renderer.setEffectSettings(fx)
+
+        let attrs = [kCVPixelBufferMetalCompatibilityKey: true] as CFDictionary
+        var srcBuf: CVPixelBuffer?
+        var dstBuf: CVPixelBuffer?
+        // Source 32x16 -> rotated 90 deg output is 16x32, upscaled 2x -> 32x64 (so 16 source scanlines run across 32 horizontal pixels).
+        #expect(CVPixelBufferCreate(kCFAllocatorDefault, 32, 16, kCVPixelFormatType_32BGRA, attrs, &srcBuf) == kCVReturnSuccess)
+        #expect(CVPixelBufferCreate(kCFAllocatorDefault, 32, 64, kCVPixelFormatType_32BGRA, attrs, &dstBuf) == kCVReturnSuccess)
+        let src = try #require(srcBuf)
+        let dst = try #require(dstBuf)
+
+        CVPixelBufferLockBaseAddress(src, [])
+        let base = try #require(CVPixelBufferGetBaseAddress(src))
+        memset(base, 200, CVPixelBufferGetBytesPerRow(src) * 16)
+        CVPixelBufferUnlockBaseAddress(src, [])
+
+        #expect(renderer.renderOffscreenPixelBuffer(source: src, destination: dst))
+
+        CVPixelBufferLockBaseAddress(dst, .readOnly)
+        defer { CVPixelBufferUnlockBaseAddress(dst, .readOnly) }
+        let dBase = try #require(CVPixelBufferGetBaseAddress(dst)).assumingMemoryBound(to: UInt8.self)
+        let dStride = CVPixelBufferGetBytesPerRow(dst)
+
+        // In 90° TATE mode, scanlines alternate across X (horizontal columns), while staying uniform along Y!
+        var horizVariation = 0
+        for x in 8..<24 {
+            let g0 = Int(dBase[32 * dStride + x * 4 + 1])
+            let g1 = Int(dBase[32 * dStride + (x + 1) * 4 + 1])
+            horizVariation = max(horizVariation, abs(g0 - g1))
+        }
+        var vertVariation = 0
+        for y in 20..<44 {
+            let g0 = Int(dBase[y * dStride + 16 * 4 + 1])
+            let g1 = Int(dBase[(y + 1) * dStride + 16 * 4 + 1])
+            vertVariation = max(vertVariation, abs(g0 - g1))
+        }
+        #expect(horizVariation > 30, "Expected scanline modulation across X in 90° TATE mode, got \(horizVariation)")
+        #expect(vertVariation < 10, "Expected uniform brightness along Y in 90° TATE mode, got \(vertVariation)")
     }
 }

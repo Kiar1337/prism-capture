@@ -30,18 +30,21 @@ public struct CaptureNotice: Identifiable, Sendable, Equatable {
     public let severity: Severity
     public let message: String
     public let isDismissible: Bool
+    public let revealURL: URL?
 
     public init(
         id: UUID = UUID(),
         source: Source,
         severity: Severity = .error,
         message: String,
-        isDismissible: Bool = true
+        isDismissible: Bool = true,
+        revealURL: URL? = nil
     ) {
         self.id = id
         self.source = source
         self.severity = severity
         self.message = message
         self.isDismissible = isDismissible
+        self.revealURL = revealURL
     }
 }

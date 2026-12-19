@@ -76,6 +76,12 @@ extension MetalRenderer {
         return true
     }
 
+    private struct CustomEffectUniforms {
+        var intensity: Float
+        var time: Float
+        var resolution: SIMD2<Float>
+    }
+
     /// Stage 4: the user's `fragmentCustomEffect` shader over the finished display image.
     func encodeCustomShaderStage(
         _ pipeline: MTLRenderPipelineState,
@@ -93,10 +99,14 @@ extension MetalRenderer {
             return
         }
         var uniforms = frame.fullFrameUniforms
-        var intensity = intensity
+        var customUniforms = CustomEffectUniforms(
+            intensity: intensity,
+            time: frame.uniforms.timeSeconds,
+            resolution: SIMD2<Float>(Float(destination.width), Float(destination.height))
+        )
         encoder.setRenderPipelineState(pipeline)
         encoder.setVertexBytes(&uniforms, length: MemoryLayout<RenderUniforms>.stride, index: 0)
-        encoder.setFragmentBytes(&intensity, length: MemoryLayout<Float>.stride, index: 0)
+        encoder.setFragmentBytes(&customUniforms, length: MemoryLayout<CustomEffectUniforms>.stride, index: 0)
         encoder.setFragmentTexture(input, index: 0)
         encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
         encoder.endEncoding()
@@ -266,6 +276,53 @@ extension MetalRenderer {
 
             return (matrix, primaries, transfer, transfer != 0)
         }
+    }
+
+    /// Resolves normalized UV offset from luma pixel center to chroma sample site from
+    /// `kCVImageBufferChromaLocationTopFieldKey` (defaulting to Left siting for HDMI/BT.709/BT.2020
+    /// subsampled YCbCr so packed 4:2:2 and planar 4:2:0/4:2:2 chroma align identically).
+    func resolveChromaOffset(
+        pixelBuffer: CVPixelBuffer,
+        width: Int,
+        height: Int,
+        pixelFormat: OSType
+    ) -> SIMD2<Float> {
+        let is420 = pixelFormat == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+            || pixelFormat == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
+            || pixelFormat == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
+            || pixelFormat == kCVPixelFormatType_420YpCbCr10BiPlanarFullRange
+        let is422 = pixelFormat == kCVPixelFormatType_422YpCbCr8
+            || pixelFormat == kCVPixelFormatType_422YpCbCr8_yuvs
+            || pixelFormat == kCVPixelFormatType_422YpCbCr10BiPlanarVideoRange
+            || pixelFormat == kCVPixelFormatType_422YpCbCr10BiPlanarFullRange
+        guard is420 || is422, width > 0, height > 0 else {
+            return SIMD2<Float>(0, 0)
+        }
+
+        let halfW = 0.5 / Float(width)
+        let halfH = is420 ? (0.5 / Float(height)) : 0.0
+
+        guard let loc = CVBufferCopyAttachment(pixelBuffer, kCVImageBufferChromaLocationTopFieldKey, nil) else {
+            // Standard HDMI / BT.709 / BT.2020 default: horizontally left-sited (cosited with even luma columns).
+            return SIMD2<Float>(halfW, 0)
+        }
+        if CFEqual(loc, kCVImageBufferChromaLocation_Center) {
+            return SIMD2<Float>(0, 0)
+        }
+        if CFEqual(loc, kCVImageBufferChromaLocation_TopLeft) {
+            return SIMD2<Float>(halfW, halfH)
+        }
+        if CFEqual(loc, kCVImageBufferChromaLocation_Top) {
+            return SIMD2<Float>(0, halfH)
+        }
+        if CFEqual(loc, kCVImageBufferChromaLocation_BottomLeft) {
+            return SIMD2<Float>(halfW, -halfH)
+        }
+        if CFEqual(loc, kCVImageBufferChromaLocation_Bottom) {
+            return SIMD2<Float>(0, -halfH)
+        }
+        // kCVImageBufferChromaLocation_Left (and DV420 / unknown -> left-sited horizontal)
+        return SIMD2<Float>(halfW, 0)
     }
 
     func ensureOffscreenTexture(

@@ -56,6 +56,8 @@ extension AudioEngine {
         didOutput sampleBuffer: CMSampleBuffer,
         from connection: AVCaptureConnection
     ) {
+        guard isAcceptingInput else { return }
+
         let (rec, replay) = routingState.withLock { ($0.recordingManager, $0.replayBufferManager) }
         let needsRec = rec?.isRecordingActive == true
         let needsReplay = replay?.isArmed == true

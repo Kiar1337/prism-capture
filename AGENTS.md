@@ -14,7 +14,8 @@
 - **Clean Release Tree:** Never package or release with untracked `.DS_Store` files, temporary debug assets, or unverified `build/Prism Capture.app` bundles.
 
 ## Privacy & Asset Cleanliness
-- Never commit or embed local filesystem paths (`/Users/...`), local usernames, or personal EXIF/PNG metadata in tracked files, icons, screenshots, `docs/architecture-map.svg`, or release binaries.
+- Never commit or embed local filesystem paths (`/Users/...`), local usernames, emails, secrets, or personal EXIF/PNG/xattr metadata in tracked files, icons, screenshots, `docs/architecture-map.svg`, or release binaries.
+- Automated enforcement runs via `./.agents/skills/prism-workflow/scripts/check_hygiene.py` (invoked by `verify_build.sh`, `--hygiene-only`, and the opt-in `.githooks/pre-commit` hook). Always run `python3 ./.agents/skills/prism-workflow/scripts/check_hygiene.py --scrub-assets <path>` on newly added screenshots or icons before committing.
 
 ## Real-Time Capture & Audio Hot-Path Guardrails
 - **Zero-Allocation / Lock-Safe Real-Time Callbacks:** Never perform heap allocations, blocking mutex waits, synchronous disk I/O, or network calls inside CoreAudio IOProc / audio ring-buffer callbacks. On the non-realtime AVFoundation audio capture queue (`com.prism.capture.audio`), bounded per-buffer copies for recording retiming (`CMSampleBufferCreateCopyWithNewTiming`) and Instant Replay PCM buffering (`deepCopyPCM`) are permitted so AVFoundation capture pool buffers are released immediately; `CaptureEngine` monitors macOS memory pressure and temporarily suspends Instant Replay on `.critical` pressure (preserving the user's saved preference and auto-resuming after memory stays `.normal` for 15 s) to protect live monitoring.

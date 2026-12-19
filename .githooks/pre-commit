@@ -1,0 +1,7 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Opt-in pre-commit hygiene check for Project Prism.
+# Enable locally with: git config core.hooksPath .githooks
+ROOT_DIR="$(git rev-parse --show-toplevel)"
+exec python3 "$ROOT_DIR/.agents/skills/prism-workflow/scripts/check_hygiene.py" --staged

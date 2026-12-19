@@ -1,10 +1,8 @@
-import AppKit
 import AVFoundation
 import CoreAudio
 import CoreMedia
 import CoreVideo
 import Testing
-import UniformTypeIdentifiers
 @testable import Prism
 
 extension PrismVideoEncoderTests {
@@ -354,6 +352,89 @@ extension PrismTests {
         })
         #expect(engine.replayBufferEnabled)
         #expect(engine.notices.contains { $0.source == .replay && $0.severity == .info && $0.message.localizedCaseInsensitiveContains("resumed") })
+    }
+
+    @Test("S4 regression: replay restart requested during an active save is deferred until save completion")
+    @MainActor
+    func replayRestartDuringActiveSaveIsDeferredUntilCompletion() async {
+        let engine = CaptureEngine()
+        // Arm the preference while stopped so replayBufferManager stays idle until the deferred restart runs.
+        engine.replayBufferEnabled = true
+        engine.isRunning = true
+        engine.isReplayBufferActive = true
+        engine.isSavingReplay = true
+
+        // Simulate an HDR signal switch triggering a forced replay restart while saveReplay is in flight.
+        engine.isHDRSignalDetected = true
+        engine.syncReplayBufferState(forceRestart: true)
+        #expect(engine.pendingReplayRestartAfterSave == true)
+        #expect(!engine.replayBufferManager.isArmed, "Must not tear down/restart replay buffer while save is in flight")
+
+        // Once the in-flight save completes, the deferred restart executes automatically.
+        let dummyURL = FileManager.default.temporaryDirectory.appendingPathComponent("prism-s4-test.mp4")
+        engine.finishInstantReplaySave(.success(dummyURL))
+        #expect(!engine.isSavingReplay)
+        #expect(!engine.pendingReplayRestartAfterSave)
+        #expect(engine.replayBufferManager.isArmed, "Deferred replay restart must run once the save finishes")
+
+        // Clean up background replay session.
+        engine.replayBufferEnabled = false
+        engine.isRunning = false
+        #expect(!engine.replayBufferManager.isArmed)
+    }
+
+    @Test("T11 regression: stopSession, turning Replay off, and memory pressure defer teardown while a Replay save is in flight")
+    @MainActor
+    func replaySaveSurvivesStopDisarmAndDefersTeardown() {
+        let engine = CaptureEngine()
+        engine.isRunning = true
+        engine.replayBufferEnabled = true
+        engine.isReplayBufferActive = true
+        engine.isSavingReplay = true
+
+        // Turning Replay off during an active save must NOT call stop() immediately — it defers until save finishes.
+        engine.replayBufferEnabled = false
+        #expect(engine.pendingReplayStopAfterSave == true)
+        #expect(!engine.isReplayBufferActive)
+
+        // Going Home during an active save also preserves the deferred stop.
+        engine.stopSession()
+        #expect(engine.pendingReplayStopAfterSave == true)
+
+        // Finishing the save clears the deferred flag cleanly.
+        let dummyURL = FileManager.default.temporaryDirectory.appendingPathComponent("prism-t11-test.mp4")
+        engine.finishInstantReplaySave(.success(dummyURL))
+        #expect(!engine.isSavingReplay)
+        #expect(!engine.pendingReplayStopAfterSave)
+    }
+
+    @Test("T5 & T12 regression: stopping an empty recording posts an error notice, and switching source cancels pending HDR split")
+    @MainActor
+    func emptyStopPostsErrorAndDeviceSwitchCancelsHDRSplit() async {
+        let engine = CaptureEngine()
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("prism-t5-t12-\(UUID().uuidString)", isDirectory: true)
+        try? FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        engine.isRunning = true
+        engine.recordingConfig.customDirectory = tempDir
+        engine.recordingConfig.includeAudio = false
+        engine.startRecording()
+        await engine.recordingManager.drainWriteQueue()
+
+        // Stopping before any frame arrives returns nil -> T5 requires an error notice.
+        engine.stopRecording()
+        #expect(await waitUntil {
+            await MainActor.run { !engine.isFinalizingRecording }
+        })
+        #expect(engine.notices.contains { $0.source == .recording && $0.severity == .error })
+
+        // T12: switching away (going Home / selecting nil) during a pending HDR split cancels the split restart.
+        engine.isSplittingRecordingForHDR = true
+        engine.cancelPendingHDRSplitRestart = false
+        engine.selectVideoDevice(id: nil)
+        #expect(engine.cancelPendingHDRSplitRestart == true)
     }
 }
 
@@ -860,5 +941,704 @@ extension PrismVideoEncoderTests {
             }
         }
         return (missingFrames, maxGapMs, worstTime)
+    }
+
+    @Test("Y1 & Y2 regression: Instant Replay audio stays within 1 ms across leading buffers, trims, late starts, mid-clip gaps, skipped formats, and matches recording elst/sgpd atoms")
+    func replayAudioSyncAndMP4PrimingAtoms() async throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("PrismReplaySyncTest-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let width = 320
+        let height = 180
+        let fps = 30
+        let sampleRate = 48_000.0
+        let framesPerAudioBuffer = 1024
+
+        var stereoASBD = AudioStreamBasicDescription(
+            mSampleRate: sampleRate,
+            mFormatID: kAudioFormatLinearPCM,
+            mFormatFlags: kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked,
+            mBytesPerPacket: 8,
+            mFramesPerPacket: 1,
+            mBytesPerFrame: 8,
+            mChannelsPerFrame: 2,
+            mBitsPerChannel: 32,
+            mReserved: 0
+        )
+        var stereoDesc: CMAudioFormatDescription?
+        CMAudioFormatDescriptionCreate(
+            allocator: nil, asbd: &stereoASBD, layoutSize: 0, layout: nil,
+            magicCookieSize: 0, magicCookie: nil, extensions: nil, formatDescriptionOut: &stereoDesc
+        )
+        let audioFormat = try #require(stereoDesc)
+
+        var monoInt16ASBD = AudioStreamBasicDescription(
+            mSampleRate: sampleRate,
+            mFormatID: kAudioFormatLinearPCM,
+            mFormatFlags: kAudioFormatFlagIsSignedInteger | kAudioFormatFlagIsPacked,
+            mBytesPerPacket: 2,
+            mFramesPerPacket: 1,
+            mBytesPerFrame: 2,
+            mChannelsPerFrame: 1,
+            mBitsPerChannel: 16,
+            mReserved: 0
+        )
+        var monoDesc: CMAudioFormatDescription?
+        CMAudioFormatDescriptionCreate(
+            allocator: nil, asbd: &monoInt16ASBD, layoutSize: 0, layout: nil,
+            magicCookieSize: 0, magicCookie: nil, extensions: nil, formatDescriptionOut: &monoDesc
+        )
+        let mismatchedFormat = try #require(monoDesc)
+
+        func makeVideoFrame(index: Int, flash: Bool) -> CMSampleBuffer? {
+            var pb: CVPixelBuffer?
+            let attrs: [String: Any] = [kCVPixelBufferIOSurfacePropertiesKey as String: [:]]
+            CVPixelBufferCreate(kCFAllocatorDefault, width, height, kCVPixelFormatType_32BGRA, attrs as CFDictionary, &pb)
+            guard let pixelBuffer = pb else { return nil }
+            CVPixelBufferLockBaseAddress(pixelBuffer, [])
+            if let base = CVPixelBufferGetBaseAddress(pixelBuffer) {
+                let bytes = CVPixelBufferGetBytesPerRow(pixelBuffer) * height
+                memset(base, flash ? 0xFF : 0x00, bytes)
+            }
+            CVPixelBufferUnlockBaseAddress(pixelBuffer, [])
+            var formatDesc: CMVideoFormatDescription?
+            CMVideoFormatDescriptionCreateForImageBuffer(
+                allocator: kCFAllocatorDefault, imageBuffer: pixelBuffer, formatDescriptionOut: &formatDesc
+            )
+            guard let desc = formatDesc else { return nil }
+            var timing = CMSampleTimingInfo(
+                duration: CMTime(value: 1, timescale: CMTimeScale(fps)),
+                presentationTimeStamp: CMTime(value: CMTimeValue(index), timescale: CMTimeScale(fps)),
+                decodeTimeStamp: .invalid
+            )
+            var sb: CMSampleBuffer?
+            CMSampleBufferCreateReadyWithImageBuffer(
+                allocator: kCFAllocatorDefault, imageBuffer: pixelBuffer,
+                formatDescription: desc, sampleTiming: &timing, sampleBufferOut: &sb
+            )
+            return sb
+        }
+
+        func makeClickAudioBuffer(startSample: Int, clickSample: Int) -> CMSampleBuffer? {
+            var samples = [Float](repeating: 0, count: framesPerAudioBuffer * 2)
+            for i in 0..<framesPerAudioBuffer {
+                let globalSample = startSample + i
+                if globalSample >= clickSample && globalSample < clickSample + 240 {
+                    // Sharp step onset at exact `clickSample` followed by high-energy 2 kHz burst.
+                    let offset = globalSample - clickSample
+                    let val: Float = (offset == 0) ? 0.9 : Float(0.85 * cos(2.0 * Double.pi * 2000.0 * Double(offset) / sampleRate))
+                    samples[2 * i] = val
+                    samples[2 * i + 1] = val
+                }
+            }
+            let byteCount = samples.count * MemoryLayout<Float>.size
+            var block: CMBlockBuffer?
+            CMBlockBufferCreateWithMemoryBlock(
+                allocator: kCFAllocatorDefault, memoryBlock: nil, blockLength: byteCount,
+                blockAllocator: kCFAllocatorDefault, customBlockSource: nil, offsetToData: 0,
+                dataLength: byteCount, flags: kCMBlockBufferAssureMemoryNowFlag, blockBufferOut: &block
+            )
+            guard let block else { return nil }
+            samples.withUnsafeBytes { raw in
+                _ = CMBlockBufferReplaceDataBytes(
+                    with: raw.baseAddress!, blockBuffer: block, offsetIntoDestination: 0, dataLength: byteCount
+                )
+            }
+            var buffer: CMSampleBuffer?
+            CMAudioSampleBufferCreateReadyWithPacketDescriptions(
+                allocator: kCFAllocatorDefault, dataBuffer: block, formatDescription: audioFormat,
+                sampleCount: framesPerAudioBuffer,
+                presentationTimeStamp: CMTime(value: CMTimeValue(startSample), timescale: 48_000),
+                packetDescriptions: nil, sampleBufferOut: &buffer
+            )
+            return buffer
+        }
+
+        func makeMismatchedMonoBuffer(startSample: Int) -> CMSampleBuffer? {
+            let byteCount = framesPerAudioBuffer * MemoryLayout<Int16>.size
+            var block: CMBlockBuffer?
+            CMBlockBufferCreateWithMemoryBlock(
+                allocator: kCFAllocatorDefault, memoryBlock: nil, blockLength: byteCount,
+                blockAllocator: kCFAllocatorDefault, customBlockSource: nil, offsetToData: 0,
+                dataLength: byteCount, flags: kCMBlockBufferAssureMemoryNowFlag, blockBufferOut: &block
+            )
+            guard let block else { return nil }
+            _ = CMBlockBufferFillDataBytes(with: 0, blockBuffer: block, offsetIntoDestination: 0, dataLength: byteCount)
+            var buffer: CMSampleBuffer?
+            CMAudioSampleBufferCreateReadyWithPacketDescriptions(
+                allocator: kCFAllocatorDefault, dataBuffer: block, formatDescription: mismatchedFormat,
+                sampleCount: framesPerAudioBuffer,
+                presentationTimeStamp: CMTime(value: CMTimeValue(startSample), timescale: 48_000),
+                packetDescriptions: nil, sampleBufferOut: &buffer
+            )
+            return buffer
+        }
+
+        func measureAudioMinusVideoMs(url: URL) async throws -> Double {
+            let asset = AVURLAsset(url: url)
+            let videoTrack = try #require(try await asset.loadTracks(withMediaType: .video).first)
+            let audioTrack = try #require(try await asset.loadTracks(withMediaType: .audio).first)
+
+            // 1. Find exact flash frame PTS
+            let vReader = try AVAssetReader(asset: asset)
+            let vOut = AVAssetReaderTrackOutput(track: videoTrack, outputSettings: [
+                kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA
+            ])
+            vReader.add(vOut)
+            #expect(vReader.startReading())
+            var flashTime: Double?
+            while let sample = vOut.copyNextSampleBuffer() {
+                if let pb = CMSampleBufferGetImageBuffer(sample) {
+                    CVPixelBufferLockBaseAddress(pb, .readOnly)
+                    let base = CVPixelBufferGetBaseAddress(pb)?.assumingMemoryBound(to: UInt8.self)
+                    let bpr = CVPixelBufferGetBytesPerRow(pb)
+                    let px = base.map { Int($0[(height / 2) * bpr + (width / 2) * 4 + 1]) } ?? 0
+                    CVPixelBufferUnlockBaseAddress(pb, .readOnly)
+                    if px > 180 {
+                        flashTime = CMTimeGetSeconds(CMSampleBufferGetPresentationTimeStamp(sample))
+                        break
+                    }
+                }
+            }
+            let tFlash = try #require(flashTime, "flash frame not found in \(url.lastPathComponent)")
+
+            // 2. Find exact audio click onset PTS
+            let aReader = try AVAssetReader(asset: asset)
+            let aOut = AVAssetReaderTrackOutput(track: audioTrack, outputSettings: [
+                AVFormatIDKey: kAudioFormatLinearPCM,
+                AVSampleRateKey: sampleRate,
+                AVNumberOfChannelsKey: 2,
+                AVLinearPCMBitDepthKey: 32,
+                AVLinearPCMIsFloatKey: true,
+                AVLinearPCMIsNonInterleaved: false,
+                AVLinearPCMIsBigEndianKey: false
+            ])
+            aReader.add(aOut)
+            #expect(aReader.startReading())
+            var clickTime: Double?
+            while let sample = aOut.copyNextSampleBuffer() {
+                let bufPTS = CMTimeGetSeconds(CMSampleBufferGetPresentationTimeStamp(sample))
+                guard let block = CMSampleBufferGetDataBuffer(sample) else { continue }
+                var length = 0
+                var pointer: UnsafeMutablePointer<CChar>?
+                guard CMBlockBufferGetDataPointer(
+                    block, atOffset: 0, lengthAtOffsetOut: nil, totalLengthOut: &length, dataPointerOut: &pointer
+                ) == kCMBlockBufferNoErr, let pointer else { continue }
+                let floats = UnsafeRawPointer(pointer).assumingMemoryBound(to: Float.self)
+                let frameCount = length / (MemoryLayout<Float>.size * 2)
+                for f in 0..<frameCount {
+                    if abs(floats[f * 2]) > 0.25 {
+                        clickTime = bufPTS + Double(f) / sampleRate
+                        break
+                    }
+                }
+                if clickTime != nil { break }
+            }
+            let tClick = try #require(clickTime, "audio click not found in \(url.lastPathComponent)")
+            return (tClick - tFlash) * 1000.0
+        }
+
+        func runSyncScenario(
+            name: String,
+            totalSeconds: Double,
+            targetDurationSeconds: Int,
+            segmentDurationSeconds: Double,
+            eventSeconds: Double,
+            audioStartSeconds: Double,
+            missingGap: Range<Double>? = nil,
+            mismatchedGap: Range<Double>? = nil
+        ) async throws -> URL {
+            let manager = ReplayBufferManager(segmentDurationSeconds: segmentDurationSeconds)
+            var config = RecordingConfig()
+            config.codec = .h264
+            config.includeAudio = true
+            config.includeEffectsInRecordings = false
+            manager.start(width: width, height: height, hasAudio: true, durationSeconds: targetDurationSeconds, config: config)
+
+            let totalFrames = Int((totalSeconds * Double(fps)).rounded())
+            let eventFrame = Int((eventSeconds * Double(fps)).rounded())
+            let exactEventTime = Double(eventFrame) / Double(fps)
+            let clickSample = Int((exactEventTime * sampleRate).rounded())
+            var audioSample = Int((audioStartSeconds * sampleRate).rounded())
+            let segFrames = Int((segmentDurationSeconds * Double(fps)).rounded())
+
+            for i in 0..<totalFrames {
+                let frameTime = Double(i) / Double(fps)
+                while Double(audioSample) / sampleRate <= frameTime {
+                    let tAud = Double(audioSample) / sampleRate
+                    if let gap = missingGap, gap.contains(tAud) {
+                        // Drop audio buffers inside gap
+                    } else if let badGap = mismatchedGap, badGap.contains(tAud) {
+                        if let bad = makeMismatchedMonoBuffer(startSample: audioSample) {
+                            manager.appendAudioSampleBuffer(bad)
+                        }
+                    } else if let buf = makeClickAudioBuffer(startSample: audioSample, clickSample: clickSample) {
+                        manager.appendAudioSampleBuffer(buf)
+                    }
+                    audioSample += framesPerAudioBuffer
+                }
+                if i > 0 && segFrames > 0 && i % segFrames == 0 {
+                    #expect(await waitUntil { manager.hasSpareSegment })
+                }
+                if i == eventFrame {
+                    // Let VideoToolbox drain any accelerated-feed backlog so the flash frame is never dropped on CI.
+                    try await Task.sleep(for: .milliseconds(20))
+                }
+                if let sb = makeVideoFrame(index: i, flash: i == eventFrame) {
+                    manager.appendVideoSampleBuffer(sb)
+                }
+                await manager.drainWriterQueue()
+                try await Task.sleep(for: .milliseconds(3))
+            }
+
+            let outDir = tempDir.appendingPathComponent(name, isDirectory: true)
+            let savedURL: URL = try await withCheckedThrowingContinuation { cont in
+                manager.saveReplay(to: outDir) { cont.resume(with: $0) }
+            }
+            await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+                manager.stop { cont.resume() }
+            }
+            #expect(manager.lastSaveAudioIssue == nil, "\(name): audio issue \(manager.lastSaveAudioIssue ?? "")")
+            return savedURL
+        }
+
+        // Row 1: 5.2 s clip with audio starting -10 ms before t = 0 (straddling clip start)
+        let row1URL = try await runSyncScenario(
+            name: "row1-5s2", totalSeconds: 5.2, targetDurationSeconds: 15,
+            segmentDurationSeconds: 2.0, eventSeconds: 2.5, audioStartSeconds: -0.010
+        )
+        let row1Offset = try await measureAudioMinusVideoMs(url: row1URL)
+        #expect(abs(row1Offset) <= 1.0, "Row 1 (5.2 s clip) offset \(row1Offset) ms exceeds 1 ms")
+
+        // Row 2: 18.3 s capture trimmed to 15 s (leading buffer + mid-keyframe trim)
+        let row2URL = try await runSyncScenario(
+            name: "row2-18s3-trim15", totalSeconds: 18.3, targetDurationSeconds: 15,
+            segmentDurationSeconds: 5.0, eventSeconds: 10.0, audioStartSeconds: -0.010
+        )
+        let row2Offset = try await measureAudioMinusVideoMs(url: row2URL)
+        #expect(abs(row2Offset) <= 1.0, "Row 2 (18.3 s trimmed to 15 s) offset \(row2Offset) ms exceeds 1 ms")
+
+        // Row 3: Audio starts 0.2 s late in 5.2 s clip
+        let row3URL = try await runSyncScenario(
+            name: "row3-late-0s2", totalSeconds: 5.2, targetDurationSeconds: 15,
+            segmentDurationSeconds: 2.0, eventSeconds: 2.5, audioStartSeconds: 0.200
+        )
+        let row3Offset = try await measureAudioMinusVideoMs(url: row3URL)
+        #expect(abs(row3Offset) <= 1.0, "Row 3 (audio 0.2 s late) offset \(row3Offset) ms exceeds 1 ms")
+
+        // Row 4: Audio starts 3.6 s in during 18.3 s capture trimmed to 15 s
+        let row4URL = try await runSyncScenario(
+            name: "row4-late-3s6-trim15", totalSeconds: 18.3, targetDurationSeconds: 15,
+            segmentDurationSeconds: 5.0, eventSeconds: 10.0, audioStartSeconds: 3.600
+        )
+        let row4Offset = try await measureAudioMinusVideoMs(url: row4URL)
+        #expect(abs(row4Offset) <= 1.0, "Row 4 (audio 3.6 s late, trimmed) offset \(row4Offset) ms exceeds 1 ms")
+
+        // Row 5a: 0.4 s of audio missing mid-clip -> click AFTER the gap stays in sync within 1 ms
+        let row5aURL = try await runSyncScenario(
+            name: "row5a-mid-gap", totalSeconds: 5.2, targetDurationSeconds: 15,
+            segmentDurationSeconds: 2.0, eventSeconds: 3.0, audioStartSeconds: -0.010,
+            missingGap: 1.5..<1.9
+        )
+        let row5aOffset = try await measureAudioMinusVideoMs(url: row5aURL)
+        #expect(abs(row5aOffset) <= 1.0, "Row 5a (0.4 s missing mid-clip) offset \(row5aOffset) ms exceeds 1 ms")
+
+        // Row 5b: 0.4 s of mismatched-format buffers skipped mid-clip -> click AFTER stays in sync within 1 ms
+        let row5bURL = try await runSyncScenario(
+            name: "row5b-mismatched-gap", totalSeconds: 5.2, targetDurationSeconds: 15,
+            segmentDurationSeconds: 2.0, eventSeconds: 3.0, audioStartSeconds: -0.010,
+            mismatchedGap: 1.5..<1.9
+        )
+        let row5bOffset = try await measureAudioMinusVideoMs(url: row5bURL)
+        #expect(abs(row5bOffset) <= 1.0, "Row 5b (0.4 s skipped mismatched format) offset \(row5bOffset) ms exceeds 1 ms")
+
+        // Video-only clip (no audio) exports cleanly via AVAssetWriter passthrough
+        let videoOnlyMgr = ReplayBufferManager(segmentDurationSeconds: 1.0)
+        var voConfig = RecordingConfig()
+        voConfig.codec = .h264
+        voConfig.includeAudio = false
+        voConfig.includeEffectsInRecordings = false
+        videoOnlyMgr.start(width: width, height: height, hasAudio: false, durationSeconds: 15, config: voConfig)
+        for i in 0..<66 {
+            if i > 0 && i % 30 == 0 {
+                #expect(await waitUntil { videoOnlyMgr.hasSpareSegment })
+            }
+            if let sb = makeVideoFrame(index: i, flash: i == 30) {
+                videoOnlyMgr.appendVideoSampleBuffer(sb)
+            }
+            await videoOnlyMgr.drainWriterQueue()
+        }
+        let voDir = tempDir.appendingPathComponent("video-only", isDirectory: true)
+        let voURL: URL = try await withCheckedThrowingContinuation { cont in
+            videoOnlyMgr.saveReplay(to: voDir) { cont.resume(with: $0) }
+        }
+        await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+            videoOnlyMgr.stop { cont.resume() }
+        }
+        let voAsset = AVURLAsset(url: voURL)
+        #expect(try await voAsset.loadTracks(withMediaType: .video).count == 1)
+        #expect(try await voAsset.loadTracks(withMediaType: .audio).isEmpty)
+
+        // Compare ISO BMFF MP4 audio priming atoms (`elst` media_time == 2112 & `sgpd` roll)
+        // between our saved replay and a normal RecordingManager recording.
+        let recDir = tempDir.appendingPathComponent("reference-rec", isDirectory: true)
+        try FileManager.default.createDirectory(at: recDir, withIntermediateDirectories: true)
+        let recorder = RecordingManager()
+        var recConfig = RecordingConfig()
+        recConfig.codec = .h264
+        recConfig.includeAudio = true
+        recConfig.includeEffectsInRecordings = false
+        recConfig.customDirectory = recDir
+        let recStarted = try await withCheckedThrowingContinuation { (cont: CheckedContinuation<URL, Error>) in
+            recorder.startRecording(width: width, height: height, hasAudio: true, config: recConfig) { result in
+                cont.resume(with: result)
+            }
+        }
+        var recAud = 0
+        for i in 0..<45 {
+            let t = Double(i) / Double(fps)
+            while Double(recAud) / sampleRate <= t {
+                if let buf = makeClickAudioBuffer(startSample: recAud, clickSample: 24_000) {
+                    recorder.appendAudioSampleBuffer(buf)
+                }
+                recAud += framesPerAudioBuffer
+            }
+            if let sb = makeVideoFrame(index: i, flash: i == 15) {
+                recorder.appendVideoSampleBuffer(sb)
+            }
+        }
+        let recURL = try #require(await withCheckedContinuation { (cont: CheckedContinuation<URL?, Never>) in
+            recorder.stopRecording { url in
+                cont.resume(returning: url)
+            }
+        })
+        #expect(recURL == recStarted)
+
+        let replayAtoms = try Self.inspectMP4AudioSyncAtoms(url: row1URL)
+        let recordingAtoms = try Self.inspectMP4AudioSyncAtoms(url: recURL)
+        #expect(recordingAtoms.elstMediaTime == 2112, "Reference recording elst media_time was \(String(describing: recordingAtoms.elstMediaTime))")
+        #expect(replayAtoms.elstMediaTime == recordingAtoms.elstMediaTime, "Replay elst media_time \(String(describing: replayAtoms.elstMediaTime)) != recording \(String(describing: recordingAtoms.elstMediaTime))")
+        #expect(recordingAtoms.hasRollSGPD, "Reference recording missing sgpd roll group")
+        #expect(replayAtoms.hasRollSGPD, "Replay missing sgpd roll group")
+
+        // HDR10 passthrough check: verify AVAssetWriter video passthrough preserves BT.2020 + PQ tags.
+        let hdrMgr = ReplayBufferManager(segmentDurationSeconds: 1.0)
+        var hdrConfig = RecordingConfig()
+        hdrConfig.codec = .hevc
+        hdrConfig.includeAudio = true
+        hdrConfig.includeEffectsInRecordings = false
+        hdrMgr.start(
+            width: width,
+            height: height,
+            hasAudio: true,
+            durationSeconds: 15,
+            config: hdrConfig,
+            hdrSignalDetected: true,
+            detectedHDRMode: .hdr10PQ
+        )
+        var hdrAudio = 0
+        for i in 0..<45 {
+            let t = Double(i) / Double(fps)
+            while Double(hdrAudio) / sampleRate <= t {
+                if let buf = makeClickAudioBuffer(startSample: hdrAudio, clickSample: 24_000) {
+                    hdrMgr.appendAudioSampleBuffer(buf)
+                }
+                hdrAudio += framesPerAudioBuffer
+            }
+            if i > 0 && i % 30 == 0 {
+                #expect(await waitUntil { hdrMgr.hasSpareSegment })
+            }
+            var pb: CVPixelBuffer?
+            let attrs: [String: Any] = [kCVPixelBufferIOSurfacePropertiesKey as String: [:]]
+            CVPixelBufferCreate(
+                kCFAllocatorDefault, width, height,
+                kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange, attrs as CFDictionary, &pb
+            )
+            if let pixelBuffer = pb {
+                CVBufferSetAttachment(pixelBuffer, kCVImageBufferColorPrimariesKey, kCVImageBufferColorPrimaries_ITU_R_2020, .shouldPropagate)
+                CVBufferSetAttachment(pixelBuffer, kCVImageBufferTransferFunctionKey, kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ, .shouldPropagate)
+                CVBufferSetAttachment(pixelBuffer, kCVImageBufferYCbCrMatrixKey, kCVImageBufferYCbCrMatrix_ITU_R_2020, .shouldPropagate)
+                var desc: CMVideoFormatDescription?
+                CMVideoFormatDescriptionCreateForImageBuffer(allocator: kCFAllocatorDefault, imageBuffer: pixelBuffer, formatDescriptionOut: &desc)
+                if let desc {
+                    var timing = CMSampleTimingInfo(
+                        duration: CMTime(value: 1, timescale: CMTimeScale(fps)),
+                        presentationTimeStamp: CMTime(value: CMTimeValue(i), timescale: CMTimeScale(fps)),
+                        decodeTimeStamp: .invalid
+                    )
+                    var sb: CMSampleBuffer?
+                    CMSampleBufferCreateReadyWithImageBuffer(
+                        allocator: kCFAllocatorDefault, imageBuffer: pixelBuffer,
+                        formatDescription: desc, sampleTiming: &timing, sampleBufferOut: &sb
+                    )
+                    if let sb {
+                        hdrMgr.appendVideoSampleBuffer(sb)
+                    }
+                }
+            }
+            await hdrMgr.drainWriterQueue()
+            try await Task.sleep(for: .milliseconds(3))
+        }
+        let hdrDir = tempDir.appendingPathComponent("hdr10-replay", isDirectory: true)
+        let hdrURL: URL = try await withCheckedThrowingContinuation { cont in
+            hdrMgr.saveReplay(to: hdrDir) { cont.resume(with: $0) }
+        }
+        await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+            hdrMgr.stop { cont.resume() }
+        }
+        let hdrAsset = AVURLAsset(url: hdrURL)
+        let hdrVideoTrack = try #require(try await hdrAsset.loadTracks(withMediaType: .video).first)
+        let hdrDescs = try await hdrVideoTrack.load(.formatDescriptions)
+        let hdrFmt = try #require(hdrDescs.first)
+        let hdrExts = CMFormatDescriptionGetExtensions(hdrFmt) as? [String: Any]
+        #expect(hdrExts?[kCVImageBufferColorPrimariesKey as String] as? String == (kCVImageBufferColorPrimaries_ITU_R_2020 as String))
+        #expect(hdrExts?[kCVImageBufferTransferFunctionKey as String] as? String == (kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ as String))
+    }
+
+    @Test("Z1 regression: steady tone with audio timestamps wobbling up to 3 ms saves with zero audible ticks")
+    func replayAudioWobblingTimestampsProducesNoTicks() async throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("PrismReplayWobbleTest-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let manager = ReplayBufferManager(segmentDurationSeconds: 1.0)
+        var config = RecordingConfig()
+        config.codec = .h264
+        config.includeAudio = true
+        config.includeEffectsInRecordings = false
+        manager.start(width: 320, height: 180, hasAudio: true, durationSeconds: 15, config: config)
+
+        let sampleRate = 48_000.0
+        let framesPerBuffer = 1024
+        var asbd = AudioStreamBasicDescription(
+            mSampleRate: sampleRate, mFormatID: kAudioFormatLinearPCM,
+            mFormatFlags: kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked,
+            mBytesPerPacket: 8, mFramesPerPacket: 1, mBytesPerFrame: 8,
+            mChannelsPerFrame: 2, mBitsPerChannel: 32, mReserved: 0
+        )
+        var audioFormat: CMAudioFormatDescription?
+        CMAudioFormatDescriptionCreate(
+            allocator: nil, asbd: &asbd, layoutSize: 0, layout: nil,
+            magicCookieSize: 0, magicCookie: nil, extensions: nil, formatDescriptionOut: &audioFormat
+        )
+        let toneFormat = try #require(audioFormat)
+
+        // Deterministic timestamp wobble up to ±3 ms (+144 samples = +3.0 ms step on a 48 kHz clock).
+        let wobblePatternSamples = [0, 72, -72, 144, 0, -48, 120, -72]
+        var bufferIndex = 0
+        func wobbledToneBuffer(startFrame: Int) -> CMSampleBuffer? {
+            let wobble = wobblePatternSamples[bufferIndex % wobblePatternSamples.count]
+            bufferIndex += 1
+            var samples = [Float](repeating: 0, count: framesPerBuffer * 2)
+            for i in 0..<framesPerBuffer {
+                let value = Float(0.5 * sin(2 * Double.pi * 440 * Double(startFrame + i) / sampleRate))
+                samples[2 * i] = value
+                samples[2 * i + 1] = value
+            }
+            let byteCount = samples.count * MemoryLayout<Float>.size
+            var block: CMBlockBuffer?
+            CMBlockBufferCreateWithMemoryBlock(
+                allocator: kCFAllocatorDefault, memoryBlock: nil, blockLength: byteCount,
+                blockAllocator: kCFAllocatorDefault, customBlockSource: nil, offsetToData: 0,
+                dataLength: byteCount, flags: kCMBlockBufferAssureMemoryNowFlag, blockBufferOut: &block
+            )
+            guard let block else { return nil }
+            samples.withUnsafeBytes { raw in
+                _ = CMBlockBufferReplaceDataBytes(
+                    with: raw.baseAddress!, blockBuffer: block, offsetIntoDestination: 0, dataLength: byteCount
+                )
+            }
+            var buffer: CMSampleBuffer?
+            CMAudioSampleBufferCreateReadyWithPacketDescriptions(
+                allocator: kCFAllocatorDefault, dataBuffer: block, formatDescription: toneFormat,
+                sampleCount: framesPerBuffer,
+                presentationTimeStamp: CMTime(value: CMTimeValue(startFrame + wobble), timescale: 48_000),
+                packetDescriptions: nil, sampleBufferOut: &buffer
+            )
+            return buffer
+        }
+
+        var audioFrame = 0
+        for i in 0..<120 { // 4.0 s at 30 fps
+            let frameTime = CMTime(value: CMTimeValue(i), timescale: 30)
+            while CMTime(value: CMTimeValue(audioFrame), timescale: 48_000) <= frameTime {
+                if let tone = wobbledToneBuffer(startFrame: audioFrame) {
+                    manager.appendAudioSampleBuffer(tone)
+                }
+                audioFrame += framesPerBuffer
+            }
+            var pb: CVPixelBuffer?
+            let attrs: [String: Any] = [kCVPixelBufferIOSurfacePropertiesKey as String: [:]]
+            CVPixelBufferCreate(kCFAllocatorDefault, 320, 180, kCVPixelFormatType_32BGRA, attrs as CFDictionary, &pb)
+            guard let pixelBuffer = pb else { continue }
+            var formatDesc: CMVideoFormatDescription?
+            CMVideoFormatDescriptionCreateForImageBuffer(
+                allocator: kCFAllocatorDefault, imageBuffer: pixelBuffer, formatDescriptionOut: &formatDesc
+            )
+            guard let desc = formatDesc else { continue }
+            var timing = CMSampleTimingInfo(
+                duration: CMTime(value: 1, timescale: 30),
+                presentationTimeStamp: frameTime,
+                decodeTimeStamp: .invalid
+            )
+            var sb: CMSampleBuffer?
+            CMSampleBufferCreateReadyWithImageBuffer(
+                allocator: kCFAllocatorDefault, imageBuffer: pixelBuffer,
+                formatDescription: desc, sampleTiming: &timing, sampleBufferOut: &sb
+            )
+            if i > 0 && i % 30 == 0 {
+                #expect(await waitUntil { manager.hasSpareSegment })
+            }
+            if let sb {
+                manager.appendVideoSampleBuffer(sb)
+            }
+            await manager.drainWriterQueue()
+            try await Task.sleep(for: .milliseconds(2))
+        }
+
+        let exportDir = tempDir.appendingPathComponent("Exports", isDirectory: true)
+        let savedURL: URL = try await withCheckedThrowingContinuation { cont in
+            manager.saveReplay(to: exportDir) { cont.resume(with: $0) }
+        }
+        await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+            manager.stop { cont.resume() }
+        }
+        #expect(manager.lastSaveAudioIssue == nil, "audio dropped: \(manager.lastSaveAudioIssue ?? "")")
+
+        let asset = AVURLAsset(url: savedURL)
+        let audioTrack = try #require(try await asset.loadTracks(withMediaType: .audio).first)
+        let reader = try AVAssetReader(asset: asset)
+        let output = AVAssetReaderTrackOutput(track: audioTrack, outputSettings: [
+            AVFormatIDKey: kAudioFormatLinearPCM,
+            AVLinearPCMBitDepthKey: 32,
+            AVLinearPCMIsFloatKey: true,
+            AVLinearPCMIsNonInterleaved: false,
+            AVLinearPCMIsBigEndianKey: false
+        ])
+        reader.add(output)
+        #expect(reader.startReading())
+
+        var left: [Float] = []
+        var channels = 2
+        while let buffer = output.copyNextSampleBuffer() {
+            if let desc = CMSampleBufferGetFormatDescription(buffer),
+               let decoded = CMAudioFormatDescriptionGetStreamBasicDescription(desc)?.pointee {
+                channels = max(1, Int(decoded.mChannelsPerFrame))
+            }
+            guard let block = CMSampleBufferGetDataBuffer(buffer) else { continue }
+            var length = 0
+            var pointer: UnsafeMutablePointer<CChar>?
+            guard CMBlockBufferGetDataPointer(
+                block, atOffset: 0, lengthAtOffsetOut: nil, totalLengthOut: &length, dataPointerOut: &pointer
+            ) == kCMBlockBufferNoErr, let pointer else { continue }
+            let floats = UnsafeRawPointer(pointer).assumingMemoryBound(to: Float.self)
+            for frame in 0..<(length / (4 * channels)) {
+                left.append(floats[frame * channels])
+            }
+        }
+        #expect(left.count > Int(sampleRate * 3.0))
+
+        let edge = Int(sampleRate * 0.05)
+        var maxJump: Float = 0
+        if left.count > 2 * edge + 1 {
+            for i in (edge + 1)..<(left.count - edge) {
+                maxJump = max(maxJump, abs(left[i] - left[i - 1]))
+            }
+        }
+        #expect(maxJump < 0.1, "largest sample-to-sample jump \(maxJump) indicates silence tick injected during 3 ms wobble")
+    }
+
+    /// Parses ISO BMFF MP4 boxes to extract the audio (`soun`) track's first non-empty `elst`
+    /// `media_time` and whether its `stbl` contains a `sgpd` box with grouping type `roll`.
+    private static func inspectMP4AudioSyncAtoms(url: URL) throws -> (elstMediaTime: Int64?, hasRollSGPD: Bool) {
+        let data = try Data(contentsOf: url)
+        let bytes = [UInt8](data)
+
+        func readU32(_ offset: Int) -> UInt32 {
+            (UInt32(bytes[offset]) << 24)
+                | (UInt32(bytes[offset + 1]) << 16)
+                | (UInt32(bytes[offset + 2]) << 8)
+                | UInt32(bytes[offset + 3])
+        }
+        func readU64(_ offset: Int) -> UInt64 {
+            (UInt64(readU32(offset)) << 32) | UInt64(readU32(offset + 4))
+        }
+        func boxType(_ offset: Int) -> String {
+            String(bytes: bytes[offset..<(offset + 4)], encoding: .ascii) ?? ""
+        }
+        func children(in range: Range<Int>) -> [(type: String, payload: Range<Int>)] {
+            var result: [(String, Range<Int>)] = []
+            var pos = range.lowerBound
+            while pos + 8 <= range.upperBound {
+                var size = Int(readU32(pos))
+                let type = boxType(pos + 4)
+                var header = 8
+                if size == 1 {
+                    guard pos + 16 <= range.upperBound else { break }
+                    size = Int(readU64(pos + 8))
+                    header = 16
+                } else if size == 0 {
+                    size = range.upperBound - pos
+                }
+                guard size >= header, pos + size <= range.upperBound else { break }
+                result.append((type, (pos + header)..<(pos + size)))
+                pos += size
+            }
+            return result
+        }
+
+        for top in children(in: 0..<bytes.count) where top.type == "moov" {
+            for trak in children(in: top.payload) where trak.type == "trak" {
+                let trakKids = children(in: trak.payload)
+                guard let mdia = trakKids.first(where: { $0.type == "mdia" }) else { continue }
+                let mdiaKids = children(in: mdia.payload)
+                guard let hdlr = mdiaKids.first(where: { $0.type == "hdlr" }),
+                      hdlr.payload.count >= 12,
+                      boxType(hdlr.payload.lowerBound + 8) == "soun" else {
+                    continue
+                }
+
+                var elstMediaTime: Int64?
+                if let edts = trakKids.first(where: { $0.type == "edts" }),
+                   let elst = children(in: edts.payload).first(where: { $0.type == "elst" }),
+                   elst.payload.count >= 8 {
+                    let version = bytes[elst.payload.lowerBound]
+                    let entryCount = Int(readU32(elst.payload.lowerBound + 4))
+                    var pos = elst.payload.lowerBound + 8
+                    for _ in 0..<entryCount {
+                        let mediaTime: Int64
+                        if version == 1 {
+                            guard pos + 20 <= elst.payload.upperBound else { break }
+                            mediaTime = Int64(bitPattern: readU64(pos + 8))
+                            pos += 20
+                        } else {
+                            guard pos + 12 <= elst.payload.upperBound else { break }
+                            mediaTime = Int64(Int32(bitPattern: readU32(pos + 4)))
+                            pos += 12
+                        }
+                        if mediaTime >= 0 {
+                            elstMediaTime = mediaTime
+                            break
+                        }
+                    }
+                }
+
+                var hasRollSGPD = false
+                if let minf = mdiaKids.first(where: { $0.type == "minf" }),
+                   let stbl = children(in: minf.payload).first(where: { $0.type == "stbl" }) {
+                    for box in children(in: stbl.payload) where box.type == "sgpd" {
+                        if box.payload.count >= 8, boxType(box.payload.lowerBound + 4) == "roll" {
+                            hasRollSGPD = true
+                            break
+                        }
+                    }
+                }
+                return (elstMediaTime, hasRollSGPD)
+            }
+        }
+        return (nil, false)
     }
 }

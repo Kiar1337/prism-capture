@@ -1,6 +1,6 @@
 # Prism Capture — macOS User Guide
 
-**Version 0.5.3 • Native macOS 14+ Zero-Copy Metal & CoreAudio Capture**
+**Version 0.6.0 • Native macOS 14+ Zero-Copy Metal & CoreAudio Capture**
 
 > **Quick Start:** Plug your USB-C / UVC capture card into a USB 3.0+ (5 Gbps or faster) port, pick it under **Sources**, and click **Launch Capture**. Press `⌘I` for live telemetry, `⌘S` for screenshots, `⌘⇧R` to record, or `⌘,` for Settings.
 
@@ -12,8 +12,8 @@ Prism Capture works with standard macOS UVC / UAC USB-C capture cards, Continuit
 
 - **USB 3.0+ Link Inspection:** Plug your capture card directly into a USB-C or Thunderbolt port with a 5 Gbps+ data cable. Prism queries macOS IOKit on launch and displays the negotiated hardware link (`USB 3.0 • 5 Gbps`, `USB 3.1 • 10 Gbps`, `USB 3.2 • 20 Gbps`, `USB4 • 40 Gbps`, or `USB 2.0 • 480 Mbps`). If a USB 3.0 card shows an orange `USB 2.0` badge, swap out charging-only USB-C cables or unpowered hubs.
 - **Permissions:** macOS classifies UVC video capture cards as cameras and UAC audio interfaces as microphones. Approve **Camera** and **Microphone** access when prompted (or in *System Settings → Privacy & Security*). Video still works normally if Microphone access is declined.
-- **Choosing a Source & Format:** On the **Sources** Home screen, select your capture device. Leave **Format** on *Best available* for the lowest-latency 60 fps+ mode within your USB link budget, or filter by capture goal (*All*, *Lowest Latency*, *Best Quality*, *Low Bandwidth*), then click **Launch Capture**.
-- **Live Switching & Gestures:** Use the source and format pills on the left of the floating control bar to switch devices or formats live. Drag anywhere to move the window, double-click (or press `⌃⌘F`) for Full Screen, and press `Esc` to exit. Controls, traffic lights, and the cursor fade out automatically when idle.
+- **Choosing a Source, Live Home Preview & Format:** On the **Sources** Home screen, Prism automatically ranks wired USB capture cards first, followed by built-in cameras, virtual cameras, and Continuity Camera iPhones last (avoiding wireless iPhone wakeups when local hardware is available). Home never turns on any camera or capture card by itself: single-click the preview area on the right to start a muted live preview, click the eye button in the preview corner to stop it, or double-click the preview (or click **Launch Capture**) to enter full capture. Active previews stop when you select another source or launch capture, and pause automatically whenever the window is hidden or covered. Leave **Format** on *Auto* for the lowest-latency 60 fps+ mode within your USB link budget, or filter by capture goal (*All*, *Lowest Latency*, *Best Quality*, *Low Bandwidth*).
+- **Live Switching & Gestures:** Use the source and format pills on the left of the floating control bar to switch devices or formats live. If a wired capture card is briefly unplugged, Prism returns to Home with a notice and automatically resumes capture (with your format and audio routing intact) if the same card reconnects within 10 seconds; dismissing the notice, starting a Home preview, or waiting past 10 seconds stays on Home. Drag anywhere to move the window, double-click (or press `⌃⌘F`) for Full Screen, and press `Esc` to exit. Controls, traffic lights, and the cursor fade out automatically when idle.
 
 ---
 
@@ -67,8 +67,8 @@ Open **Effects** in the floating control bar to combine multiple Metal GPU shade
 
 Prism captures audio in a dedicated session decoupled from video so USB audio crystal drift never stalls video frame pacing.
 
-- **Quick Mute (`⌘M`):** Mutes or unmutes live speaker monitoring without affecting video recordings or Instant Replays.
-- **Input & Output Routing:** Click the audio meter pill to pick any **Input Device** (automatically pairs the matching USB capture audio interface while skipping microphones/headsets, including delayed enumeration) and route monitoring to any **Output Device** (Speakers, Headphones, Bluetooth, external USB DAC, or System Default, with clean hot-swap fallback).
+- **Quick Mute (`⌘⇧M`):** Mutes or unmutes live speaker monitoring without affecting video recordings or Instant Replays.
+- **Input & Output Routing:** Click the audio meter pill to pick any **Input Device** (automatically pairs the matching USB capture audio interface while skipping microphones/headsets, including delayed enumeration) and route monitoring to any **Output Device** (Speakers, Headphones, Bluetooth, external USB DAC, or System Default; if your chosen output disconnects, Prism falls back to System Default and automatically restores it when reconnected).
 - **Monitoring Gain (`0%–200%`):** Click-free gain de-zipping plus a transparent soft-knee peak limiter above `-0.7 dBFS` to prevent digital clipping.
 - **Audio Sync Delay (`0–250 ms`):** Adjust live monitoring delay in `1 ms` steps to compensate for external scalers or display latency (saved per configuration).
 - **Real-Time Engine:** Non-blocking stereo ring buffer supporting `Float32`, `Int16`, packed/container `Int24`, and `Int32` PCM, with crossfaded clock-drift clamping, non-finite sample sanitization, sample-rate conversion via CoreAudio, and video-clock retiming for recordings and Instant Replays.
@@ -79,13 +79,14 @@ Prism captures audio in a dedicated session decoupled from video so USB audio cr
 
 All capture encoding runs asynchronously on dedicated offscreen GPU and media writer queues so live preview latency stays unaffected.
 
-- **Screenshots (`⌘S`) & Copy Frame (`⌘⇧C`):** Save instant **PNG**, **JPEG**, or HDR-ready **HEIC** stills, or copy the current frame straight to the clipboard (including while frozen with `⌘P`). **Apply Filters & Color** (on by default) bakes active shaders, LUTs, color corrections, Rotate/Flip, and Anamorphic/Overscan crop into stills.
+- **Screenshots (`⌘S`) & Copy Frame (`⌘⇧C`):** Save instant **PNG**, **JPEG**, or **HEIC** stills, or copy the current frame straight to the clipboard (including while frozen with `⌘P`). When HDR is active, stills preserve full HDR dynamic range as 16-bit ITU-R BT.2100 PQ PNG, 10-bit HDR HEIC, or Display P3 + ISO HDR Gain Map JPEG (macOS 15+). **Apply Filters & Color** (on by default) bakes active shaders, LUTs, color corrections, Rotate/Flip, and Anamorphic/Overscan crop into stills.
 - **Hardware Recording (`⌘⇧R`):**
-  - **H.264** (`.mp4`, AAC 320 kbps) — fast universal compatibility.
+  - **H.264** (`.mp4`, AAC 320 kbps) — fast universal compatibility (automatically upgrades to 10-bit HEVC Main10 when HDR is active).
   - **HEVC** (`.mp4`, AAC 320 kbps) — high efficiency, automatic 10-bit **Main10** for HDR.
   - **ProRes 422** (`.mov`, 24-bit LPCM) — edit-ready mezzanine quality.
   - **Target Bitrate:** `12`, `20`, `35`, `50 Mbps`, or **Custom** (`1–150 Mbps`) for H.264 and HEVC.
   - **Apply Filters & Color (Recordings):** Independent toggle from screenshots; renders GPU effects/aspect offscreen into recordings (encoding HDR as BT.2020 PQ) or records untouched raw frames. Bounded backlog with `Rec Drops` reported in the HUD, and movie fragments flushed every 2 seconds so partial recordings remain playable even after a sudden power loss or crash.
+  - **Auto-Split on SDR → HDR:** Optional toggle (off by default) that finishes the open SDR clip and immediately starts a new 10-bit HDR clip when a console switches from SDR to HDR mid-recording. When off, the open SDR clip continues smoothly with HDR tone-mapped to SDR.
 - **Instant Replay (`⌘⇧L`):** Enable **Instant Replay Buffer** in the Capture popover (`⌄`), *Capture* menu, or Settings (`⌘,`) for `15s`, `30s`, or `60s`. Press `⌘⇧L` to save: video segments are joined without re-encoding, alongside one seamless continuous AAC audio track with zero audible join clicks. While Instant Replay is enabled, Prism continuously writes temporary video (~9 GB per hour at the default 20 Mbps, scaling with bitrate), keeping only the chosen replay length plus one 5-second segment on disk at a time.
 - **Save Folder & Safety Guards:** Defaults to `~/Movies/Prism Capture`. Prism checks free disk space before recording, monitors free space during recording, and cleanly finalizes active recordings if disk space drops below `128 MB`, capture is interrupted, or you quit (`⌘Q`). Click **Show** on any save toast to reveal the file in Finder.
 
@@ -94,7 +95,7 @@ All capture encoding runs asynchronously on dedicated offscreen GPU and media wr
 ## Chapter 7: Telemetry HUD, Settings & Shortcuts
 
 - **Telemetry HUD (`⌘I`) & Debug Telemetry:** Displays live FPS vs. target FPS, resolution/FourCC, estimated bandwidth, USB link tier, HDR badge, GPU render time, delivery latency, dropped frames, `Rec Drops`, and `VSync` / `MetalFX` / `Replay` / `Auto Comp` pills. Enable **Show Debug Telemetry** (*View* menu or Settings) for frame interval deltas, 3-second peaks, active GPU render path, mailbox skips, VSync trim, and `Render Skips` counts.
-- **Settings (`⌘,`):** Theme (*Auto / Dark / Light*), **Keep Display Awake** (`⌥⌘K`), Automatic Latency Compensator, HUD/Debug/Float defaults, Instant Replay, and Screenshot/Recording defaults.
+- **Settings (`⌘,`):** Theme (*Auto / Dark / Light*), **Accent Color**, **Keep Display Awake** (`⌥⌘K`), Automatic Latency Compensator, HUD/Debug/Float defaults, **Sources** (show/hide individual video sources from Home and the control bar), Instant Replay, and Screenshot/Recording defaults.
 
 ### Keyboard Shortcuts
 
@@ -105,7 +106,7 @@ All capture encoding runs asynchronously on dedicated offscreen GPU and media wr
 | `⌘⇧R` | Start / Stop Hardware Recording |
 | `⌘⇧L` | Save Instant Replay Clip |
 | `⌘P` | Freeze / Resume Frame |
-| `⌘M` | Mute / Unmute Live Audio Monitoring |
+| `⌘⇧M` | Mute / Unmute Live Audio Monitoring |
 | `⌘R` | Refresh Connected Capture Devices |
 | `⌥⌘E` | Stop Capture & Return to Home Screen |
 | `⌘I` | Show / Hide Telemetry HUD |
@@ -120,5 +121,5 @@ All capture encoding runs asynchronously on dedicated offscreen GPU and media wr
 - **Orange `USB 2.0` badge or lower FPS:** Plug directly into a USB-C / Thunderbolt port with a 5 Gbps+ data cable.
 - **Washed-out grays or crushed blacks:** Switch **Color Range** between *Limited* and *Full* in **Display**.
 - **Audio slightly ahead of video:** Increase **Audio Sync Delay** (`0–250 ms`) in **Audio**.
-- **No audio:** Check Microphone permission, verify **Input Device** is not *None*, and confirm monitoring is unmuted (`⌘M`).
+- **No audio:** Check Microphone permission, verify **Input Device** is not *None*, and confirm monitoring is unmuted (`⌘⇧M`).
 - **Custom `.metal` shader not visible in HDR:** Custom `.metal` shaders are bypassed automatically in HDR10/HLG modes; switch Color Space to an SDR mode (e.g. *Rec. 709* or *Display P3*) to use them.

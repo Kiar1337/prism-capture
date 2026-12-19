@@ -9,6 +9,7 @@ struct EffectsPopoverView: View {
     @Binding var effectSettings: EffectSettings
 
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.prismAccent) private var prismAccent
     @State private var selectedEffectKind: EffectKind = .crtScanlines
     @State private var customAssetError: String?
 
@@ -67,7 +68,7 @@ struct EffectsPopoverView: View {
                         } label: {
                             HStack(spacing: 6) {
                                 Circle()
-                                    .fill(isEnabled ? Color.accentColor : Color.secondary.opacity(0.35))
+                                    .fill(isEnabled ? prismAccent : Color.secondary.opacity(0.35))
                                     .frame(width: 7, height: 7)
                                 Text(kind.label)
                                     .font(.caption.weight(isFocused ? .semibold : .medium))
@@ -191,19 +192,21 @@ struct EffectsPopoverView: View {
                 }
             }
         case .transform:
-            VStack(alignment: .leading, spacing: 5) {
-                Text("Rotation (TATE / Vertical)")
-                    .font(.caption)
-                    .foregroundStyle(DesignSurfaceTokens.secondaryText(for: colorScheme))
-                AnimatedSegmentedControl(
-                    options: [0, 1, 2, 3].map { RotationStep(quarterTurns: $0) },
-                    selection: Binding(
-                        get: { RotationStep(quarterTurns: effectSettings.rotationQuarterTurns & 3) },
-                        set: { effectSettings.rotationQuarterTurns = $0.quarterTurns }
-                    ),
-                    label: { $0.label }
-                )
-            }
+            let currentRotation = RotationStep(quarterTurns: effectSettings.rotationQuarterTurns & 3)
+            PopoverDropdownRow(
+                label: "Rotation",
+                title: currentRotation.label,
+                options: [0, 1, 2, 3].map { step in
+                    let rot = RotationStep(quarterTurns: step)
+                    return DropdownMenuOption(value: rot, title: rot.label)
+                },
+                selection: Binding(
+                    get: { currentRotation },
+                    set: { effectSettings.rotationQuarterTurns = $0.quarterTurns }
+                ),
+                menuWidth: 112
+            )
+            .help("Rotate feed in 90° increments for vertical TATE arcade setups")
             HStack {
                 Text("Mirror Horizontal")
                     .font(.callout)
@@ -277,7 +280,7 @@ struct EffectsPopoverView: View {
                     .foregroundStyle(
                         filePath == nil
                             ? AnyShapeStyle(DesignSurfaceTokens.secondaryText(for: colorScheme))
-                            : AnyShapeStyle(Color.accentColor)
+                            : AnyShapeStyle(prismAccent)
                     )
                 Text(filePath.map { URL(fileURLWithPath: $0).lastPathComponent } ?? placeholder)
                     .font(.caption.monospaced())
@@ -402,6 +405,7 @@ struct EffectsPopoverView: View {
             }
             Slider(value: value, in: range)
                 .frame(maxWidth: .infinity)
+                .transaction { $0.animation = nil }
         }
     }
 }

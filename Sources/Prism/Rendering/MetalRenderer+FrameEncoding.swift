@@ -1,4 +1,3 @@
-import CoreMedia
 import CoreVideo
 import Foundation
 import Metal
@@ -66,7 +65,7 @@ extension MetalRenderer {
         let isLinearHDROutput: Bool
         let encodesPQ: Bool
         let outputMode: UInt32
-        let isFullRange: UInt32
+        let ycbcrRangeMode: UInt32
         let effectFlags: UInt32
         let hasColorConv: Bool
         let hasEffects: Bool
@@ -150,10 +149,26 @@ extension MetalRenderer {
             presentStateLock.withLock { $0.pathLabel = label }
         }
         let lut = config.lutTexture ?? dummyLUTTexture
+        let chromaOffset: SIMD2<Float>
+        if isPreviewPath, let cached = pathState.colorCache.lastObservedChromaOffset,
+           (pathState.colorCache.checkCounter % 30) != 1 {
+            chromaOffset = cached
+        } else {
+            let computed = resolveChromaOffset(
+                pixelBuffer: source.pixelBuffer,
+                width: source.width,
+                height: source.height,
+                pixelFormat: source.pixelFormat
+            )
+            if isPreviewPath {
+                pathState.colorCache.lastObservedChromaOffset = computed
+            }
+            chromaOffset = computed
+        }
         var frame = FrameEncoding(
             commandBuffer: commandBuffer,
-            uniforms: makeUniforms(source: source, target: target, scale: scale, timeSeconds: timeSeconds,
-                                   config: config, resolvedColor: resolvedColor, plan: plan),
+            uniforms: makeUniforms(source: source, target: target, scale: scale, chromaOffset: chromaOffset,
+                                   timeSeconds: timeSeconds, config: config, resolvedColor: resolvedColor, plan: plan),
             lut: lut,
             pinnedObjects: [lut, plan.displayPipeline]
         )
@@ -252,18 +267,28 @@ extension MetalRenderer {
         let isLinearHDROutput = (target.pixelFormat == .rgba16Float)
         let encodesPQ = options.encodePQForRecording && isLinearHDROutput
         let outputMode: UInt32 = if encodesPQ {
-            3 // BT.2020 PQ (HDR10 recordings)
+            3 // BT.2020 PQ (HDR10 recordings and HDR snapshots)
         } else if isLinearHDROutput {
-            2 // Extended Linear Display P3 (EDR preview, HDR snapshots)
+            2 // Extended Linear Display P3 (EDR live preview)
         } else if display.colorSpaceMode == .displayP3 || resolvedColor.primaries == 1 {
             1 // SDR Display P3
         } else {
             0 // SDR Rec.709 / sRGB
         }
-        let isFullRange: UInt32 = switch display.colorRangeOverride {
-        case .auto: PixelFormatClassifier.isFullRangeFormat(source.pixelFormat) ? 1 : 0
-        case .limited: 0
-        case .full: 1
+        let isFullRange: Bool = switch display.colorRangeOverride {
+        case .auto: PixelFormatClassifier.isFullRangeFormat(source.pixelFormat)
+        case .limited: false
+        case .full: true
+        }
+        let isTenBitBiPlanarYUV =
+            source.pixelFormat == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
+            || source.pixelFormat == kCVPixelFormatType_420YpCbCr10BiPlanarFullRange
+            || source.pixelFormat == kCVPixelFormatType_422YpCbCr10BiPlanarVideoRange
+            || source.pixelFormat == kCVPixelFormatType_422YpCbCr10BiPlanarFullRange
+        let ycbcrRangeMode: UInt32 = if isTenBitBiPlanarYUV {
+            isFullRange ? 3 : 2
+        } else {
+            isFullRange ? 1 : 0
         }
 
         var effectFlags: UInt32 = 0
@@ -347,7 +372,7 @@ extension MetalRenderer {
             isLinearHDROutput: isLinearHDROutput,
             encodesPQ: encodesPQ,
             outputMode: outputMode,
-            isFullRange: isFullRange,
+            ycbcrRangeMode: ycbcrRangeMode,
             effectFlags: effectFlags,
             hasColorConv: hasColorConv,
             hasEffects: hasEffects,
@@ -368,6 +393,7 @@ extension MetalRenderer {
         source: FrameSource,
         target: FrameTarget,
         scale: SIMD2<Float>,
+        chromaOffset: SIMD2<Float>,
         timeSeconds: Float,
         config: FrameConfig,
         resolvedColor: (matrix: UInt32, primaries: UInt32, transfer: UInt32, isHDR: Bool),
@@ -380,23 +406,25 @@ extension MetalRenderer {
             scale: scale,
             uvOrigin: uvCrop.origin,
             uvSize: uvCrop.size,
+            chromaOffset: chromaOffset,
             videoWidth: UInt32(source.width),
             videoHeight: UInt32(source.height),
             targetWidth: UInt32(max(target.width, 2)),
             targetHeight: UInt32(max(target.height, 2)),
-            isFullRange: plan.isFullRange,
-            deinterlaceMode: display.deinterlaceMode.rawValue,
+            ycbcrRangeMode: plan.ycbcrRangeMode,
             ycbcrMatrixMode: resolvedColor.matrix,
-            filterMode: display.scalingFilter.rawValue,
-            compositeMode: display.compositeFilter.rawValue,
             effectFlags: plan.effectFlags,
             transformFlags: effects.transformFlags,
             colorPrimariesMode: resolvedColor.primaries,
             transferMode: resolvedColor.transfer,
             outputMode: plan.outputMode,
-            // PQ recordings target a 1000-nit mastering peak (SDR white = 203 nits) rather than the
-            // headroom of whichever display the window happens to be on.
-            edrHeadroom: plan.encodesPQ ? Float(1000.0 / 203.0) : config.edrHeadroom,
+            // PQ recordings (outputMode == 3) preserve full ST.2084 range up to 10,000 nits.
+            // Extended-linear HDR targets (outputMode == 2) tone-map to the live display's EDR headroom.
+            // SDR targets (outputMode 0/1, e.g. 32BGRA recordings/snapshots on an XDR display) always
+            // tone-map to 1.0 so HDR inputs roll off smoothly instead of hard-clipping at linearToSRGB.
+            edrHeadroom: plan.encodesPQ
+                ? Float(10000.0 / 203.0)
+                : (plan.isLinearHDROutput ? config.edrHeadroom : 1.0),
             scanlineIntensity: effects.scanlineIntensity,
             scanlineWeight: effects.scanlineWeight,
             phosphorIntensity: effects.phosphorIntensity,

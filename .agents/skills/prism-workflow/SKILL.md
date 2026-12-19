@@ -17,6 +17,12 @@ Run [verify_build.sh](./scripts/verify_build.sh) (with `BypassSandbox: true`) to
   `./.agents/skills/prism-workflow/scripts/verify_build.sh`
 - **Full Release Build + Tests + Bundle Verification:**
   `./.agents/skills/prism-workflow/scripts/verify_build.sh --build`
+- **Fast Repo & Bundle Hygiene Check Only:**
+  `./.agents/skills/prism-workflow/scripts/verify_build.sh --hygiene-only`
+- **Clean New Screenshots / Icons Before Committing:**
+  `python3 ./.agents/skills/prism-workflow/scripts/check_hygiene.py --scrub-assets docs/Screenshots Resources/prismcapture.icon`
+- **Enable Local Pre-Commit Hygiene Hook (Opt-In):**
+  `git config core.hooksPath .githooks`
 
 ## Checklist When Changing Metal Shaders (`Shaders.metal` / `MetalRenderer.swift`)
 
@@ -32,5 +38,5 @@ Run [verify_build.sh](./scripts/verify_build.sh) (with `BypassSandbox: true`) to
 
 1. Update `CFBundleShortVersionString` and increment `CFBundleVersion` in `Info.plist`.
 2. Update the version string in `Resources/Help/index.html` (and `USER_GUIDE.md` if user-facing controls changed).
-3. Run `./.agents/skills/prism-workflow/scripts/verify_build.sh --build` and confirm `70+` tests pass and `codesign --verify --deep --strict "build/Prism Capture.app"` succeeds.
+3. Run `./.agents/skills/prism-workflow/scripts/verify_build.sh --build` and confirm `100+` tests pass and `codesign --verify --deep --strict "build/Prism Capture.app"` succeeds.
 4. Only commit, tag, push, or run `/opt/homebrew/bin/gh release create` when explicitly instructed by the user.

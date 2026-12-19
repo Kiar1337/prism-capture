@@ -1,5 +1,4 @@
 import CoreImage
-import CoreMedia
 import CoreVideo
 import Foundation
 import Metal
@@ -25,15 +24,13 @@ public final class MetalRenderer: Sendable {
         var scale: SIMD2<Float>
         var uvOrigin: SIMD2<Float>
         var uvSize: SIMD2<Float>
+        var chromaOffset: SIMD2<Float>
         var videoWidth: UInt32
         var videoHeight: UInt32
         var targetWidth: UInt32
         var targetHeight: UInt32
-        var isFullRange: UInt32
-        var deinterlaceMode: UInt32
+        var ycbcrRangeMode: UInt32
         var ycbcrMatrixMode: UInt32
-        var filterMode: UInt32
-        var compositeMode: UInt32
         var effectFlags: UInt32
         var transformFlags: UInt32
         var colorPrimariesMode: UInt32
@@ -149,6 +146,7 @@ public final class MetalRenderer: Sendable {
         var lastObservedMatrixMode: UInt32?
         var lastObservedPrimariesMode: UInt32?
         var lastObservedTransferMode: UInt32?
+        var lastObservedChromaOffset: SIMD2<Float>?
     }
 
     struct ConfigState: Sendable {

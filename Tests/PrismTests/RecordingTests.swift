@@ -119,6 +119,14 @@ extension PrismTests {
         #expect(sdr[AVVideoTransferFunctionKey] as? String == AVVideoTransferFunction_ITU_R_709_2)
     }
 
+    @Test("H.264 recordings auto-upgrade to 10-bit HEVC when HDR is active")
+    func h264AutoUpgradesToHEVCForHDR() {
+        #expect(RecordingManager.resolvedCodec(for: .h264, isHDR: true) == .hevc)
+        #expect(RecordingManager.resolvedCodec(for: .h264, isHDR: false) == .h264)
+        #expect(RecordingManager.resolvedCodec(for: .hevc, isHDR: true) == .hevc)
+        #expect(RecordingManager.resolvedCodec(for: .proRes422, isHDR: true) == .proRes422)
+    }
+
     @Test("Screenshot URL generator deduplicates filenames and writes valid PNG and JPEG images")
     func screenshotURLAndPNGWriting() throws {
         let tempDir = FileManager.default.temporaryDirectory
@@ -386,6 +394,97 @@ extension PrismTests {
         }
         #expect(roFailed)
         #expect(!manager.hasActiveOrFinalizingRecording)
+    }
+
+    @Test("T8 regression: frozen frame snapshot captures the exact frame on screen, and blank startup frames do not swallow screenshot requests")
+    func videoSampleDelegateFrozenFrameAndBlankStartupSafety() async throws {
+        let delegate = VideoSampleDelegate(
+            session: AVCaptureSession(),
+            renderer: nil,
+            latencyTracker: LatencyTracker(),
+            recordingManager: RecordingManager(),
+            replayBufferManager: nil
+        )
+        let dummyOutput = AVCaptureVideoDataOutput()
+        let dummyConnection = AVCaptureConnection(inputPorts: [], output: dummyOutput)
+
+        func makeSolidBGRA(r: UInt8, g: UInt8, b: UInt8, pts: Int64) throws -> CMSampleBuffer {
+            var pb: CVPixelBuffer?
+            #expect(CVPixelBufferCreate(kCFAllocatorDefault, 16, 16, kCVPixelFormatType_32BGRA, nil, &pb) == kCVReturnSuccess)
+            let buffer = try #require(pb)
+            CVPixelBufferLockBaseAddress(buffer, [])
+            let base = try #require(CVPixelBufferGetBaseAddress(buffer)).assumingMemoryBound(to: UInt8.self)
+            let stride = CVPixelBufferGetBytesPerRow(buffer)
+            for y in 0..<16 {
+                let row = base.advanced(by: y * stride)
+                for x in 0..<16 {
+                    row[x * 4 + 0] = b
+                    row[x * 4 + 1] = g
+                    row[x * 4 + 2] = r
+                    row[x * 4 + 3] = 255
+                }
+            }
+            CVPixelBufferUnlockBaseAddress(buffer, [])
+            var fmtDesc: CMVideoFormatDescription?
+            #expect(CMVideoFormatDescriptionCreateForImageBuffer(allocator: kCFAllocatorDefault, imageBuffer: buffer, formatDescriptionOut: &fmtDesc) == noErr)
+            var timing = CMSampleTimingInfo(duration: CMTime(value: 1, timescale: 60), presentationTimeStamp: CMTime(value: pts, timescale: 60), decodeTimeStamp: .invalid)
+            var sb: CMSampleBuffer?
+            #expect(CMSampleBufferCreateReadyWithImageBuffer(allocator: kCFAllocatorDefault, imageBuffer: buffer, formatDescription: try #require(fmtDesc), sampleTiming: &timing, sampleBufferOut: &sb) == noErr)
+            return try #require(sb)
+        }
+
+        func readCenterRGB(_ image: CGImage) throws -> (r: UInt8, g: UInt8, b: UInt8) {
+            var rgba = [UInt8](repeating: 0, count: 16 * 16 * 4)
+            let ctx = try #require(CGContext(
+                data: &rgba, width: 16, height: 16, bitsPerComponent: 8, bytesPerRow: 16 * 4,
+                space: CGColorSpaceCreateDeviceRGB(), bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+            ))
+            ctx.draw(image, in: CGRect(x: 0, y: 0, width: 16, height: 16))
+            let idx = (8 * 16 + 8) * 4
+            return (rgba[idx], rgba[idx + 1], rgba[idx + 2])
+        }
+
+        // 1. Blank startup frame must NOT swallow a pending screenshot request.
+        delegate.armStartupBlankFilter()
+        let blankShotTask = Task<CGImage?, Never> {
+            await withCheckedContinuation { cont in
+                delegate.requestSnapshot(includeEffects: false) { img in cont.resume(returning: img) }
+            }
+        }
+        try await Task.sleep(for: .milliseconds(20))
+
+        // Feed an all-zero YUVS startup frame (blank/green flash -> skipped).
+        var zeroPB: CVPixelBuffer?
+        #expect(CVPixelBufferCreate(kCFAllocatorDefault, 16, 16, kCVPixelFormatType_422YpCbCr8_yuvs, nil, &zeroPB) == kCVReturnSuccess)
+        let zeroBuf = try #require(zeroPB)
+        CVPixelBufferLockBaseAddress(zeroBuf, [])
+        if let zeroBase = CVPixelBufferGetBaseAddress(zeroBuf) {
+            memset(zeroBase, 0, CVPixelBufferGetBytesPerRow(zeroBuf) * 16)
+        }
+        CVPixelBufferUnlockBaseAddress(zeroBuf, [])
+        var zFmt: CMVideoFormatDescription?
+        #expect(CMVideoFormatDescriptionCreateForImageBuffer(allocator: kCFAllocatorDefault, imageBuffer: zeroBuf, formatDescriptionOut: &zFmt) == noErr)
+        var zTiming = CMSampleTimingInfo(duration: CMTime(value: 1, timescale: 60), presentationTimeStamp: CMTime(value: 0, timescale: 60), decodeTimeStamp: .invalid)
+        var zSB: CMSampleBuffer?
+        #expect(CMSampleBufferCreateReadyWithImageBuffer(allocator: kCFAllocatorDefault, imageBuffer: zeroBuf, formatDescription: try #require(zFmt), sampleTiming: &zTiming, sampleBufferOut: &zSB) == noErr)
+        delegate.captureOutput(dummyOutput, didOutput: try #require(zSB), from: dummyConnection)
+
+        // Now feed a real red frame -> the earlier screenshot request completes with red!
+        delegate.captureOutput(dummyOutput, didOutput: try makeSolidBGRA(r: 240, g: 10, b: 10, pts: 1), from: dummyConnection)
+        let firstShot = try #require(await blankShotTask.value)
+        let firstRGB = try readCenterRGB(firstShot)
+        #expect(firstRGB.r > 200 && firstRGB.b < 40)
+
+        // 2. T8: after red frame renders on screen, freeze, feed a blue frame, then take screenshot -> must be RED (exact frozen frame).
+        await delegate.drainRenderQueue()
+        delegate.setFrozen(true)
+        delegate.captureOutput(dummyOutput, didOutput: try makeSolidBGRA(r: 10, g: 10, b: 240, pts: 2), from: dummyConnection)
+
+        let frozenShot = try #require(await withCheckedContinuation { (cont: CheckedContinuation<CGImage?, Never>) in
+            delegate.requestSnapshot(includeEffects: false) { img in cont.resume(returning: img) }
+        })
+        let frozenRGB = try readCenterRGB(frozenShot)
+        #expect(frozenRGB.r > 200 && frozenRGB.b < 40, "Frozen screenshot should match the rendered red frame, got \(frozenRGB)")
     }
 }
 
@@ -811,6 +910,549 @@ extension PrismVideoEncoderTests {
         let duration = CMTimeGetSeconds(try await asset.load(.duration))
         #expect(duration >= 1.5)
 
+        let reader = try AVAssetReader(asset: asset)
+        let output = AVAssetReaderTrackOutput(track: try #require(videoTracks.first), outputSettings: nil)
+        reader.add(output)
+        #expect(reader.startReading())
+        var decodedFrames = 0
+        while output.copyNextSampleBuffer() != nil {
+            decodedFrames += 1
+        }
+        #expect(decodedFrames >= 45)
+    }
+
+    @Test("HDR recording requested with H.264 automatically writes a playable 10-bit HEVC MP4")
+    func hdrRecordingWithH264UpgradesToPlayableHEVC() async throws {
+        let renderer = try #require(MetalRenderer())
+        renderer.apply(DisplaySettings(colorSpaceMode: .hdr10PQ), edrHeadroom: 1.0)
+        let manager = RecordingManager()
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("prism-rec-hdr-upgrade-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        var config = RecordingConfig()
+        config.codec = .h264
+        config.includeAudio = false
+        config.includeEffectsInRecordings = true
+        config.colorSpaceMode = .hdr10PQ
+        config.customDirectory = tempDir
+
+        _ = try await withCheckedThrowingContinuation { (cont: CheckedContinuation<URL, Error>) in
+            manager.startRecording(
+                width: 64,
+                height: 64,
+                hasAudio: false,
+                config: config,
+                hdrSignalDetected: true,
+                detectedHDRMode: .hdr10PQ
+            ) { result in
+                cont.resume(with: result)
+            }
+        }
+
+        let attrs: [String: Any] = [
+            kCVPixelBufferIOSurfacePropertiesKey as String: [:],
+            kCVPixelBufferMetalCompatibilityKey as String: true
+        ]
+        for i in 0..<12 {
+            var pb: CVPixelBuffer?
+            #expect(CVPixelBufferCreate(kCFAllocatorDefault, 64, 64, kCVPixelFormatType_32BGRA, attrs as CFDictionary, &pb) == kCVReturnSuccess)
+            let pixelBuffer = try #require(pb)
+            var fmtDesc: CMVideoFormatDescription?
+            #expect(CMVideoFormatDescriptionCreateForImageBuffer(allocator: kCFAllocatorDefault, imageBuffer: pixelBuffer, formatDescriptionOut: &fmtDesc) == noErr)
+            var timing = CMSampleTimingInfo(
+                duration: CMTime(value: 1, timescale: 60),
+                presentationTimeStamp: CMTime(value: CMTimeValue(i), timescale: 60),
+                decodeTimeStamp: .invalid
+            )
+            var sb: CMSampleBuffer?
+            #expect(CMSampleBufferCreateReadyWithImageBuffer(
+                allocator: kCFAllocatorDefault,
+                imageBuffer: pixelBuffer,
+                formatDescription: try #require(fmtDesc),
+                sampleTiming: &timing,
+                sampleBufferOut: &sb
+            ) == noErr)
+            manager.appendProcessedVideoFrame(sampleBuffer: try #require(sb), renderer: renderer)
+            await manager.drainWriteQueue()
+        }
+
+        let savedURL = await withCheckedContinuation { (cont: CheckedContinuation<URL?, Never>) in
+            manager.stopRecording { url in cont.resume(returning: url) }
+        }
+        let finalURL = try #require(savedURL)
+        let asset = AVURLAsset(url: finalURL)
+        let videoTrack = try #require(try await asset.loadTracks(withMediaType: .video).first)
+        let descriptions = try await videoTrack.load(.formatDescriptions)
+        let firstDesc = try #require(descriptions.first)
+        let mediaSubType = CMFormatDescriptionGetMediaSubType(firstDesc)
+        #expect(mediaSubType == kCMVideoCodecType_HEVC, "expected HEVC ('hvc1') for HDR recording, got \(PixelFormatClassifier.fourCCString(mediaSubType))")
+    }
+
+    @Test("Auto-Split HDR guard keeps HDR-interpreted frames out of a closing SDR recording")
+    func autoSplitSDRRecordingDropsTailHDRFrames() async throws {
+        let renderer = try #require(MetalRenderer())
+        renderer.apply(DisplaySettings(colorSpaceMode: .rec709), edrHeadroom: 1.0)
+        let manager = RecordingManager()
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("prism-rec-sdr-tail-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        var config = RecordingConfig()
+        config.codec = .h264
+        config.includeAudio = false
+        config.includeEffectsInRecordings = true
+        config.colorSpaceMode = .rec709
+        config.autoSplitRecordingOnHDRSwitch = true
+        config.customDirectory = tempDir
+
+        _ = try await withCheckedThrowingContinuation { (cont: CheckedContinuation<URL, Error>) in
+            manager.startRecording(width: 64, height: 64, hasAudio: false, config: config) { result in
+                cont.resume(with: result)
+            }
+        }
+
+        let attrs: [String: Any] = [
+            kCVPixelBufferIOSurfacePropertiesKey as String: [:],
+            kCVPixelBufferMetalCompatibilityKey as String: true
+        ]
+        func makeFrame(index: Int, gray: UInt8) throws -> CMSampleBuffer {
+            var pb: CVPixelBuffer?
+            #expect(CVPixelBufferCreate(kCFAllocatorDefault, 64, 64, kCVPixelFormatType_32BGRA, attrs as CFDictionary, &pb) == kCVReturnSuccess)
+            let pixelBuffer = try #require(pb)
+            CVPixelBufferLockBaseAddress(pixelBuffer, [])
+            if let base = CVPixelBufferGetBaseAddress(pixelBuffer) {
+                memset(base, Int32(gray), CVPixelBufferGetBytesPerRow(pixelBuffer) * 64)
+            }
+            CVPixelBufferUnlockBaseAddress(pixelBuffer, [])
+            var fmtDesc: CMVideoFormatDescription?
+            #expect(CMVideoFormatDescriptionCreateForImageBuffer(allocator: kCFAllocatorDefault, imageBuffer: pixelBuffer, formatDescriptionOut: &fmtDesc) == noErr)
+            var timing = CMSampleTimingInfo(
+                duration: CMTime(value: 1, timescale: 60),
+                presentationTimeStamp: CMTime(value: CMTimeValue(index), timescale: 60),
+                decodeTimeStamp: .invalid
+            )
+            var sb: CMSampleBuffer?
+            #expect(CMSampleBufferCreateReadyWithImageBuffer(
+                allocator: kCFAllocatorDefault,
+                imageBuffer: pixelBuffer,
+                formatDescription: try #require(fmtDesc),
+                sampleTiming: &timing,
+                sampleBufferOut: &sb
+            ) == noErr)
+            return try #require(sb)
+        }
+
+        // Write 8 SDR frames, then begin an explicit SDR -> HDR split and flip renderer to HDR10
+        // (simulating frames still arriving before stopRecording drains the queue).
+        for i in 0..<8 {
+            manager.appendProcessedVideoFrame(sampleBuffer: try makeFrame(index: i, gray: 180), renderer: renderer)
+            await manager.drainWriteQueue()
+        }
+        manager.beginHDRSplitWithhold()
+        renderer.setColorSpaceMode(.hdr10PQ)
+        #expect(renderer.isHDRSignalDetected)
+        for i in 8..<12 {
+            manager.appendProcessedVideoFrame(sampleBuffer: try makeFrame(index: i, gray: 255), renderer: renderer)
+            await manager.drainWriteQueue()
+        }
+
+        let savedURL = await withCheckedContinuation { (cont: CheckedContinuation<URL?, Never>) in
+            manager.stopRecording { url in cont.resume(returning: url) }
+        }
+        let finalURL = try #require(savedURL)
+        let asset = AVURLAsset(url: finalURL)
+        let vTrack = try #require(try await asset.loadTracks(withMediaType: .video).first)
+        let reader = try AVAssetReader(asset: asset)
+        let output = AVAssetReaderTrackOutput(
+            track: vTrack,
+            outputSettings: [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA]
+        )
+        reader.add(output)
+        #expect(reader.startReading())
+        var decodedPTS: [Double] = []
+        var lastFrameLuma: UInt8 = 0
+        while let sb = output.copyNextSampleBuffer() {
+            let t = CMTimeGetSeconds(CMSampleBufferGetPresentationTimeStamp(sb))
+            if t.isFinite { decodedPTS.append(t) }
+            if let pb = CMSampleBufferGetImageBuffer(sb) {
+                CVPixelBufferLockBaseAddress(pb, .readOnly)
+                if let base = CVPixelBufferGetBaseAddress(pb) {
+                    let row = base.advanced(by: 32 * CVPixelBufferGetBytesPerRow(pb)).assumingMemoryBound(to: UInt8.self)
+                    lastFrameLuma = row[32 * 4 + 1]
+                }
+                CVPixelBufferUnlockBaseAddress(pb, .readOnly)
+            }
+        }
+        #expect(decodedPTS.count == 8, "HDR tail frames should not be written into closing SDR clip (got \(decodedPTS.count) frames)")
+        #expect(abs(Int(lastFrameLuma) - 180) <= 12, "last SDR frame should remain ~180 SDR gray, not 255 HDR tail (got \(lastFrameLuma))")
+    }
+
+    @Test("Auto-Split on SDR -> HDR persists cleanly and splits/restarts active SDR recording when enabled")
+    @MainActor
+    func autoSplitRecordingOnHDRSwitchPersistenceAndBehavior() async throws {
+        // 1. Flat JSON decode defaults to false for older saved preferences and round-trips true.
+        let legacyDecoded = try JSONDecoder().decode(RecordingConfig.self, from: Data("{}".utf8))
+        #expect(legacyDecoded.autoSplitRecordingOnHDRSwitch == false)
+        var enabledConfig = RecordingConfig()
+        enabledConfig.autoSplitRecordingOnHDRSwitch = true
+        let roundTripped = try JSONDecoder().decode(RecordingConfig.self, from: try JSONEncoder().encode(enabledConfig))
+        #expect(roundTripped.autoSplitRecordingOnHDRSwitch == true)
+
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("prism-hdr-autosplit-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        // 2. When disabled (default): switching to HDR mid-SDR-recording keeps recording SDR and posts an info notice.
+        let engine = CaptureEngine()
+        engine.isRunning = true
+        engine.recordingConfig.customDirectory = tempDir
+        engine.recordingConfig.includeAudio = false
+        engine.recordingConfig.colorSpaceMode = .rec709
+        engine.recordingConfig.autoSplitRecordingOnHDRSwitch = false
+        engine.startRecording()
+        #expect(engine.isRecording)
+        #expect(!engine.recordingStartedInHDR)
+
+        engine.recordingConfig.colorSpaceMode = .hdr10PQ
+        #expect(engine.isRecording)
+        #expect(!engine.recordingStartedInHDR)
+        #expect(engine.notices.contains { $0.source == .recording && $0.severity == .info && $0.message.contains("tone-mapped") })
+
+        // 3. When enabled: switching to HDR mid-SDR-recording finalizes the SDR clip and restarts in 10-bit HDR.
+        engine.clearNotices(for: .recording)
+        engine.recordingConfig.colorSpaceMode = .rec709
+        engine.recordingConfig.autoSplitRecordingOnHDRSwitch = true
+        engine.recordingConfig.colorSpaceMode = .hdr10PQ
+        #expect(await waitUntil {
+            await MainActor.run {
+                engine.isRecording && engine.recordingStartedInHDR && !engine.isSplittingRecordingForHDR
+            }
+        })
+        #expect(engine.notices.contains { $0.source == .recording && $0.severity == .info && $0.message.localizedCaseInsensitiveContains("restarted recording in 10-bit HDR") })
+
+        engine.stopRecording()
+        #expect(await waitUntil {
+            await MainActor.run { !engine.hasActiveOrFinalizingRecording }
+        })
+    }
+
+    @Test("S1 regression Case A: raw Rec.709 recording with Auto-Split enabled never withholds PQ-tagged frames when no split starts")
+    func autoSplitFixedSDRRawDoesNotWithholdHDRFrames() async throws {
+        let manager = RecordingManager()
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("prism-rec-s1-caseA-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        var config = RecordingConfig()
+        config.codec = .h264
+        config.includeAudio = false
+        config.includeEffectsInRecordings = false
+        config.colorSpaceMode = .rec709
+        config.autoSplitRecordingOnHDRSwitch = true
+        config.customDirectory = tempDir
+
+        _ = try await withCheckedThrowingContinuation { (cont: CheckedContinuation<URL, Error>) in
+            manager.startRecording(width: 64, height: 64, hasAudio: false, config: config) { result in
+                cont.resume(with: result)
+            }
+        }
+
+        let attrs: [String: Any] = [
+            kCVPixelBufferIOSurfacePropertiesKey as String: [:]
+        ]
+        let frameCount = 12
+        for i in 0..<frameCount {
+            var pb: CVPixelBuffer?
+            #expect(CVPixelBufferCreate(kCFAllocatorDefault, 64, 64, kCVPixelFormatType_32BGRA, attrs as CFDictionary, &pb) == kCVReturnSuccess)
+            let pixelBuffer = try #require(pb)
+            CVBufferSetAttachment(pixelBuffer, kCVImageBufferColorPrimariesKey, kCVImageBufferColorPrimaries_ITU_R_2020, .shouldPropagate)
+            CVBufferSetAttachment(pixelBuffer, kCVImageBufferTransferFunctionKey, kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ, .shouldPropagate)
+            var fmtDesc: CMVideoFormatDescription?
+            #expect(CMVideoFormatDescriptionCreateForImageBuffer(allocator: kCFAllocatorDefault, imageBuffer: pixelBuffer, formatDescriptionOut: &fmtDesc) == noErr)
+            var timing = CMSampleTimingInfo(
+                duration: CMTime(value: 1, timescale: 60),
+                presentationTimeStamp: CMTime(value: CMTimeValue(i), timescale: 60),
+                decodeTimeStamp: .invalid
+            )
+            var sb: CMSampleBuffer?
+            #expect(CMSampleBufferCreateReadyWithImageBuffer(
+                allocator: kCFAllocatorDefault,
+                imageBuffer: pixelBuffer,
+                formatDescription: try #require(fmtDesc),
+                sampleTiming: &timing,
+                sampleBufferOut: &sb
+            ) == noErr)
+            manager.appendVideoSampleBuffer(try #require(sb))
+            await manager.drainWriteQueue()
+        }
+
+        let savedURL = await withCheckedContinuation { (cont: CheckedContinuation<URL?, Never>) in
+            manager.stopRecording { url in cont.resume(returning: url) }
+        }
+        let finalURL = try #require(savedURL)
+        let asset = AVURLAsset(url: finalURL)
+        let vTrack = try #require(try await asset.loadTracks(withMediaType: .video).first)
+        let reader = try AVAssetReader(asset: asset)
+        let output = AVAssetReaderTrackOutput(
+            track: vTrack,
+            outputSettings: [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA]
+        )
+        reader.add(output)
+        #expect(reader.startReading())
+        var decoded = 0
+        while output.copyNextSampleBuffer() != nil {
+            decoded += 1
+        }
+        #expect(decoded + manager.droppedVideoFrameCount == frameCount)
+        #expect(decoded == frameCount, "All PQ-tagged raw frames must be saved when no split was started (got \(decoded)/\(frameCount))")
+    }
+
+    @Test("S1 regression Case B: enabling Auto-Split after HDR already began never withholds subsequent frames")
+    @MainActor
+    func autoSplitToggledMidHDRRecordingContinuesSavingFrames() async throws {
+        let engine = CaptureEngine()
+        let renderer = try #require(engine.renderer)
+        renderer.apply(DisplaySettings(colorSpaceMode: .rec709), edrHeadroom: 1.0)
+
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("prism-rec-s1-caseB-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        engine.isRunning = true
+        engine.recordingConfig.customDirectory = tempDir
+        engine.recordingConfig.includeAudio = false
+        engine.recordingConfig.includeEffectsInRecordings = true
+        engine.recordingConfig.colorSpaceMode = .rec709
+        engine.recordingConfig.autoSplitRecordingOnHDRSwitch = false
+        engine.startRecording()
+        await engine.recordingManager.drainWriteQueue()
+
+        let attrs: [String: Any] = [
+            kCVPixelBufferIOSurfacePropertiesKey as String: [:],
+            kCVPixelBufferMetalCompatibilityKey as String: true
+        ]
+        func makeFrame(index: Int) throws -> CMSampleBuffer {
+            var pb: CVPixelBuffer?
+            #expect(CVPixelBufferCreate(kCFAllocatorDefault, 64, 64, kCVPixelFormatType_32BGRA, attrs as CFDictionary, &pb) == kCVReturnSuccess)
+            let pixelBuffer = try #require(pb)
+            var fmtDesc: CMVideoFormatDescription?
+            #expect(CMVideoFormatDescriptionCreateForImageBuffer(allocator: kCFAllocatorDefault, imageBuffer: pixelBuffer, formatDescriptionOut: &fmtDesc) == noErr)
+            var timing = CMSampleTimingInfo(
+                duration: CMTime(value: 1, timescale: 60),
+                presentationTimeStamp: CMTime(value: CMTimeValue(index), timescale: 60),
+                decodeTimeStamp: .invalid
+            )
+            var sb: CMSampleBuffer?
+            #expect(CMSampleBufferCreateReadyWithImageBuffer(
+                allocator: kCFAllocatorDefault,
+                imageBuffer: pixelBuffer,
+                formatDescription: try #require(fmtDesc),
+                sampleTiming: &timing,
+                sampleBufferOut: &sb
+            ) == noErr)
+            return try #require(sb)
+        }
+
+        // Write 5 SDR frames, then switch to HDR with Auto-Split OFF (clip stays open in SDR).
+        for i in 0..<5 {
+            engine.recordingManager.appendProcessedVideoFrame(sampleBuffer: try makeFrame(index: i), renderer: renderer)
+            await engine.recordingManager.drainWriteQueue()
+        }
+        renderer.setColorSpaceMode(.hdr10PQ)
+        engine.recordingConfig.colorSpaceMode = .hdr10PQ
+        #expect(engine.isRecording && !engine.recordingStartedInHDR)
+
+        // Now flip Auto-Split ON after the transition already happened: frames must keep being written.
+        engine.recordingConfig.autoSplitRecordingOnHDRSwitch = true
+        for i in 5..<13 {
+            engine.recordingManager.appendProcessedVideoFrame(sampleBuffer: try makeFrame(index: i), renderer: renderer)
+            await engine.recordingManager.drainWriteQueue()
+        }
+
+        let savedURL = await withCheckedContinuation { (cont: CheckedContinuation<URL?, Never>) in
+            engine.recordingManager.stopRecording { url in cont.resume(returning: url) }
+        }
+        let finalURL = try #require(savedURL)
+        let asset = AVURLAsset(url: finalURL)
+        let vTrack = try #require(try await asset.loadTracks(withMediaType: .video).first)
+        let reader = try AVAssetReader(asset: asset)
+        let output = AVAssetReaderTrackOutput(
+            track: vTrack,
+            outputSettings: [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA]
+        )
+        reader.add(output)
+        #expect(reader.startReading())
+        var decoded = 0
+        while output.copyNextSampleBuffer() != nil {
+            decoded += 1
+        }
+        #expect(decoded == 13, "Frames sent after toggling Auto-Split mid-recording must not be silently dropped (got \(decoded)/13)")
+    }
+
+    @Test("T1 regression: stopping after an async writer failure preserves the playable partial MP4 and reports the error")
+    func stopAfterAsyncWriterFailurePreservesPlayableFileAndReportsError() async throws {
+        let manager = RecordingManager()
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("prism-rec-t1-stop-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let receivedError = OSAllocatedUnfairLock<Error?>(initialState: nil)
+        manager.onRecordingError = { err in
+            receivedError.withLock { $0 = err }
+        }
+
+        var config = RecordingConfig()
+        config.codec = .hevc
+        config.includeAudio = true
+        config.includeEffectsInRecordings = false
+        config.customDirectory = tempDir
+
+        let outputURL = try await withCheckedThrowingContinuation { (cont: CheckedContinuation<URL, Error>) in
+            manager.startRecording(width: 160, height: 120, hasAudio: true, config: config) { result in
+                cont.resume(with: result)
+            }
+        }
+
+        @Sendable func makePCM(asbd: AudioStreamBasicDescription, sampleCount: Int, byteCount: Int, pts: CMTime) throws -> CMSampleBuffer {
+            var mutableASBD = asbd
+            var fmt: CMAudioFormatDescription?
+            #expect(CMAudioFormatDescriptionCreate(
+                allocator: kCFAllocatorDefault,
+                asbd: &mutableASBD,
+                layoutSize: 0,
+                layout: nil,
+                magicCookieSize: 0,
+                magicCookie: nil,
+                extensions: nil,
+                formatDescriptionOut: &fmt
+            ) == noErr)
+            var block: CMBlockBuffer?
+            #expect(CMBlockBufferCreateWithMemoryBlock(
+                allocator: kCFAllocatorDefault,
+                memoryBlock: nil,
+                blockLength: byteCount,
+                blockAllocator: kCFAllocatorDefault,
+                customBlockSource: nil,
+                offsetToData: 0,
+                dataLength: byteCount,
+                flags: 0,
+                blockBufferOut: &block
+            ) == kCMBlockBufferNoErr)
+            var sb: CMSampleBuffer?
+            #expect(CMAudioSampleBufferCreateReadyWithPacketDescriptions(
+                allocator: kCFAllocatorDefault,
+                dataBuffer: try #require(block),
+                formatDescription: try #require(fmt),
+                sampleCount: sampleCount,
+                presentationTimeStamp: pts,
+                packetDescriptions: nil,
+                sampleBufferOut: &sb
+            ) == noErr)
+            return try #require(sb)
+        }
+
+        let validPCM = AudioStreamBasicDescription(
+            mSampleRate: 48_000,
+            mFormatID: kAudioFormatLinearPCM,
+            mFormatFlags: kAudioFormatFlagIsSignedInteger | kAudioFormatFlagIsPacked,
+            mBytesPerPacket: 4,
+            mFramesPerPacket: 1,
+            mBytesPerFrame: 4,
+            mChannelsPerFrame: 2,
+            mBitsPerChannel: 16,
+            mReserved: 0
+        )
+        let mismatchedPlanarPCM = AudioStreamBasicDescription(
+            mSampleRate: 48_000,
+            mFormatID: kAudioFormatLinearPCM,
+            mFormatFlags: kAudioFormatFlagIsSignedInteger | kAudioFormatFlagIsPacked | kAudioFormatFlagIsNonInterleaved,
+            mBytesPerPacket: 2,
+            mFramesPerPacket: 1,
+            mBytesPerFrame: 2,
+            mChannelsPerFrame: 2,
+            mBitsPerChannel: 16,
+            mReserved: 0
+        )
+
+        let attrs: [String: Any] = [
+            kCVPixelBufferIOSurfacePropertiesKey as String: [:],
+            kCVPixelBufferMetalCompatibilityKey as String: true
+        ]
+        let audioChunks = Int((3.0 * 48_000.0) / 1024.0)
+        var nextAudioChunk = 0
+        for i in 0..<90 {
+            var pb: CVPixelBuffer?
+            #expect(CVPixelBufferCreate(
+                kCFAllocatorDefault, 160, 120, kCVPixelFormatType_32BGRA, attrs as CFDictionary, &pb
+            ) == kCVReturnSuccess)
+            let pixelBuffer = try #require(pb)
+            var fmtDesc: CMVideoFormatDescription?
+            #expect(CMVideoFormatDescriptionCreateForImageBuffer(
+                allocator: kCFAllocatorDefault, imageBuffer: pixelBuffer, formatDescriptionOut: &fmtDesc
+            ) == noErr)
+            var timing = CMSampleTimingInfo(
+                duration: CMTime(value: 1, timescale: 30),
+                presentationTimeStamp: CMTime(value: CMTimeValue(i), timescale: 30),
+                decodeTimeStamp: .invalid
+            )
+            var sb: CMSampleBuffer?
+            #expect(CMSampleBufferCreateReadyWithImageBuffer(
+                allocator: kCFAllocatorDefault,
+                imageBuffer: pixelBuffer,
+                formatDescription: try #require(fmtDesc),
+                sampleTiming: &timing,
+                sampleBufferOut: &sb
+            ) == noErr)
+            let boxedSample = UncheckedSendableBox(try #require(sb))
+            #expect(await waitUntil(timeout: .seconds(5), pollInterval: .milliseconds(5)) {
+                let dropsBefore = manager.droppedVideoFrameCount
+                manager.appendVideoSampleBuffer(boxedSample.value)
+                await manager.drainWriteQueue()
+                return manager.droppedVideoFrameCount == dropsBefore
+            })
+            let videoTime = Double(i) / 30.0
+            while nextAudioChunk < audioChunks && Double(nextAudioChunk * 1024) / 48_000.0 <= videoTime {
+                manager.appendAudioSampleBuffer(try makePCM(
+                    asbd: validPCM,
+                    sampleCount: 1024,
+                    byteCount: 1024 * 4,
+                    pts: CMTime(value: CMTimeValue(nextAudioChunk * 1024), timescale: 48_000)
+                ))
+                nextAudioChunk += 1
+            }
+            await manager.drainWriteQueue()
+        }
+
+        // Send ONE mismatched PCM buffer, wait 1 s with no further frames so AVAssetWriter fails
+        // asynchronously, then call stopRecording.
+        let badPCM = try makePCM(
+            asbd: mismatchedPlanarPCM,
+            sampleCount: 1024,
+            byteCount: 1024 * 4,
+            pts: CMTime(value: CMTimeValue(nextAudioChunk * 1024), timescale: 48_000)
+        )
+        manager.appendAudioSampleBuffer(badPCM)
+        await manager.drainWriteQueue()
+        try await Task.sleep(for: .seconds(1))
+
+        let stoppedURL = await withCheckedContinuation { (cont: CheckedContinuation<URL?, Never>) in
+            manager.stopRecording { url in cont.resume(returning: url) }
+        }
+        #expect(stoppedURL == nil)
+        let err = try #require(receivedError.withLock { $0 })
+        #expect(RecordingManager.partialFileURL(from: err) == outputURL)
+        #expect(FileManager.default.fileExists(atPath: outputURL.path))
+
+        let asset = AVURLAsset(url: outputURL)
+        let videoTracks = try await asset.loadTracks(withMediaType: .video)
+        #expect(videoTracks.count == 1)
         let reader = try AVAssetReader(asset: asset)
         let output = AVAssetReaderTrackOutput(track: try #require(videoTracks.first), outputSettings: nil)
         reader.add(output)

@@ -5,6 +5,8 @@ import ImageIO
 import os
 import UniformTypeIdentifiers
 
+private let screenshotEncoderCIContext = UncheckedSendableBox(CIContext(options: [.cacheIntermediates: false]))
+
 extension CaptureEngine {
     // MARK: - Screenshots, Clipboard & Freeze
 
@@ -29,6 +31,8 @@ extension CaptureEngine {
 
         let format = recordingConfig.screenshotFormat
         let includeEffects = recordingConfig.includeEffectsInScreenshots
+        let writeCountLock = self.inFlightScreenshotWrites
+        let writeGroup = self.screenshotWriteGroup
         videoDelegate.requestSnapshot(includeEffects: includeEffects) { [weak self] cgImage in
             guard let cgImage else {
                 Task { @MainActor [weak self] in
@@ -37,7 +41,13 @@ extension CaptureEngine {
                 }
                 return
             }
+            writeCountLock.withLock { $0 += 1 }
+            writeGroup.enter()
             RecordingManager.screenshotQueue.async { [weak self] in
+                defer {
+                    writeCountLock.withLock { $0 = max(0, $0 - 1) }
+                    writeGroup.leave()
+                }
                 // Allocate filename inside the serial queue so sub-second bursts never collide.
                 let targetURL = RecordingManager.makeCaptureURL(
                     directory: targetDir,
@@ -120,11 +130,74 @@ extension CaptureEngine {
         }
     }
 
+    public nonisolated static func isHDRImage(_ cgImage: CGImage) -> Bool {
+        guard let cs = cgImage.colorSpace else { return false }
+        return CGColorSpaceUsesITUR_2100TF(cs) || CGColorSpaceUsesExtendedRange(cs)
+    }
+
     public nonisolated static func writeScreenshot(
         cgImage: CGImage,
         format: ScreenshotFormat,
         to url: URL
     ) -> Bool {
+        let isHDR = isHDRImage(cgImage)
+
+        if isHDR {
+            switch format {
+            case .heic:
+                // Encode true 10-bit HDR HEIC preserving ITU-R BT.2100 PQ/HLG signaling.
+                let targetCS: CGColorSpace? = if cgImage.colorSpace?.name == CGColorSpace.itur_2100_HLG {
+                    CGColorSpace(name: CGColorSpace.itur_2100_HLG)
+                } else {
+                    CGColorSpace(name: CGColorSpace.itur_2100_PQ)
+                }
+                if let targetCS,
+                   let data = try? screenshotEncoderCIContext.value.heif10Representation(
+                       of: CIImage(cgImage: cgImage),
+                       colorSpace: targetCS,
+                       options: [
+                           kCGImageDestinationLossyCompressionQuality as CIImageRepresentationOption: 0.92
+                       ]
+                   ) {
+                    do {
+                        try data.write(to: url, options: .atomic)
+                        return true
+                    } catch {
+                        // Fall through to ImageIO destination below.
+                    }
+                }
+            case .jpeg:
+                // On macOS 15+, write a Display P3 SDR base paired with an ISO 21496-1 HDR gain map
+                // so SDR viewers see clean tone-mapped highlights while HDR displays render full EDR.
+                if #available(macOS 15.0, *),
+                   let displayP3 = CGColorSpace(name: CGColorSpace.displayP3) {
+                    let hdrCI = CIImage(cgImage: cgImage)
+                    let sdrBase = hdrCI.applyingFilter(
+                        "CIToneMapHeadroom",
+                        parameters: ["inputTargetHeadroom": 1.0]
+                    )
+                    if let data = screenshotEncoderCIContext.value.jpegRepresentation(
+                        of: sdrBase,
+                        colorSpace: displayP3,
+                        options: [
+                            CIImageRepresentationOption.hdrImage: hdrCI,
+                            kCGImageDestinationLossyCompressionQuality as CIImageRepresentationOption: 0.94
+                        ]
+                    ) {
+                        do {
+                            try data.write(to: url, options: .atomic)
+                            return true
+                        } catch {
+                            // Fall through to ImageIO destination below.
+                        }
+                    }
+                }
+            case .png:
+                // 16-bit ITU-R BT.2100 PQ/HLG CGImage writes a standard HDR PNG (cICP) via ImageIO.
+                break
+            }
+        }
+
         guard let dest = CGImageDestinationCreateWithURL(
             url as CFURL,
             format.utTypeIdentifier,
@@ -150,6 +223,8 @@ extension CaptureEngine {
     public func toggleRecording() {
         if isRecording {
             stopRecording()
+        } else if isSplittingRecordingForHDR {
+            cancelPendingHDRSplitRestart = true
         } else if !isFinalizingRecording {
             startRecording()
         }
@@ -173,6 +248,9 @@ extension CaptureEngine {
         recordingStartDate = Date()
         recordingDuration = 0
         recordingDroppedFrames = 0
+        didReportRecordingError = false
+        recordingStartedInHDR = recordingConfig.colorSpaceMode.isHDR
+            || (recordingConfig.colorSpaceMode == .auto && isHDRSignalDetected)
         isRecording = true
 
         recordingManager.startRecording(
@@ -187,6 +265,7 @@ extension CaptureEngine {
                 guard let self else { return }
                 if case .failure(let error) = result {
                     self.isRecording = false
+                    self.recordingStartedInHDR = false
                     self.recordingStartDate = nil
                     self.postNotice("Recording failed: \(error.localizedDescription)", source: .recording, severity: .error)
                 }
@@ -195,8 +274,12 @@ extension CaptureEngine {
     }
 
     public func stopRecording() {
+        if isSplittingRecordingForHDR {
+            cancelPendingHDRSplitRestart = true
+        }
         guard isRecording else { return }
         isRecording = false
+        recordingStartedInHDR = false
         isFinalizingRecording = true
         recordingStartDate = nil
         recordingDuration = 0
@@ -207,30 +290,142 @@ extension CaptureEngine {
                 self.isFinalizingRecording = false
                 if let url {
                     self.lastSavedMediaURL = url
+                } else if !self.didReportRecordingError {
+                    self.postNotice(
+                        "Recording was not saved (no frames were recorded or finalization failed).",
+                        source: .recording,
+                        severity: .error
+                    )
                 }
             }
         }
     }
 
+    /// Handles an SDR -> HDR transition while a recording is already open.
+    /// When `autoSplitRecordingOnHDRSwitch` is enabled, finalizes the open SDR clip and
+    /// immediately starts a new 10-bit HDR recording; otherwise keeps one tone-mapped SDR clip
+    /// and posts an informational notice.
+    func handleHDRTransitionDuringRecording(isManualOverride: Bool) {
+        guard isRecording, !recordingStartedInHDR, !isSplittingRecordingForHDR else { return }
+
+        guard recordingConfig.autoSplitRecordingOnHDRSwitch else {
+            let message = isManualOverride
+                ? "Switched to HDR mid-recording—current clip stays SDR (tone-mapped). Start a new recording for 10-bit HDR."
+                : "HDR signal detected mid-recording—current clip stays SDR (tone-mapped). Start a new recording for 10-bit HDR."
+            postNotice(message, source: .recording, severity: .info)
+            return
+        }
+
+        isSplittingRecordingForHDR = true
+        cancelPendingHDRSplitRestart = false
+        isRecording = false
+        recordingStartedInHDR = false
+        isFinalizingRecording = true
+        recordingStartDate = nil
+        recordingDuration = 0
+
+        recordingManager.beginHDRSplitWithhold()
+        recordingManager.stopRecording { [weak self] url in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.isFinalizingRecording = false
+                self.isSplittingRecordingForHDR = false
+                if let url {
+                    self.lastSavedMediaURL = url
+                } else if !self.didReportRecordingError {
+                    self.postNotice(
+                        "Previous SDR clip could not be saved before switching to HDR.",
+                        source: .recording,
+                        severity: .error
+                    )
+                }
+                let cancelled = self.cancelPendingHDRSplitRestart
+                self.cancelPendingHDRSplitRestart = false
+                guard !cancelled, self.isRunning else { return }
+                self.startRecording()
+                let isNowHDR = self.recordingStartedInHDR
+                let message: String = switch (url != nil, isNowHDR) {
+                case (true, true):
+                    "Saved SDR clip and restarted recording in 10-bit HDR."
+                case (false, true):
+                    "Restarted recording in 10-bit HDR."
+                case (true, false):
+                    "Saved previous clip and restarted recording."
+                case (false, false):
+                    "Restarted recording."
+                }
+                self.postNotice(message, source: .recording, severity: .info)
+            }
+        }
+    }
+
     public var hasActiveOrFinalizingRecording: Bool {
-        isRecording || recordingManager.hasActiveOrFinalizingRecording
+        isRecording || isSplittingRecordingForHDR || recordingManager.hasActiveOrFinalizingRecording
     }
 
     public var hasPendingMediaFinalization: Bool {
-        hasActiveOrFinalizingRecording || isSavingReplay || replayBufferManager.hasActiveExport
+        hasActiveOrFinalizingRecording
+            || isSavingReplay
+            || replayBufferManager.hasActiveExport
+            || inFlightScreenshotWrites.withLock { $0 > 0 }
+    }
+
+    func scheduleDebouncedReplayRestart(delayMs: Int = 500) {
+        replayBitrateRestartTask?.cancel()
+        replayBitrateRestartTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(delayMs))
+            guard !Task.isCancelled, let self, self.isReplayBufferActive else { return }
+            self.replayBitrateRestartTask = nil
+            self.syncReplayBufferState(forceRestart: true)
+        }
+    }
+
+    /// Restarts Instant Replay when rotation or aspect ratio changes while "Apply Filters & Color" is active,
+    /// so processed replay segments match the new canvas dimensions.
+    public func notifyDisplayGeometryChanged() {
+        guard isRunning, isReplayBufferActive, recordingConfig.includeEffectsInRecordings else { return }
+        syncReplayBufferState(forceRestart: true)
+    }
+
+    /// Stops Instant Replay immediately unless a save is already in progress, in which case
+    /// frame ingress stops right away and teardown waits until the save completes (T11).
+    func stopOrDeferReplayBuffer() {
+        replayBitrateRestartTask?.cancel()
+        replayBitrateRestartTask = nil
+        isReplayBufferActive = false
+        if isSavingReplay || replayBufferManager.hasActiveExport {
+            replayBufferManager.disarmIngress()
+            pendingReplayRestartAfterSave = false
+            pendingReplayStopAfterSave = true
+        } else {
+            pendingReplayRestartAfterSave = false
+            pendingReplayStopAfterSave = false
+            replayBufferManager.stop()
+        }
     }
 
     public func syncReplayBufferState(forceRestart: Bool = false) {
         guard isRunning, replayBufferEnabled, !isReplaySuspendedForMemoryPressure else {
-            if isReplayBufferActive || replayBufferManager.isArmed {
-                isReplayBufferActive = false
-                replayBufferManager.stop()
+            if isReplayBufferActive || replayBufferManager.isArmed || isSavingReplay || replayBufferManager.hasActiveExport {
+                stopOrDeferReplayBuffer()
+            } else {
+                pendingReplayRestartAfterSave = false
+                pendingReplayStopAfterSave = false
+            }
+            return
+        }
+        if isSavingReplay || replayBufferManager.hasActiveExport {
+            if forceRestart || !isReplayBufferActive {
+                pendingReplayRestartAfterSave = true
+                pendingReplayStopAfterSave = false
             }
             return
         }
         if isReplayBufferActive && !forceRestart {
             return
         }
+        pendingReplayRestartAfterSave = false
+        pendingReplayStopAfterSave = false
         let selectedFmt = videoDevices
             .first(where: { $0.id == selectedVideoDeviceID })?
             .formats.first(where: { $0.id == selectedFormatID })
@@ -267,20 +462,31 @@ extension CaptureEngine {
         isSavingReplay = true
         replayBufferManager.saveReplay(to: targetDir) { [weak self] result in
             Task { @MainActor [weak self] in
-                guard let self else { return }
-                self.isSavingReplay = false
-                switch result {
-                case .success(let url):
-                    self.lastSavedMediaURL = url
-                    if let audioIssue = self.replayBufferManager.lastSaveAudioIssue {
-                        self.postNotice("Instant Replay saved without audio: \(audioIssue).", source: .replay, severity: .warning)
-                    } else {
-                        self.clearNotices(for: .replay)
-                    }
-                case .failure(let error):
-                    self.postNotice("Instant Replay failed: \(error.localizedDescription)", source: .replay, severity: .warning)
-                }
+                self?.finishInstantReplaySave(result)
             }
+        }
+    }
+
+    func finishInstantReplaySave(_ result: Result<URL, Error>) {
+        isSavingReplay = false
+        switch result {
+        case .success(let url):
+            lastSavedMediaURL = url
+            if let audioIssue = replayBufferManager.lastSaveAudioIssue {
+                postNotice("Instant Replay saved without audio: \(audioIssue).", source: .replay, severity: .warning)
+            } else {
+                clearNotices(for: .replay)
+            }
+        case .failure(let error):
+            postNotice("Instant Replay failed: \(error.localizedDescription)", source: .replay, severity: .warning)
+        }
+        if pendingReplayRestartAfterSave {
+            pendingReplayRestartAfterSave = false
+            pendingReplayStopAfterSave = false
+            syncReplayBufferState(forceRestart: true)
+        } else if pendingReplayStopAfterSave {
+            pendingReplayStopAfterSave = false
+            replayBufferManager.stop()
         }
     }
 
@@ -332,6 +538,10 @@ extension CaptureEngine {
             } else {
                 group.leave()
             }
+        }
+        group.enter()
+        screenshotWriteGroup.notify(queue: .main) {
+            group.leave()
         }
         group.notify(queue: .main) {
             Task { @MainActor in

@@ -1,10 +1,7 @@
-import AppKit
 import AVFoundation
-import CoreAudio
-import CoreMedia
 import CoreVideo
+import Foundation
 import Testing
-import UniformTypeIdentifiers
 @testable import Prism
 
 extension PrismTests {
@@ -263,5 +260,173 @@ extension PrismTests {
         CVPixelBufferUnlockBaseAddress(zeroYuvs, [])
 
         #expect(!CaptureEngine.isUninitializedYUVFrame(zeroYuvs))
+    }
+
+    @Test("Home launcher ranks wired capture cards and built-in webcams before wireless Continuity Camera iPhones")
+    func launcherDeviceRankingAvoidsWakingContinuityCamera() {
+        let iphone = VideoDeviceOption(
+            id: "continuity-iphone",
+            localizedName: "User's iPhone Camera",
+            manufacturer: "Apple Inc.",
+            isExternal: false,
+            connectionKind: .continuityCamera,
+            usbLink: nil,
+            formats: []
+        )
+        let obsVirtual = VideoDeviceOption(
+            id: "obs-virtual",
+            localizedName: "OBS Virtual Camera",
+            manufacturer: "OBS Project",
+            isExternal: false,
+            connectionKind: .virtualCamera,
+            usbLink: nil,
+            formats: []
+        )
+        let facetime = VideoDeviceOption(
+            id: "builtin-facetime",
+            localizedName: "FaceTime HD Camera",
+            manufacturer: "Apple Inc.",
+            isExternal: false,
+            connectionKind: .builtInCamera,
+            usbLink: nil,
+            formats: []
+        )
+        let usbCard = VideoDeviceOption(
+            id: "usb-capture",
+            localizedName: "ShadowCast 2",
+            manufacturer: "GENKI",
+            isExternal: true,
+            connectionKind: .usbCapture,
+            usbLink: USBLinkInfo(speedTier: .superSpeedPlus10, label: "USB 3.1 • 10 Gbps", isBottleneckedFor1080p60: false),
+            formats: []
+        )
+
+        // 1. All present: wired capture card -> built-in webcam -> virtual -> Continuity Camera last
+        let sorted = VideoDeviceOption.sortedForLauncher([iphone, obsVirtual, facetime, usbCard])
+        #expect(sorted.map(\.id) == [usbCard.id, facetime.id, obsVirtual.id, iphone.id])
+        #expect(VideoDeviceOption.preferredDefault(from: [iphone, obsVirtual, facetime, usbCard])?.id == usbCard.id)
+
+        // 2. No capture card connected: picks built-in webcam instead of waking iPhone
+        #expect(VideoDeviceOption.preferredDefault(from: [iphone, obsVirtual, facetime])?.id == facetime.id)
+
+        // 3. Only Continuity Camera present: falls back to iPhone
+        #expect(VideoDeviceOption.preferredDefault(from: [iphone])?.id == iphone.id)
+
+        // 4. Continuity Camera inference recognizes iPhone even when flagged external
+        let inferred = VideoDeviceOption.inferConnectionKind(
+            localizedName: "My iPhone Camera",
+            manufacturer: "Apple Inc.",
+            isExternal: true,
+            usbLink: nil
+        )
+        #expect(inferred == .continuityCamera)
+    }
+
+    @Test("T14 regression: BandwidthMonitor does not downgrade healthy steady 30 fps sources on fast USB links")
+    func bandwidthMonitorDoesNotDowngradeHealthy30FPSSource() {
+        var monitor = BandwidthMonitor()
+        let t0 = Date(timeIntervalSince1970: 1_000)
+        monitor.resetAll(now: t0)
+
+        let fastLink = USBLinkInfo.from(rawSpeed: 4) // 10 Gbps (6400 Mbps usable)
+        let healthy30In60 = LatencySnapshot(
+            fps: 30.0,
+            targetFPS: 60.0,
+            frameIntervalMs: 33.33,
+            maxIntervalMs: 35.0,
+            droppedFrames: 0,
+            totalFrames: 120
+        )
+
+        // 40 ticks (4 seconds) past warmup on a steady 30 fps source -> must NOT downgrade.
+        for tick in 0..<40 {
+            let reason = monitor.evaluate(
+                snapshot: healthy30In60,
+                connectionKind: .usbCapture,
+                estimatedFormatMbps: 1990.0,
+                usbLink: fastLink,
+                now: t0.addingTimeInterval(3.0 + Double(tick) * 0.1)
+            )
+            #expect(reason == nil)
+        }
+
+        // Now simulate a genuinely throttled USB 2.0 link (320 Mbps ceiling) -> MUST downgrade.
+        monitor.resetAll(now: t0)
+        let usb2Link = USBLinkInfo.from(rawSpeed: 2)
+        var triggeredReason: String?
+        for tick in 0..<40 {
+            if let reason = monitor.evaluate(
+                snapshot: healthy30In60,
+                connectionKind: .usbCapture,
+                estimatedFormatMbps: 400.0,
+                usbLink: usb2Link,
+                now: t0.addingTimeInterval(3.0 + Double(tick) * 0.1)
+            ) {
+                triggeredReason = reason
+                break
+            }
+        }
+        #expect(triggeredReason != nil)
+
+        // W1 regression: simulate a 30 fps source in a 60 fps mode through the real LatencyTracker
+        // and BandwidthMonitor. An isolated single drop or 3-frame drop burst must NOT downgrade at
+        // any alignment against the 3.0 s peak-interval window, whereas sustained 1 drop/sec MUST.
+        func simulate30FPSIn60Mode(dropFrameIndices: Set<Int>, totalSeconds: Double = 14.0) -> String? {
+            let tracker = LatencyTracker()
+            tracker.setTargetFPS(60.0)
+            var simMonitor = BandwidthMonitor()
+            simMonitor.resetAll(now: t0)
+
+            let totalFrames = Int(totalSeconds * 30.0)
+            let totalTicks = Int(totalSeconds * 10.0)
+            var nextFrameIndex = 0
+
+            for tick in 0..<totalTicks {
+                let tickSeconds = Double(tick) * 0.1
+                while nextFrameIndex < totalFrames, Double(nextFrameIndex) / 30.0 <= tickSeconds + 1e-6 {
+                    let frameTime = Double(nextFrameIndex) / 30.0
+                    if dropFrameIndices.contains(nextFrameIndex) {
+                        tracker.recordDroppedFrame()
+                    } else {
+                        let cmTime = CMTime(seconds: 100.0 + frameTime, preferredTimescale: 600)
+                        tracker.recordFrame(
+                            presentationTime: cmTime,
+                            renderDurationSeconds: 0.002,
+                            width: 1920,
+                            height: 1080,
+                            pixelFormat: kCVPixelFormatType_422YpCbCr8_yuvs,
+                            hostTime: cmTime
+                        )
+                    }
+                    nextFrameIndex += 1
+                }
+                if let reason = simMonitor.evaluate(
+                    snapshot: tracker.snapshot(),
+                    connectionKind: .usbCapture,
+                    estimatedFormatMbps: 1990.0,
+                    usbLink: fastLink,
+                    now: t0.addingTimeInterval(tickSeconds)
+                ) {
+                    return reason
+                }
+            }
+            return nil
+        }
+
+        // Single drop tested across 120 different phase offsets (4 full seconds of 30 fps alignments):
+        for offset in 0..<120 {
+            let dropAt = 90 + offset // after 3 s warmup
+            #expect(simulate30FPSIn60Mode(dropFrameIndices: [dropAt]) == nil)
+        }
+
+        // Three consecutive drops (burst) across 120 phase offsets -> still NO downgrade:
+        for offset in 0..<120 {
+            let start = 90 + offset
+            #expect(simulate30FPSIn60Mode(dropFrameIndices: [start, start + 1, start + 2]) == nil)
+        }
+
+        // Sustained 1 drop every second (real throttling) -> MUST downgrade:
+        let periodicDrops = Set(stride(from: 90, to: 420, by: 30))
+        #expect(simulate30FPSIn60Mode(dropFrameIndices: periodicDrops) != nil)
     }
 }

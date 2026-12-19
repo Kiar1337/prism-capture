@@ -31,6 +31,11 @@ public final class AudioRingBuffer: @unchecked Sendable {
     private let prebufferFrames: Int
     private let maxBufferedFrames: Int
     private let targetClampFrames: Int
+    /// Dynamic active limits: equal to the configured defaults at 44.1/48 kHz, and scaled up
+    /// only if CoreAudio requests an output quantum larger than `maxBufferedFrames` (e.g. 192 kHz).
+    private var activePrebufferFrames: Int
+    private var activeMaxBufferedFrames: Int
+    private var activeTargetClampFrames: Int
     private var extraDelayFrames = 0
     /// Interleaved stereo samples, `capacityFrames * 2` floats.
     private let storage: UnsafeMutablePointer<Float>
@@ -68,6 +73,9 @@ public final class AudioRingBuffer: @unchecked Sendable {
         self.prebufferFrames = min(max(prebufferFrames, 0), safeCap)
         self.maxBufferedFrames = min(max(maxBufferedFrames, self.prebufferFrames), safeCap)
         self.targetClampFrames = min(max(targetClampFrames, 0), self.maxBufferedFrames)
+        self.activePrebufferFrames = self.prebufferFrames
+        self.activeMaxBufferedFrames = self.maxBufferedFrames
+        self.activeTargetClampFrames = self.targetClampFrames
         self.storage = UnsafeMutablePointer<Float>.allocate(capacity: self.capacityFrames * 2)
         self.storage.initialize(repeating: 0, count: self.capacityFrames * 2)
         self.lockPtr = UnsafeMutablePointer<os_unfair_lock>.allocate(capacity: 1)
@@ -106,7 +114,7 @@ public final class AudioRingBuffer: @unchecked Sendable {
     public func setDelayFrames(_ frames: Int) {
         lock()
         defer { unlock() }
-        let maxExtra = max(0, capacityFrames - maxBufferedFrames - 256)
+        let maxExtra = max(0, capacityFrames - activeMaxBufferedFrames - 256)
         let clamped = min(max(frames, 0), maxExtra)
         guard clamped != extraDelayFrames else { return }
         let increased = clamped > extraDelayFrames
@@ -116,8 +124,8 @@ public final class AudioRingBuffer: @unchecked Sendable {
             isPrimed = false
         } else {
             clampDriftLocked(
-                maxBuffered: maxBufferedFrames + extraDelayFrames,
-                target: targetClampFrames + extraDelayFrames
+                maxBuffered: activeMaxBufferedFrames + extraDelayFrames,
+                target: activeTargetClampFrames + extraDelayFrames
             )
         }
     }
@@ -127,6 +135,9 @@ public final class AudioRingBuffer: @unchecked Sendable {
         writeIndex = 0
         readIndex = 0
         availableFrames = 0
+        activePrebufferFrames = prebufferFrames
+        activeMaxBufferedFrames = maxBufferedFrames
+        activeTargetClampFrames = targetClampFrames
         isPrimed = false
         smoothedGain = -1
         underrunCount = 0
@@ -203,13 +214,13 @@ public final class AudioRingBuffer: @unchecked Sendable {
             framesWrittenSinceRewind = min(Self.rewindFrames, framesWrittenSinceRewind + count)
         }
 
-        if !isPrimed && availableFrames >= prebufferFrames + extraDelayFrames {
+        if !isPrimed && availableFrames >= activePrebufferFrames + extraDelayFrames {
             isPrimed = true
         }
         // Smoothly clamp drift if capture clock runs ahead of CoreAudio
         clampDriftLocked(
-            maxBuffered: maxBufferedFrames + extraDelayFrames,
-            target: targetClampFrames + extraDelayFrames
+            maxBuffered: activeMaxBufferedFrames + extraDelayFrames,
+            target: activeTargetClampFrames + extraDelayFrames
         )
     }
 
@@ -241,6 +252,18 @@ public final class AudioRingBuffer: @unchecked Sendable {
         if pendingTrylockMisses > 0 {
             trylockMissCount &+= pendingTrylockMisses
             pendingTrylockMisses = 0
+        }
+
+        // Scale ring limits up ONLY when the output hardware requests buffers larger than our
+        // 48 kHz low-latency cap (e.g. >1920-frame quanta at 192 kHz), keeping 44.1/48 kHz untouched.
+        if frameCount > activeMaxBufferedFrames {
+            let maxHeadroom = max(activeMaxBufferedFrames, capacityFrames - extraDelayFrames)
+            let scaledMax = min(maxHeadroom, max(frameCount * 2, frameCount + 512))
+            let scaledTarget = min(scaledMax, max(targetClampFrames, (frameCount * 3) / 2))
+            let scaledPrebuffer = min(scaledTarget, max(prebufferFrames, frameCount))
+            activeMaxBufferedFrames = scaledMax
+            activeTargetClampFrames = scaledTarget
+            activePrebufferFrames = scaledPrebuffer
         }
 
         guard isPrimed else {

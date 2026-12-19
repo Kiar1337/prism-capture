@@ -15,10 +15,17 @@ RESOURCES_DIR="$CONTENTS_DIR/Resources"
 # Xcode macOS SDK version dynamically so every Xcode 26+/27+ build gets native Liquid Glass while
 # preserving the macOS 14.0 minimum deployment target.
 SDK_VERSION="$(xcrun --sdk macosx --show-sdk-version 2>/dev/null || echo 26.0)"
-LINKER_FLAGS=(-Xlinker -platform_version -Xlinker macos -Xlinker 14.0 -Xlinker "$SDK_VERSION")
+# Remap source-tree paths (`$ROOT_DIR/Sources=Sources`) at compile time without touching `.build/`
+# (which breaks explicit precompiled SDK `.pcm` module lookup during linking); post-link
+# `xcrun strip -S` then strips remaining DWARF/STABS debug map entries cleanly.
+BUILD_FLAGS=(
+    -Xswiftc -file-prefix-map -Xswiftc "$ROOT_DIR/Sources=Sources"
+    -Xcc -ffile-prefix-map="$ROOT_DIR/Sources=Sources"
+    -Xlinker -platform_version -Xlinker macos -Xlinker 14.0 -Xlinker "$SDK_VERSION"
+)
 
 echo "Building $APP_NAME (release, macOS 14.0+, SDK $SDK_VERSION)..."
-swift build -c release --package-path "$ROOT_DIR" "${LINKER_FLAGS[@]}"
+swift build -c release --package-path "$ROOT_DIR" "${BUILD_FLAGS[@]}"
 
 BIN_PATH="$(swift build -c release --show-bin-path --package-path "$ROOT_DIR")"
 
@@ -26,6 +33,8 @@ rm -rf "$APP_BUNDLE" "$BUILD_DIR/$PRODUCT_NAME.app"
 mkdir -p "$MACOS_DIR" "$RESOURCES_DIR"
 
 cp "$BIN_PATH/$PRODUCT_NAME" "$MACOS_DIR/$PRODUCT_NAME"
+# Strip debug map / STABS symbols so local filesystem paths (/Users/...) never ship in release binaries.
+xcrun strip -S "$MACOS_DIR/$PRODUCT_NAME"
 cp "$ROOT_DIR/Info.plist" "$CONTENTS_DIR/Info.plist"
 
 if [ -d "$ROOT_DIR/Resources/prismcapture.icon" ]; then
@@ -52,7 +61,10 @@ if [ -f "$ROOT_DIR/Sources/Prism/Rendering/Shaders.metal" ]; then
     if xcrun -sdk macosx metal --version >/dev/null 2>&1; then
         echo "Precompiling Shaders.metal -> Shaders.metallib..."
         METAL_AIR="$BUILD_DIR/Shaders.air"
-        xcrun -sdk macosx metal -c -mmacosx-version-min=14.0 "$ROOT_DIR/Sources/Prism/Rendering/Shaders.metal" -o "$METAL_AIR"
+        xcrun -sdk macosx metal -c -mmacosx-version-min=14.0 \
+            -ffile-prefix-map="$ROOT_DIR=." \
+            -fdebug-prefix-map="$ROOT_DIR=." \
+            "$ROOT_DIR/Sources/Prism/Rendering/Shaders.metal" -o "$METAL_AIR"
         xcrun -sdk macosx metallib "$METAL_AIR" -o "$RESOURCES_DIR/Shaders.metallib"
         rm -f "$METAL_AIR"
     else
@@ -173,6 +185,12 @@ fi
 # Copy SwiftPM resource bundle (contains compiled Shaders.metal / default.metallib)
 if [ -d "$BIN_PATH/${PRODUCT_NAME}_${PRODUCT_NAME}.bundle" ]; then
     cp -R "$BIN_PATH/${PRODUCT_NAME}_${PRODUCT_NAME}.bundle" "$RESOURCES_DIR/"
+fi
+
+# Strip any .DS_Store files, PNG EXIF/XMP metadata (e.g. from sips), and macOS metadata xattrs before signing.
+find "$APP_BUNDLE" -name '.DS_Store' -delete
+if [ -f "$ROOT_DIR/.agents/skills/prism-workflow/scripts/check_hygiene.py" ]; then
+    python3 "$ROOT_DIR/.agents/skills/prism-workflow/scripts/check_hygiene.py" --scrub-assets "$APP_BUNDLE" >/dev/null
 fi
 
 # Sign inside-out (nested resource bundle first, then app bundle) without deprecated --deep.

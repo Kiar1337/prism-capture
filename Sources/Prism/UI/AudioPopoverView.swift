@@ -7,8 +7,7 @@ struct AudioPopoverView: View {
     @Bindable var engine: CaptureEngine
 
     @Environment(\.colorScheme) private var colorScheme
-    @State private var showInputDropdown = false
-    @State private var showOutputDropdown = false
+    @Environment(\.prismAccent) private var prismAccent
 
     private var selectedInputName: String {
         guard let id = engine.selectedAudioDeviceID,
@@ -69,7 +68,7 @@ struct AudioPopoverView: View {
                 } label: {
                     HStack(spacing: 5) {
                         Image(systemName: engine.isMuted ? "speaker.slash.fill" : "speaker.wave.2.fill")
-                            .foregroundStyle(engine.isMuted ? Color.secondary : Color.accentColor)
+                            .foregroundStyle(engine.isMuted ? Color.secondary : prismAccent)
                         Text(engine.isMuted ? "Muted" : "Live")
                             .foregroundStyle(
                                 engine.isMuted
@@ -86,7 +85,7 @@ struct AudioPopoverView: View {
                         verticalPadding: 4
                     )
                 )
-                .help(engine.isMuted ? "Unmute live audio monitoring (⌘M)" : "Mute live audio monitoring (⌘M)")
+                .help(engine.isMuted ? "Unmute live audio monitoring (⌘⇧M)" : "Mute live audio monitoring (⌘⇧M)")
             }
 
             PopoverSectionCard {
@@ -100,9 +99,7 @@ struct AudioPopoverView: View {
                         selection: Binding(
                             get: { engine.selectedAudioDeviceID },
                             set: { engine.selectAudioDevice(id: $0) }
-                        ),
-                        isExpanded: $showInputDropdown,
-                        onExpand: { showOutputDropdown = false }
+                        )
                     )
                     .help("Audio input source mixed into live monitoring and video recordings")
                 }
@@ -117,9 +114,7 @@ struct AudioPopoverView: View {
                         selection: Binding(
                             get: { engine.selectedOutputDeviceID },
                             set: { engine.selectOutputDevice(id: $0) }
-                        ),
-                        isExpanded: $showOutputDropdown,
-                        onExpand: { showInputDropdown = false }
+                        )
                     )
                     .help("Playback destination for live audio monitoring")
                 }
@@ -149,6 +144,7 @@ struct AudioPopoverView: View {
 
                     Slider(value: $engine.volume, in: 0...2.0)
                         .frame(maxWidth: .infinity)
+                        .transaction { $0.animation = nil }
                         .help("Drag for smooth fine gain control, or click tick marks below for 25% increments")
 
                     gainTickMarks
@@ -178,6 +174,9 @@ struct AudioPopoverView: View {
         }
         .frame(minWidth: 300, idealWidth: 320, maxWidth: 345)
         .padding(16)
+        .onAppear {
+            engine.refreshOutputDevices()
+        }
     }
 
     private var gainTickMarks: some View {
@@ -196,7 +195,7 @@ struct AudioPopoverView: View {
                             engine.volume = step
                         } label: {
                             Rectangle()
-                                .fill(isSelected ? Color.accentColor : (isUnity ? Color.primary.opacity(0.55) : Color.primary.opacity(0.28)))
+                                .fill(isSelected ? prismAccent : (isUnity ? Color.primary.opacity(0.55) : Color.primary.opacity(0.28)))
                                 .frame(width: isUnity || isSelected ? 1.5 : 1, height: isUnity ? 10 : 6)
                                 .frame(width: 14, height: 14)
                                 .contentShape(Rectangle())

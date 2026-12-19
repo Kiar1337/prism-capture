@@ -1,5 +1,15 @@
 import Foundation
 
+public struct HiddenVideoSource: Equatable, Codable, Identifiable, Sendable {
+    public var id: String
+    public var name: String
+
+    public init(id: String, name: String) {
+        self.id = id
+        self.name = name
+    }
+}
+
 /// Serializable global preferences persisted across launches.
 ///
 /// The display options live in `display` (see `DisplaySettings`) but are stored at the top level
@@ -21,6 +31,7 @@ public struct AppPreferences: Equatable, Codable, Sendable {
     public var recordingConfig: RecordingConfig = RecordingConfig()
     public var replayBufferEnabled: Bool = false
     public var replayBufferSeconds: Int = 30
+    public var hiddenVideoSources: [HiddenVideoSource] = []
 
     public init() {}
 
@@ -38,6 +49,7 @@ public struct AppPreferences: Equatable, Codable, Sendable {
         case recordingConfig
         case replayBufferEnabled
         case replayBufferSeconds
+        case hiddenVideoSources
     }
 
     public init(from decoder: Decoder) throws {
@@ -58,6 +70,7 @@ public struct AppPreferences: Equatable, Codable, Sendable {
         replayBufferEnabled = (try? container.decodeIfPresent(Bool.self, forKey: .replayBufferEnabled)) ?? false
         let decodedReplaySecs = (try? container.decodeIfPresent(Int.self, forKey: .replayBufferSeconds)) ?? 30
         replayBufferSeconds = [15, 30, 60].contains(decodedReplaySecs) ? decodedReplaySecs : 30
+        hiddenVideoSources = (try? container.decodeIfPresent([HiddenVideoSource].self, forKey: .hiddenVideoSources)) ?? []
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -75,6 +88,7 @@ public struct AppPreferences: Equatable, Codable, Sendable {
         try container.encode(recordingConfig, forKey: .recordingConfig)
         try container.encode(replayBufferEnabled, forKey: .replayBufferEnabled)
         try container.encode(replayBufferSeconds, forKey: .replayBufferSeconds)
+        try container.encode(hiddenVideoSources, forKey: .hiddenVideoSources)
         try display.encode(to: encoder) // same JSON object, flat keys
     }
 }

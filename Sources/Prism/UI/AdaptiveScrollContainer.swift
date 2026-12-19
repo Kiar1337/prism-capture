@@ -7,20 +7,25 @@ private struct VerticalScrollFadeModifier: ViewModifier {
     let topFade: CGFloat
     let bottomFade: CGFloat
 
+    @ViewBuilder
     func body(content: Content) -> some View {
-        content.mask(
-            VStack(spacing: 0) {
-                if topFade > 0 {
-                    LinearGradient(colors: [.clear, .black], startPoint: .top, endPoint: .bottom)
-                        .frame(height: topFade)
+        if topFade > 0 || bottomFade > 0 {
+            content.mask(
+                VStack(spacing: 0) {
+                    if topFade > 0 {
+                        LinearGradient(colors: [.clear, .black], startPoint: .top, endPoint: .bottom)
+                            .frame(height: topFade)
+                    }
+                    Color.black
+                    if bottomFade > 0 {
+                        LinearGradient(colors: [.black, .clear], startPoint: .top, endPoint: .bottom)
+                            .frame(height: bottomFade)
+                    }
                 }
-                Color.black
-                if bottomFade > 0 {
-                    LinearGradient(colors: [.black, .clear], startPoint: .top, endPoint: .bottom)
-                        .frame(height: bottomFade)
-                }
-            }
-        )
+            )
+        } else {
+            content
+        }
     }
 }
 
@@ -28,20 +33,25 @@ private struct HorizontalScrollFadeModifier: ViewModifier {
     let leadingFade: CGFloat
     let trailingFade: CGFloat
 
+    @ViewBuilder
     func body(content: Content) -> some View {
-        content.mask(
-            HStack(spacing: 0) {
-                if leadingFade > 0 {
-                    LinearGradient(colors: [.clear, .black], startPoint: .leading, endPoint: .trailing)
-                        .frame(width: leadingFade)
+        if leadingFade > 0 || trailingFade > 0 {
+            content.mask(
+                HStack(spacing: 0) {
+                    if leadingFade > 0 {
+                        LinearGradient(colors: [.clear, .black], startPoint: .leading, endPoint: .trailing)
+                            .frame(width: leadingFade)
+                    }
+                    Color.black
+                    if trailingFade > 0 {
+                        LinearGradient(colors: [.black, .clear], startPoint: .leading, endPoint: .trailing)
+                            .frame(width: trailingFade)
+                    }
                 }
-                Color.black
-                if trailingFade > 0 {
-                    LinearGradient(colors: [.black, .clear], startPoint: .leading, endPoint: .trailing)
-                        .frame(width: trailingFade)
-                }
-            }
-        )
+            )
+        } else {
+            content
+        }
     }
 }
 
@@ -52,6 +62,17 @@ extension View {
 
     func horizontalScrollFade(leading: CGFloat = 10, trailing: CGFloat = 16) -> some View {
         modifier(HorizontalScrollFadeModifier(leadingFade: leading, trailingFade: trailing))
+    }
+}
+
+private struct AdaptiveContentHeightKey: PreferenceKey {
+    static let defaultValue: CGFloat = 0
+
+    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
+        let next = nextValue()
+        if next > 0 {
+            value = next
+        }
     }
 }
 
@@ -67,7 +88,8 @@ struct AdaptiveScrollContainer<Content: View>: View {
     var showsIndicators: Bool = true
     @ViewBuilder let content: Content
 
-    @State private var measuredHeight: CGFloat = 0
+    @State private var contentHeight: CGFloat = 0
+    @State private var measuredDocHeight: CGFloat = 0
     @State private var scrollOffset: CGFloat = 0
     @State private var isHoveringScrollbar = false
     @State private var isScrolling = false
@@ -75,25 +97,34 @@ struct AdaptiveScrollContainer<Content: View>: View {
     @State private var scrollController = PopoverScrollController()
 
     private var needsScroll: Bool {
-        measuredHeight > maxHeight + 0.5
+        contentHeight > maxHeight + 0.5
+    }
+
+    private var effectiveContentHeight: CGFloat {
+        needsScroll ? (contentHeight + overflowTopPadding + overflowBottomPadding) : contentHeight
     }
 
     private var viewportHeight: CGFloat {
-        measuredHeight > 0 ? min(measuredHeight, maxHeight) : maxHeight
+        contentHeight > 0 ? min(effectiveContentHeight, maxHeight) : maxHeight
     }
 
     var body: some View {
         ScrollView(.vertical, showsIndicators: false) {
             content
+                .background(
+                    GeometryReader { proxy in
+                        Color.clear.preference(key: AdaptiveContentHeightKey.self, value: proxy.size.height)
+                    }
+                )
                 .padding(.top, needsScroll ? overflowTopPadding : 0)
                 .padding(.bottom, needsScroll ? overflowBottomPadding : 0)
                 .background(
                     ScrollOverlayObserver(
                         controller: scrollController,
                         onScrollChange: { docHeight, viewHeight, offset in
-                            if abs(docHeight - measuredHeight) > 0.5 {
-                                let wasUnmeasured = measuredHeight < 1
-                                measuredHeight = docHeight
+                            if docHeight > 0, abs(docHeight - measuredDocHeight) > 0.5 {
+                                let wasUnmeasured = measuredDocHeight < 1
+                                measuredDocHeight = docHeight
                                 if wasUnmeasured && docHeight > viewHeight + 2 {
                                     revealScrollbarTemporarily()
                                 }
@@ -113,18 +144,26 @@ struct AdaptiveScrollContainer<Content: View>: View {
                     )
                 )
         }
+        .onPreferenceChange(AdaptiveContentHeightKey.self) { height in
+            guard height > 0, abs(height - contentHeight) > 0.5 else { return }
+            let wasUnmeasured = contentHeight < 1
+            contentHeight = height
+            if wasUnmeasured && height > maxHeight + 2 {
+                revealScrollbarTemporarily()
+            }
+        }
         .scrollIndicators(.never)
         .scrollDisabled(!needsScroll)
         .verticalScrollFade(
             top: needsScroll ? topFade : 0,
             bottom: needsScroll ? bottomFade : 0
         )
-        .frame(height: measuredHeight > 0 ? min(measuredHeight, maxHeight) : nil)
+        .frame(height: contentHeight > 0 ? min(effectiveContentHeight, maxHeight) : nil)
         .frame(maxHeight: maxHeight)
         .overlay(alignment: .trailing) {
             if showsIndicators && needsScroll {
                 LiquidOverlayScrollbar(
-                    contentHeight: measuredHeight,
+                    contentHeight: effectiveContentHeight,
                     viewportHeight: viewportHeight,
                     scrollOffset: scrollOffset,
                     isScrolling: isScrolling,
@@ -212,7 +251,7 @@ struct LiquidOverlayScrollbar: View {
                     .frame(width: 14, height: thumbHeight, alignment: .trailing)
                     .contentShape(Rectangle())
                     .offset(y: trackInset + thumbOffset)
-                    .opacity(showThumb ? 1 : 0)
+                    .opacity(showThumb ? 1.0 : 0.42)
                     .gesture(
                         DragGesture(minimumDistance: 0, coordinateSpace: .named("liquidScrollbarTrack"))
                             .onChanged { value in

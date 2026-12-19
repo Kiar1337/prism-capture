@@ -1,7 +1,6 @@
 import CoreVideo
 import Foundation
 import Metal
-import os
 import QuartzCore
 
 extension MetalRenderer {
@@ -265,6 +264,7 @@ extension MetalRenderer {
                 pathState.colorCache.lastObservedMatrixMode = nil
                 pathState.colorCache.lastObservedPrimariesMode = nil
                 pathState.colorCache.lastObservedTransferMode = nil
+                pathState.colorCache.lastObservedChromaOffset = nil
                 pathState.passState.hasPrevious = false
             }
 

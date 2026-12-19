@@ -1,6 +1,5 @@
 @preconcurrency import AVFoundation
 import CoreAudio
-import CoreMedia
 import Foundation
 import os
 
@@ -26,6 +25,7 @@ public final class AudioEngine: NSObject, AVCaptureAudioDataOutputSampleBufferDe
     }
 
     struct FastStartState: Sendable {
+        var isAcceptingInput = false
         var isRunning = false
         var activeSampleRate: Double = 0
         var delayDirty = true
@@ -52,6 +52,7 @@ public final class AudioEngine: NSObject, AVCaptureAudioDataOutputSampleBufferDe
         var activeOutputHardwareSampleRate: Double = 0
         var desiredSampleRate: Double = 48000
         var selectedOutputDeviceUID: String?
+        var isAcceptingInput = false
         var shouldBeRunning = false
         var isRebuildScheduled = false
         var isRebuildInProgress = false
@@ -185,15 +186,55 @@ public final class AudioEngine: NSObject, AVCaptureAudioDataOutputSampleBufferDe
 
     // MARK: - Engine Lifecycle & Route Recovery
 
-    public func startIfNeeded(sampleRate: Double = 48000) {
-        let alreadySteady = fastStartState.withLock { state in
-            state.isRunning && !state.delayDirty && abs(state.activeSampleRate - sampleRate) < 1.0
+    /// Enables incoming capture audio buffers to start and feed the output engine.
+    /// Cleared by `stop()` so late buffers arriving after session teardown cannot restart audio.
+    public func beginAcceptingInput() {
+        engineState.withLock { state in
+            state.isAcceptingInput = true
+            fastStartState.withLock { $0.isAcceptingInput = true }
         }
-        if alreadySteady {
+    }
+
+    public var isAcceptingInput: Bool {
+        fastStartState.withLock { $0.isAcceptingInput }
+    }
+
+    /// True while the engine is running, scheduled to start, or actively rebuilding.
+    var isRunningOrScheduled: Bool {
+        engineState.withLock { state in
+            state.shouldBeRunning
+                || state.isRebuildScheduled
+                || state.isRebuildInProgress
+                || (state.audioEngine?.isRunning == true)
+        }
+    }
+
+    func drainEngineQueue() async {
+        await withCheckedContinuation { cont in
+            engineQueue.async {
+                cont.resume()
+            }
+        }
+    }
+
+    public func startIfNeeded(sampleRate: Double = 48000) {
+        let fastDecision: (accepting: Bool, steady: Bool) = fastStartState.withLock { state in
+            (
+                state.isAcceptingInput,
+                state.isRunning && !state.delayDirty && abs(state.activeSampleRate - sampleRate) < 1.0
+            )
+        }
+        guard fastDecision.accepting else {
+            return
+        }
+        if fastDecision.steady {
             return
         }
 
         engineState.withLock { state in
+            guard state.isAcceptingInput else {
+                return
+            }
             state.shouldBeRunning = true
             state.desiredSampleRate = sampleRate
             let delayMs = audioDelayMs
@@ -231,6 +272,7 @@ public final class AudioEngine: NSObject, AVCaptureAudioDataOutputSampleBufferDe
 
     public func stop() {
         engineState.withLock { state in
+            state.isAcceptingInput = false
             state.shouldBeRunning = false
             state.desiredSampleRate = 0
             state.isRebuildScheduled = false
@@ -238,6 +280,7 @@ public final class AudioEngine: NSObject, AVCaptureAudioDataOutputSampleBufferDe
             state.buildingSampleRate = 0
             state.startupRetryCount = 0
             resetRebuildBackoffLocked(&state)
+            fastStartState.withLock { $0.isAcceptingInput = false }
             stopLocked(&state, clearRingBuffer: true)
         }
     }

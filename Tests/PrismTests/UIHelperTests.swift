@@ -1,10 +1,6 @@
 import AppKit
-import AVFoundation
-import CoreAudio
-import CoreMedia
 import CoreVideo
 import Testing
-import UniformTypeIdentifiers
 @testable import Prism
 
 extension PrismTests {

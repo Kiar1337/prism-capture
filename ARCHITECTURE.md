@@ -97,7 +97,7 @@ flowchart TD
     SRC --> UID["UI/"]
 
     CAPD --> C1["CaptureEngine*.swift (Core, Session, Media & Monitoring)"]
-    CAPD --> C2["CaptureDeviceDiscovery.swift / BandwidthMonitor.swift"]
+    CAPD --> C2["CaptureDeviceDiscovery.swift / BandwidthMonitor.swift / LauncherPreviewController.swift"]
     CAPD --> C3["FormatPolicy.swift / USBLinkInspector.swift"]
     CAPD --> C4["VideoSampleDelegate.swift (Hot-path ingest & 1-slot mailbox)"]
     CAPD --> C5["AudioEngine*.swift / AudioRingBuffer.swift (CoreAudio, PCM & ring buffer)"]
@@ -117,7 +117,7 @@ flowchart TD
     MODD --> M7["SecurityBookmark.swift / Log.swift / QuitRequestPolicy.swift"]
 
     UID --> U1["ContentView*.swift / LatencyHUDView.swift / WindowChromeAccessor.swift"]
-    UID --> U2["HomeLauncherView.swift (Sources & Presets launcher)"]
+    UID --> U2["HomeLauncherView.swift / LauncherPreviewView.swift / PrismAuroraBackgroundView.swift"]
     UID --> U3["ControlBarView.swift (Floating bar & source/format pills)"]
     UID --> U4["*PopoverView.swift (Audio, Display, Effects, Recording popovers)"]
     UID --> U5["PrismSettingsView.swift (General, Permissions & Recording tabs)"]
@@ -142,7 +142,8 @@ All capture, audio, recording, replay, and Metal rendering types conform to comp
 
 | Queue / Thread | Owner | Responsibility | Latency Guarantee |
 | :--- | :--- | :--- | :--- |
-| `@MainActor` | `CaptureEngine`, SwiftUI Views | UI state, device discovery, 10 Hz HUD polling, Automatic Latency Compensator | Never blocks on capture I/O, GPU rendering, or disk writes |
+| `@MainActor` | `CaptureEngine`, `LauncherPreviewController`, SwiftUI Views | UI state, device discovery, Home live preview & occlusion pause, 10 Hz HUD polling, Automatic Latency Compensator | Never blocks on capture I/O, GPU rendering, or disk writes |
+| `com.prism.launcher.preview` (`.userInitiated`) | `LauncherPreviewController` | Dedicated muted `AVCaptureSession` for the Home launcher preview card; torn down cleanly before live capture hand-off | Completely stopped when window is occluded or capture starts |
 | `com.prism.capture.video` (`.userInteractive`) | `VideoSampleDelegate` | Receives `CMSampleBuffer`, pushes newest frame to 1-slot mailbox, dispatches recording/replay | Never waits on Metal or `nextDrawable()` |
 | `com.prism.metal.render` (`.userInteractive`) | `VideoSampleDelegate` → `MetalRenderer` | Drains latest mailbox frame, encodes preview GPU command buffer (max 2 in flight) | Drops stale frames immediately; zero queue buildup |
 | `com.prism.capture.audio` (`.userInteractive`) | `AudioEngine` | Retimes PCM to video clock for recording/replay and writes stereo ring buffer | Decoupled `AVCaptureSession` isolates audio clock from video |

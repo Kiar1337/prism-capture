@@ -1,7 +1,5 @@
 import AppKit
 @preconcurrency import AVFoundation
-import CoreMedia
-import CoreVideo
 import Foundation
 import Observation
 import os
@@ -24,7 +22,9 @@ public final class CaptureEngine {
     public private(set) var selectedVideoDeviceID: String?
     public private(set) var selectedFormatID: String?
     public private(set) var selectedAudioDeviceID: String? // nil means muted / no audio
-    public private(set) var selectedOutputDeviceID: String? // nil means follow Mac default output
+    public private(set) var selectedOutputDeviceID: String? // nil means currently using Mac default output
+    /// User's chosen output device UID, preserved across unplug/replug even while fallen back to System Default.
+    public private(set) var preferredOutputDeviceID: String?
 
     public internal(set) var isRunning = false
     public private(set) var permissionState: PermissionState = .unknown
@@ -38,6 +38,10 @@ public final class CaptureEngine {
     public internal(set) var stats = LatencySnapshot()
     public internal(set) var audioPeakLevel: Float = 0
     public internal(set) var isRecording = false
+    var recordingStartedInHDR = false
+    var isSplittingRecordingForHDR = false
+    var cancelPendingHDRSplitRestart = false
+    var didReportRecordingError = false
     public internal(set) var isFinalizingRecording = false
     public internal(set) var recordingDuration: TimeInterval = 0
     /// Video frames the recorder skipped in the current recording (encoder, GPU or disk behind).
@@ -89,15 +93,24 @@ public final class CaptureEngine {
 
     public var recordingConfig = RecordingConfig() {
         didSet {
+            if !oldValue.colorSpaceMode.isHDR && recordingConfig.colorSpaceMode.isHDR {
+                handleHDRTransitionDuringRecording(isManualOverride: true)
+            }
             guard isReplayBufferActive else { return }
-            let replayRelevantChanged =
+            let structuralChange =
                 recordingConfig.codec != oldValue.codec ||
-                recordingConfig.effectiveBitrateMbps != oldValue.effectiveBitrateMbps ||
+                recordingConfig.bitrate != oldValue.bitrate ||
                 recordingConfig.includeAudio != oldValue.includeAudio ||
                 recordingConfig.includeEffectsInRecordings != oldValue.includeEffectsInRecordings ||
                 recordingConfig.colorSpaceMode != oldValue.colorSpaceMode
-            if replayRelevantChanged {
+            let bitrateOnlyChange = !structuralChange
+                && recordingConfig.effectiveBitrateMbps != oldValue.effectiveBitrateMbps
+            if structuralChange {
+                replayBitrateRestartTask?.cancel()
+                replayBitrateRestartTask = nil
                 syncReplayBufferState(forceRestart: true)
+            } else if bitrateOnlyChange {
+                scheduleDebouncedReplayRestart()
             }
         }
     }
@@ -134,9 +147,41 @@ public final class CaptureEngine {
             }
         }
     }
+    /// Captures the disconnected source's state so a brief cable bump (<= 10 s awake time)
+    /// can resume capture without losing manual-format or audio-routing choices (V2/V3).
+    struct PendingDeviceReconnect: Equatable {
+        let deviceID: String
+        let deviceName: String
+        let formatID: String?
+        let wasFormatManuallyOverridden: Bool
+        let audioDeviceID: String?
+        let userSelectedNoAudio: Bool
+        let noticeID: UUID
+        let disconnectedAt: SuspendingClock.Instant
+    }
+
+    static let autoReconnectWindow: Duration = .seconds(10)
+
     public internal(set) var isReplayBufferActive = false
     var replayStartedWithAudio = false
     public internal(set) var isSavingReplay = false
+    var pendingReplayRestartAfterSave = false
+    var pendingReplayStopAfterSave = false
+    var replayBitrateRestartTask: Task<Void, Never>?
+    let screenshotWriteGroup = DispatchGroup()
+    let inFlightScreenshotWrites = OSAllocatedUnfairLock(initialState: 0)
+    /// Injectable sleep-pausing clock (`SuspendingClock`) so sleep time does not count toward
+    /// the 10-second auto-reconnect window and unit tests can control elapsed time deterministically.
+    var suspendingNow: () -> SuspendingClock.Instant = { SuspendingClock.now }
+    /// Injectable TCC authorization status providers so permission-refresh tests run deterministically on CI.
+    var videoAuthorizationStatusProvider: () -> AVAuthorizationStatus = {
+        AVCaptureDevice.authorizationStatus(for: .video)
+    }
+    var audioAuthorizationStatusProvider: () -> AVAuthorizationStatus = {
+        AVCaptureDevice.authorizationStatus(for: .audio)
+    }
+    var pendingDeviceReconnect: PendingDeviceReconnect?
+    var reconnectExpiryTask: Task<Void, Never>?
 
     public let renderer: MetalRenderer?
     let latencyTracker = LatencyTracker()
@@ -180,7 +225,7 @@ public final class CaptureEngine {
     var runtimeErrorRetryCount = 0
     var runtimeErrorRetryGeneration: UInt64 = 0
     var lastRuntimeErrorRestartDate: Date?
-    private var userSelectedNoAudio = false
+    var userSelectedNoAudio = false
     var diskSpaceCheckTickCounter = 0
     var isDiskSpaceCheckInFlight = false
 
@@ -206,10 +251,28 @@ public final class CaptureEngine {
         self.recordingManager.onRecordingError = { [weak self] error in
             Task { @MainActor [weak self] in
                 guard let self else { return }
+                self.didReportRecordingError = true
                 self.isRecording = false
+                self.recordingStartedInHDR = false
                 self.recordingStartDate = nil
                 self.recordingDuration = 0
-                self.postNotice("Recording failed: \(error.localizedDescription)", source: .recording, severity: .error)
+                if let partialURL = RecordingManager.partialFileURL(from: error) {
+                    self.postNotice(
+                        "Recording failed: \(error.localizedDescription) A playable partial file was saved.",
+                        source: .recording,
+                        severity: .error,
+                        revealURL: partialURL
+                    )
+                } else {
+                    self.postNotice("Recording failed: \(error.localizedDescription)", source: .recording, severity: .error)
+                }
+            }
+        }
+        self.replayBufferManager.onReplayError = { [weak self] message in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.isReplayBufferActive = false
+                self.postNotice(message, source: .replay, severity: .warning)
             }
         }
         refreshOutputDevices()
@@ -224,6 +287,8 @@ public final class CaptureEngine {
         }
         statsTask?.cancel()
         replayMemoryRecoveryTask?.cancel()
+        replayBitrateRestartTask?.cancel()
+        reconnectExpiryTask?.cancel()
         memoryPressureSource?.cancel()
         if let latencyActivity {
             ProcessInfo.processInfo.endActivity(latencyActivity)
@@ -298,7 +363,8 @@ public final class CaptureEngine {
     }
 
     public func refreshPermissions(requestIfNotDetermined: Bool = false) async {
-        let videoStatus = AVCaptureDevice.authorizationStatus(for: .video)
+        let wasAuthorized = (permissionState == .authorized)
+        let videoStatus = videoAuthorizationStatusProvider()
         if videoStatus == .notDetermined && requestIfNotDetermined {
             let granted = await AVCaptureDevice.requestAccess(for: .video)
             permissionState = granted ? .authorized : .denied
@@ -306,7 +372,7 @@ public final class CaptureEngine {
             permissionState = Self.mapAuthorizationStatus(videoStatus)
         }
 
-        let audioStatus = AVCaptureDevice.authorizationStatus(for: .audio)
+        let audioStatus = audioAuthorizationStatusProvider()
         if permissionState == .authorized && audioStatus == .notDetermined && requestIfNotDetermined {
             let granted = await AVCaptureDevice.requestAccess(for: .audio)
             audioPermissionState = granted ? .authorized : .denied
@@ -321,7 +387,12 @@ public final class CaptureEngine {
             return
         }
 
-        clearNotices(for: .capture)
+        // Only clear capture notices when camera access has just been granted; repeated
+        // refreshPermissions() calls on app activation or Settings open must not cancel an active
+        // 10-second reconnect window or wipe unrelated capture notices (X1).
+        if !wasAuthorized {
+            clearNotices(for: .capture)
+        }
         refreshDevices(autoSelectIfNeeded: false)
         // Wait for the initial off-main-thread IOKit link inspection so first-launch format
         // selection already knows each capture card's USB link budget without blocking the UI.
@@ -345,19 +416,100 @@ public final class CaptureEngine {
                 self.videoDevices = CaptureDeviceDiscovery.applyingUSBLinks(links, to: self.videoDevices)
             }
         )
-        let mappedVideo = discovered.videoDevices
-        let mappedAudio = discovered.audioDevices
+        applyDiscoveredDevices(
+            video: discovered.videoDevices,
+            audio: discovered.audioDevices,
+            presentVideoIDs: Set(rawVideoDevices.keys),
+            presentAudioIDs: Set(rawAudioDevices.keys),
+            autoSelectIfNeeded: autoSelectIfNeeded
+        )
+
+        refreshOutputDevices()
+    }
+
+    /// Reconciles newly discovered device lists with the active session, bounded 10-second
+    /// auto-reconnect state (V2/V3), and delayed audio enumeration. Separated from IOKit/AVFoundation
+    /// discovery so unit tests can exercise unplug/reconnect flows deterministically.
+    func applyDiscoveredDevices(
+        video mappedVideo: [VideoDeviceOption],
+        audio mappedAudio: [AudioDeviceOption],
+        presentVideoIDs: Set<String>,
+        presentAudioIDs: Set<String>,
+        autoSelectIfNeeded: Bool
+    ) {
+        let previousVideoDevices = self.videoDevices
         self.videoDevices = mappedVideo
         self.audioDevices = mappedAudio
 
-        // If the currently selected video device was unplugged, clear or switch
-        if let currentID = selectedVideoDeviceID, rawVideoDevices[currentID] == nil {
+        // If the currently selected video device was unplugged, explain why capture stopped and
+        // allow automatic resume only if the same non-Continuity device returns within 10 s awake time.
+        if let currentID = selectedVideoDeviceID, !presentVideoIDs.contains(currentID) {
+            let previousDevice = previousVideoDevices.first(where: { $0.id == currentID })
+            let deviceName = previousDevice?.localizedName ?? "Video source"
+            let savedFormatID = selectedFormatID
+            let savedManualOverride = isFormatManuallyOverridden
+            let savedAudioID = selectedAudioDeviceID
+            let savedNoAudio = userSelectedNoAudio
+
             selectedVideoDeviceID = nil
             selectedFormatID = nil
             stopSession()
+
+            if previousDevice?.connectionKind == .continuityCamera {
+                // Never auto-resume a wireless Continuity Camera (iPhone can drop off and return on its own).
+                cancelPendingDeviceReconnect()
+                postNotice("\"\(deviceName)\" was disconnected.", source: .capture, severity: .warning)
+            } else {
+                let noticeID = UUID()
+                postNotice(
+                    "\"\(deviceName)\" was disconnected. Reconnect it within 10 seconds to resume capture.",
+                    source: .capture,
+                    severity: .warning,
+                    id: noticeID
+                )
+                armPendingDeviceReconnect(PendingDeviceReconnect(
+                    deviceID: currentID,
+                    deviceName: deviceName,
+                    formatID: savedFormatID,
+                    wasFormatManuallyOverridden: savedManualOverride,
+                    audioDeviceID: savedAudioID,
+                    userSelectedNoAudio: savedNoAudio,
+                    noticeID: noticeID,
+                    disconnectedAt: suspendingNow()
+                ))
+            }
+        } else if selectedVideoDeviceID == nil, let pending = pendingDeviceReconnect {
+            let elapsed = pending.disconnectedAt.duration(to: suspendingNow())
+            if elapsed > Self.autoReconnectWindow {
+                expirePendingDeviceReconnect()
+            } else if mappedVideo.contains(where: { $0.id == pending.deviceID }) {
+                cancelPendingDeviceReconnect()
+                clearNotices(for: .capture)
+                // Restore exact format override flag and audio routing choice (V3).
+                let overrideAudio: Bool
+                let targetAudioID: String?
+                if pending.userSelectedNoAudio {
+                    overrideAudio = true
+                    targetAudioID = nil
+                } else if let prevAudioID = pending.audioDeviceID,
+                          mappedAudio.contains(where: { $0.id == prevAudioID }) {
+                    overrideAudio = true
+                    targetAudioID = prevAudioID
+                } else {
+                    overrideAudio = false
+                    targetAudioID = nil
+                }
+                selectVideoDeviceInternal(
+                    id: pending.deviceID,
+                    formatID: pending.formatID,
+                    markFormatAsManual: pending.wasFormatManuallyOverridden,
+                    overrideAudio: overrideAudio,
+                    audioDeviceID: targetAudioID
+                )
+            }
         }
 
-        if let currentAudioID = selectedAudioDeviceID, rawAudioDevices[currentAudioID] == nil {
+        if let currentAudioID = selectedAudioDeviceID, !presentAudioIDs.contains(currentAudioID) {
             selectedAudioDeviceID = nil
             reconfigureAudio(deviceID: nil)
             if isReplayBufferActive && replayStartedWithAudio {
@@ -376,25 +528,74 @@ public final class CaptureEngine {
         }
 
         if autoSelectIfNeeded && selectedVideoDeviceID == nil {
-            if let preferred = mappedVideo.first(where: { $0.isExternal }) ?? mappedVideo.first {
+            if let preferred = VideoDeviceOption.preferredDefault(from: mappedVideo) {
                 selectVideoDevice(id: preferred.id)
             }
         }
+    }
 
-        refreshOutputDevices()
+    private func armPendingDeviceReconnect(_ pending: PendingDeviceReconnect) {
+        reconnectExpiryTask?.cancel()
+        pendingDeviceReconnect = pending
+        let expectedNoticeID = pending.noticeID
+        reconnectExpiryTask = Task { @MainActor [weak self] in
+            try? await SuspendingClock().sleep(for: Self.autoReconnectWindow)
+            guard !Task.isCancelled,
+                  let self,
+                  self.pendingDeviceReconnect?.noticeID == expectedNoticeID else {
+                return
+            }
+            self.expirePendingDeviceReconnect()
+        }
+    }
+
+    /// Cancels any pending auto-reconnect window (for example when the user dismisses the
+    /// disconnect notice, starts a Home preview, or selects another source).
+    public func cancelPendingDeviceReconnect(updateNotice: Bool = false) {
+        reconnectExpiryTask?.cancel()
+        reconnectExpiryTask = nil
+        guard let pending = pendingDeviceReconnect else { return }
+        pendingDeviceReconnect = nil
+        if updateNotice, notices.contains(where: { $0.id == pending.noticeID }) {
+            postNotice(
+                "\"\(pending.deviceName)\" was disconnected.",
+                source: .capture,
+                severity: .warning,
+                id: pending.noticeID
+            )
+        }
+    }
+
+    func expirePendingDeviceReconnect() {
+        cancelPendingDeviceReconnect(updateNotice: true)
     }
 
     public func refreshOutputDevices() {
         let outputs = AudioEngine.availableOutputDevices()
         let defaultName = AudioEngine.defaultOutputDeviceName()
+        applyAvailableOutputDevices(outputs, defaultName: defaultName)
+    }
+
+    func applyAvailableOutputDevices(_ outputs: [AudioOutputDeviceOption], defaultName: String) {
         if outputs != audioOutputDevices {
             audioOutputDevices = outputs
         }
         if defaultName != defaultAudioOutputName {
             defaultAudioOutputName = defaultName
         }
-        if let selectedOutputDeviceID, !outputs.contains(where: { $0.id == selectedOutputDeviceID }) {
-            self.selectedOutputDeviceID = nil
+        if let preferred = preferredOutputDeviceID {
+            if outputs.contains(where: { $0.id == preferred }) {
+                if selectedOutputDeviceID != preferred {
+                    selectedOutputDeviceID = preferred
+                    audioEngine.setOutputDeviceUID(preferred)
+                }
+            } else if selectedOutputDeviceID != nil {
+                // Keep preferredOutputDeviceID so the device is automatically restored when reconnected.
+                selectedOutputDeviceID = nil
+                audioEngine.setOutputDeviceUID(nil)
+            }
+        } else if selectedOutputDeviceID != nil {
+            selectedOutputDeviceID = nil
             audioEngine.setOutputDeviceUID(nil)
         }
     }
@@ -407,6 +608,24 @@ public final class CaptureEngine {
         overrideAudio: Bool = false,
         audioDeviceID: String? = nil
     ) {
+        selectVideoDeviceInternal(
+            id: id,
+            formatID: formatID,
+            markFormatAsManual: nil,
+            overrideAudio: overrideAudio,
+            audioDeviceID: audioDeviceID
+        )
+    }
+
+    private func selectVideoDeviceInternal(
+        id: String?,
+        formatID: String?,
+        markFormatAsManual: Bool?,
+        overrideAudio: Bool,
+        audioDeviceID: String?
+    ) {
+        cancelPendingDeviceReconnect()
+
         guard let id, let deviceInfo = videoDevices.first(where: { $0.id == id }) else {
             selectedVideoDeviceID = nil
             selectedFormatID = nil
@@ -416,12 +635,20 @@ public final class CaptureEngine {
             return
         }
 
+        // Clicking the already-running source with no format/audio override must not interrupt capture,
+        // active recording, Instant Replay, or a manual format selection.
+        if id == selectedVideoDeviceID, isRunning, formatID == nil, !overrideAudio {
+            return
+        }
+
+        if isSplittingRecordingForHDR {
+            cancelPendingHDRSplitRestart = true
+        }
         if isRecording {
             stopRecording()
         }
         if isReplayBufferActive || replayBufferManager.isArmed {
-            isReplayBufferActive = false
-            replayBufferManager.stop()
+            stopOrDeferReplayBuffer()
         }
         isVideoFrozen = false
         selectedVideoDeviceID = id
@@ -430,7 +657,7 @@ public final class CaptureEngine {
         let chosenFormat: VideoFormatOption?
         if let formatID, let manualFormat = deviceInfo.formats.first(where: { $0.id == formatID }) {
             chosenFormat = manualFormat
-            isFormatManuallyOverridden = true
+            isFormatManuallyOverridden = markFormatAsManual ?? true
             bottleneckStatusMessage = nil
         } else {
             chosenFormat = Self.pickLowestLatencyFormat(
@@ -438,7 +665,7 @@ public final class CaptureEngine {
                 usbLink: deviceInfo.usbLink,
                 respectLinkBudget: autoBandwidthAdaptation
             )
-            isFormatManuallyOverridden = false
+            isFormatManuallyOverridden = markFormatAsManual ?? false
             if autoBandwidthAdaptation,
                let link = deviceInfo.usbLink,
                link.isBottleneckedFor1080p60,
@@ -452,7 +679,13 @@ public final class CaptureEngine {
 
         let resolvedAudioID: String?
         if overrideAudio {
-            resolvedAudioID = audioDevices.contains(where: { $0.id == audioDeviceID }) ? audioDeviceID : nil
+            if let audioDeviceID, !audioDevices.contains(where: { $0.id == audioDeviceID }) {
+                // Saved preset audio UID often embeds the USB port location; when the card moves
+                // to another port, fall back to the card's matched audio device instead of silence (X2).
+                resolvedAudioID = Self.matchAudioDevice(for: deviceInfo, in: audioDevices)?.id
+            } else {
+                resolvedAudioID = audioDeviceID
+            }
             userSelectedNoAudio = (audioDeviceID == nil)
         } else {
             // Auto-match associated USB-C capture audio device if none selected or switching cards
@@ -479,14 +712,18 @@ public final class CaptureEngine {
             return
         }
 
-        if isRecording && id != selectedFormatID {
-            stopRecording()
+        if id != selectedFormatID {
+            if isSplittingRecordingForHDR {
+                cancelPendingHDRSplitRestart = true
+            }
+            if isRecording {
+                stopRecording()
+            }
         }
-        // The replay encoder is sized for the old format; stop it here and let the post-start
-        // sync restart it for the new format (the buffered clip can't span two resolutions).
+        // The replay encoder is sized for the old format; stop (or defer while saving) and let the
+        // post-start sync restart it for the new format (a buffered clip can't span two resolutions).
         if id != selectedFormatID, isReplayBufferActive || replayBufferManager.isArmed {
-            isReplayBufferActive = false
-            replayBufferManager.stop()
+            stopOrDeferReplayBuffer()
         }
         isVideoFrozen = false
         isFormatManuallyOverridden = isManualOverride
@@ -514,8 +751,14 @@ public final class CaptureEngine {
     }
 
     public func selectOutputDevice(id: String?) {
-        selectedOutputDeviceID = id
-        audioEngine.setOutputDeviceUID(id)
+        preferredOutputDeviceID = id
+        if let id, !audioOutputDevices.contains(where: { $0.id == id }) {
+            selectedOutputDeviceID = nil
+            audioEngine.setOutputDeviceUID(nil)
+        } else {
+            selectedOutputDeviceID = id
+            audioEngine.setOutputDeviceUID(id)
+        }
     }
 
     // MARK: - Notices
@@ -524,17 +767,31 @@ public final class CaptureEngine {
         _ message: String,
         source: CaptureNotice.Source = .system,
         severity: CaptureNotice.Severity = .error,
-        isDismissible: Bool = true
+        isDismissible: Bool = true,
+        revealURL: URL? = nil,
+        id: UUID = UUID()
     ) {
-        notices.removeAll { $0.source == source }
-        notices.append(CaptureNotice(source: source, severity: severity, message: message, isDismissible: isDismissible))
+        if severity == .info, notices.contains(where: { $0.source == source && $0.severity > .info }) {
+            // Preserve unread warnings/errors from the same subsystem instead of letting an info notice erase them.
+            notices.removeAll { $0.source == source && $0.severity == .info }
+            notices.append(CaptureNotice(id: id, source: source, severity: severity, message: message, isDismissible: isDismissible, revealURL: revealURL))
+            return
+        }
+        notices.removeAll { $0.source == source && $0.severity <= severity }
+        notices.append(CaptureNotice(id: id, source: source, severity: severity, message: message, isDismissible: isDismissible, revealURL: revealURL))
     }
 
     public func dismissNotice(id: UUID) {
+        if pendingDeviceReconnect?.noticeID == id {
+            cancelPendingDeviceReconnect()
+        }
         notices.removeAll { $0.id == id }
     }
 
     public func clearNotices(for source: CaptureNotice.Source) {
+        if source == .capture {
+            cancelPendingDeviceReconnect()
+        }
         notices.removeAll { $0.source == source }
     }
 

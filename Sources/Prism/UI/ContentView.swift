@@ -3,6 +3,7 @@ import SwiftUI
 
 struct ContentView: View {
     @Environment(\.colorScheme) var colorScheme
+    @Environment(\.prismAccent) private var prismAccent
     @Bindable var engine: CaptureEngine
     /// Display options, HUD and float-on-top; owned by `PrismApp` and shared with the menus.
     @Bindable var settings: SettingsModel
@@ -19,9 +20,12 @@ struct ContentView: View {
     @State private var pendingFormatGoal: FormatFilterGoal = .all
     @State private var profileSearchText = ""
     @State private var showConnectedPresetsOnly = false
+    @State private var isLaunchingFromHome = false
+    @State private var launcherPreview = LauncherPreviewController()
     @State var profileStore = CaptureProfileStore()
 
     var body: some View {
+        let visibleVideoDevices = settings.visibleVideoDevices(from: engine.videoDevices)
         let filteredProfiles = profileStore.filteredProfiles(
             connectedDevices: engine.videoDevices,
             searchText: profileSearchText,
@@ -44,11 +48,14 @@ struct ContentView: View {
                 permissionDeniedView
             } else if engine.selectedVideoDeviceID == nil {
                 HomeLauncherView(
-                    devices: engine.videoDevices,
+                    devices: visibleVideoDevices,
+                    totalConnectedDeviceCount: engine.videoDevices.count,
+                    permissionState: engine.permissionState,
                     audioPermissionState: engine.audioPermissionState,
                     autoBandwidthAdaptation: engine.autoBandwidthAdaptation,
                     profiles: profileStore.profiles,
                     filteredProfiles: filteredProfiles,
+                    previewController: launcherPreview,
                     selectedLauncherDeviceID: $selectedLauncherDeviceID,
                     pendingFormatID: $pendingFormatID,
                     pendingFormatGoal: $pendingFormatGoal,
@@ -57,11 +64,24 @@ struct ContentView: View {
                     onRefreshDevices: {
                         engine.refreshDevices(autoSelectIfNeeded: false)
                     },
+                    onPreviewStarted: {
+                        engine.cancelPendingDeviceReconnect(updateNotice: true)
+                    },
                     onLaunchCapture: { deviceID, formatID in
-                        engine.selectVideoDevice(id: deviceID, formatID: formatID)
+                        guard !isLaunchingFromHome else { return }
+                        isLaunchingFromHome = true
+                        launcherPreview.stop {
+                            isLaunchingFromHome = false
+                            engine.selectVideoDevice(id: deviceID, formatID: formatID)
+                        }
                     },
                     onApplyProfile: { profile in
-                        applyProfile(profile)
+                        guard !isLaunchingFromHome else { return }
+                        isLaunchingFromHome = true
+                        launcherPreview.stop {
+                            isLaunchingFromHome = false
+                            applyProfile(profile)
+                        }
                     },
                     onRenameProfile: { id, newName in
                         profileStore.rename(id: id, to: newName)
@@ -107,6 +127,19 @@ struct ContentView: View {
                             .font(.callout.weight(.medium))
                             .foregroundStyle(.white)
                             .lineLimit(2)
+                        if let revealURL = notice.revealURL {
+                            Button("Show") {
+                                NSWorkspace.shared.activateFileViewerSelecting([revealURL])
+                                engine.dismissNotice(id: notice.id)
+                            }
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.white)
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 3)
+                            .background(.white.opacity(0.22), in: Capsule())
+                            .buttonStyle(.plain)
+                            .help("Reveal saved file in Finder")
+                        }
                         if extraCount > 0 {
                             Text("+\(extraCount)")
                                 .font(.caption2.weight(.bold).monospacedDigit())
@@ -192,6 +225,7 @@ struct ContentView: View {
                     Spacer()
                     ControlBarView(
                         engine: engine,
+                        visibleDevices: visibleVideoDevices,
                         display: $settings.display,
                         showHUD: $settings.showHUD,
                         alwaysOnTop: $settings.alwaysOnTop,
@@ -224,7 +258,7 @@ struct ContentView: View {
                                         .font(.caption.weight(.medium))
                                     Text("Show")
                                         .font(.caption.bold())
-                                        .foregroundStyle(Color.accentColor)
+                                        .foregroundStyle(prismAccent)
                                 }
                                 .padding(.horizontal, 12)
                                 .padding(.vertical, 8)
@@ -259,6 +293,7 @@ struct ContentView: View {
                 showTrafficLights: shouldShowChrome,
                 isCapturing: engine.selectedVideoDeviceID != nil,
                 onWindowClose: {
+                    launcherPreview.stop()
                     engine.selectVideoDevice(id: nil)
                 }
             )
@@ -336,6 +371,7 @@ struct ContentView: View {
             scheduleHideControls()
         }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)) { _ in
+            launcherPreview.stop()
             settings.saveNow(currentPreferences)
         }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
@@ -366,10 +402,20 @@ struct ContentView: View {
             }
         }
         .onChange(of: engine.videoDevices) { _, devices in
-            reconcileLauncherSelection(with: devices)
+            settings.refreshHiddenSourceNames(from: devices)
+            reconcileLauncherSelection(with: settings.visibleVideoDevices(from: devices))
+        }
+        .onChange(of: settings.hiddenVideoSources) { _, _ in
+            reconcileLauncherSelection(with: settings.visibleVideoDevices(from: engine.videoDevices))
         }
         .onChange(of: settings.display.colorSpaceMode) { _, newMode in
             engine.recordingConfig.colorSpaceMode = newMode
+        }
+        .onChange(of: settings.display.aspectRatioOverride) { _, _ in
+            engine.notifyDisplayGeometryChanged()
+        }
+        .onChange(of: settings.display.effects.transformFlags) { _, _ in
+            engine.notifyDisplayGeometryChanged()
         }
         .onChange(of: currentPreferences) { _, updated in
             settings.scheduleSave(updated)
@@ -389,9 +435,11 @@ struct ContentView: View {
             engine.recordingConfig.colorSpaceMode = settings.display.colorSpaceMode
             reloadCustomEffectAssets()
             await engine.start()
-            reconcileLauncherSelection(with: engine.videoDevices)
+            settings.refreshHiddenSourceNames(from: engine.videoDevices)
+            reconcileLauncherSelection(with: settings.visibleVideoDevices(from: engine.videoDevices))
         }
         .onDisappear {
+            launcherPreview.stop()
             hideControlsTask?.cancel()
             hideCursorTask?.cancel()
             NSCursor.setHiddenUntilMouseMoves(false)
@@ -532,7 +580,7 @@ struct ContentView: View {
             }
             return
         }
-        selectedLauncherDeviceID = devices.first?.id
+        selectedLauncherDeviceID = VideoDeviceOption.preferredDefault(from: devices)?.id
         pendingFormatID = nil
         pendingFormatGoal = .all
     }

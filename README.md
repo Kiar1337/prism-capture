@@ -58,7 +58,7 @@ open Package.swift
 - **Verified capture soak (v0.5.3):** Tested on Apple Silicon macOS with live 1280×720 60 fps HEVC + AAC console capture across 6 clips (two 60 s Instant Replays and four 63–152 s recordings, including saving an Instant Replay while a recording was active): **32,645 frames, 0 dropped frames, 0 audio breaks**, monotonic 15.0–18.3 ms frame intervals.
 - **Frame latency vs. glass-to-glass latency:** The in-app `Frame Latency` indicator (`0 frames` or `+1 frame`) counts extra frames added by Prism Capture's own GPU/VSync pipeline. Total glass-to-glass latency also depends on your capture card's hardware delay, USB transport, and display response time, and has not been benchmarked across a fixed card matrix yet.
 - **Live-preview priority under GPU load:** Processed Instant Replay intentionally caps in-flight offscreen frames (`maxPendingProcessedFrames = 2`) so capture-pool buffers are returned quickly and live preview stays smooth; under heavy GPU load, Replay may drop an individual frame rather than stall preview.
-- **Signing:** Release builds are currently ad-hoc signed rather than notarized with an Apple Developer ID (see quarantine command below).
+- **Signing:** Release builds are currently ad-hoc signed rather than notarized with an Apple Developer ID (see quarantine command above).
 
 ## Documentation
 

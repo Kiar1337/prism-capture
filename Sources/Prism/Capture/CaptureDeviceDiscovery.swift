@@ -41,26 +41,24 @@ final class CaptureDeviceDiscovery {
 
         var newRawVideo: [String: AVCaptureDevice] = [:]
         var uncachedExternal: [(id: String, name: String)] = []
-        let mappedVideo: [VideoDeviceOption] = videoDiscovery.devices
-            .sorted { lhs, rhs in
-                let lhsExt = lhs.deviceType == .external
-                let rhsExt = rhs.deviceType == .external
-                if lhsExt != rhsExt { return lhsExt && !rhsExt }
-                return lhs.localizedName.localizedCaseInsensitiveCompare(rhs.localizedName) == .orderedAscending
-            }
-            .map { device in
+        let mappedVideo: [VideoDeviceOption] = VideoDeviceOption.sortedForLauncher(
+            videoDiscovery.devices.map { device in
                 newRawVideo[device.uniqueID] = device
-                let isExt = device.deviceType == .external
+                let isContinuity = Self.isContinuityCameraDevice(device)
+                let isVirtual = !isContinuity && (
+                    device.localizedName.localizedCaseInsensitiveContains("virtual")
+                        || device.manufacturer.localizedCaseInsensitiveContains("obs")
+                        || device.manufacturer.localizedCaseInsensitiveContains("virtual")
+                )
+                let isExt = device.deviceType == .external && !isContinuity && !isVirtual
                 let usbLink = isExt ? usbLinkCache[device.uniqueID] : nil
                 if isExt, usbLink == nil {
                     uncachedExternal.append((id: device.uniqueID, name: device.localizedName))
                 }
                 let connectionKind: VideoConnectionKind
-                if device.deviceType == .continuityCamera {
+                if isContinuity {
                     connectionKind = .continuityCamera
-                } else if device.localizedName.localizedCaseInsensitiveContains("virtual")
-                    || device.manufacturer.localizedCaseInsensitiveContains("obs")
-                    || device.manufacturer.localizedCaseInsensitiveContains("virtual") {
+                } else if isVirtual {
                     connectionKind = .virtualCamera
                 } else if usbLink != nil {
                     connectionKind = .usbCapture
@@ -79,6 +77,7 @@ final class CaptureDeviceDiscovery {
                     formats: extractFormats(device)
                 )
             }
+        )
 
         // Prune disconnected devices from the USB link cache.
         let connectedIDs = Set(newRawVideo.keys)
@@ -125,11 +124,25 @@ final class CaptureDeviceDiscovery {
         return Snapshot(videoDevices: mappedVideo, audioDevices: mappedAudio)
     }
 
+    private static func isContinuityCameraDevice(_ device: AVCaptureDevice) -> Bool {
+        if device.deviceType == .continuityCamera || device.isContinuityCamera {
+            return true
+        }
+        let lowerName = device.localizedName.lowercased()
+        let lowerModel = device.modelID.lowercased()
+        return lowerName.contains("iphone")
+            || lowerName.contains("ipad")
+            || lowerName.contains("continuity")
+            || lowerModel.contains("iphone")
+            || lowerModel.contains("ipad")
+            || lowerModel.contains("continuity")
+    }
+
     static func applyingUSBLinks(
         _ links: [String: USBLinkInfo],
         to devices: [VideoDeviceOption]
     ) -> [VideoDeviceOption] {
-        devices.map { option in
+        VideoDeviceOption.sortedForLauncher(devices.map { option in
             guard let link = links[option.id], option.usbLink != link else {
                 return option
             }
@@ -143,6 +156,6 @@ final class CaptureDeviceDiscovery {
                 usbLink: link,
                 formats: option.formats
             )
-        }
+        })
     }
 }

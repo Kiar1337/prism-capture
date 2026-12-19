@@ -1,10 +1,8 @@
-import AppKit
-import AVFoundation
 import CoreAudio
 import CoreMedia
 import CoreVideo
+import Foundation
 import Testing
-import UniformTypeIdentifiers
 @testable import Prism
 
 extension PrismTests {
@@ -678,5 +676,108 @@ extension PrismTests {
         #expect(prefs.display.effects.pictureContrast == 0.5)
         #expect(prefs.display.effects.pictureSaturation == 2.0)
         #expect(prefs.display.effects.rotationQuarterTurns == 1)
+    }
+
+    @Test("D2: hidden video sources persist ID+name, default empty on older JSON, and filter UI lists without touching engine devices")
+    @MainActor
+    func hiddenVideoSourcesPersistenceAndFiltering() throws {
+        // Older JSON without hiddenVideoSources decodes safely to empty.
+        let legacy = try JSONDecoder().decode(AppPreferences.self, from: Data("{}".utf8))
+        #expect(legacy.hiddenVideoSources.isEmpty)
+
+        var prefs = AppPreferences()
+        prefs.hiddenVideoSources = [
+            HiddenVideoSource(id: "webcam-1", name: "FaceTime HD Camera"),
+            HiddenVideoSource(id: "unplugged-2", name: "Old USB Dongle")
+        ]
+        let roundTripped = try JSONDecoder().decode(AppPreferences.self, from: try JSONEncoder().encode(prefs))
+        #expect(roundTripped.hiddenVideoSources == prefs.hiddenVideoSources)
+
+        let model = SettingsModel(preferences: roundTripped)
+        let connected = [
+            VideoDeviceOption(id: "webcam-1", localizedName: "FaceTime HD Camera", manufacturer: "Apple", isExternal: false, usbLink: nil, formats: []),
+            VideoDeviceOption(id: "elgato-1", localizedName: "Cam Link 4K", manufacturer: "Elgato", isExternal: true, usbLink: nil, formats: [])
+        ]
+        let visible = model.visibleVideoDevices(from: connected)
+        #expect(visible.map(\.id) == ["elgato-1"])
+        #expect(VideoDeviceOption.preferredDefault(from: visible)?.id == "elgato-1")
+
+        // Unhiding removes from hidden list; unplugged hidden source remains stored until explicitly shown.
+        model.setVideoSourceHidden(false, id: "webcam-1", name: "FaceTime HD Camera")
+        #expect(model.visibleVideoDevices(from: connected).map(\.id) == ["webcam-1", "elgato-1"])
+        #expect(model.hiddenVideoSources == [HiddenVideoSource(id: "unplugged-2", name: "Old USB Dongle")])
+    }
+
+    @Test("CaptureProfileStore preserves newer schemaVersion files read-only instead of downgrading to v1")
+    @MainActor
+    func profileStoreDoesNotDowngradeNewerSchemaVersion() throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("prism-schema-v2-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let fileURL = tempDir.appendingPathComponent("profiles.json")
+        let futureJSON = """
+        {
+          "schemaVersion": 2,
+          "profiles": []
+        }
+        """
+        try futureJSON.write(to: fileURL, atomically: true, encoding: .utf8)
+
+        let store = CaptureProfileStore(storageURL: fileURL)
+        var reportedMessage: String?
+        store.onPersistenceError = { reportedMessage = $0 }
+        store.save(SavedCaptureProfile(
+            name: "Should Not Overwrite",
+            deviceID: "dev",
+            deviceName: "Dev",
+            formatID: nil,
+            formatSummary: "Default",
+            audioDeviceID: nil,
+            volume: 1.0,
+            display: DisplaySettings()
+        ))
+
+        let onDisk = try String(contentsOf: fileURL, encoding: .utf8)
+        #expect(onDisk.contains("\"schemaVersion\": 2"))
+        #expect(reportedMessage != nil)
+    }
+
+    @Test("LatencyTracker computes unbiased FPS from smoothed interval and drops to 0 when frames stop")
+    func latencyTrackerJitterUnbiasedAndStaleZeroing() {
+        let tracker = LatencyTracker()
+        // Alternating 10 ms and 30 ms intervals -> true average rate is 50 fps (20 ms average interval),
+        // whereas averaging 1/dt would inflate it to 66.7 fps.
+        var t = 10.0
+        for i in 0..<80 {
+            let dt = (i % 2 == 0) ? 0.010 : 0.030
+            t += dt
+            tracker.recordFrame(
+                presentationTime: CMTime(seconds: t, preferredTimescale: 1000),
+                renderDurationSeconds: nil,
+                width: 1920,
+                height: 1080,
+                pixelFormat: kCVPixelFormatType_32BGRA,
+                hostTime: CMTime(seconds: t, preferredTimescale: 1000)
+            )
+        }
+        let liveSnap = tracker.snapshot()
+        #expect(abs(liveSnap.fps - 50.0) < 3.0, "Expected unbiased ~50 fps under jitter, got \(liveSnap.fps)")
+
+        // Two seconds later with no new frames -> FPS drops to 0.
+        let staleSnap = tracker.snapshot(nowUptimeNs: DispatchTime.now().uptimeNanoseconds + 2_000_000_000)
+        #expect(staleSnap.fps == 0)
+    }
+
+    @Test("postNotice preserves unread higher-severity notices from the same subsystem")
+    @MainActor
+    func postNoticeDoesNotEraseUnreadErrorWithInfo() {
+        let engine = CaptureEngine()
+        engine.postNotice("Disk write failed.", source: .recording, severity: .error)
+        engine.postNotice("Restarted recording.", source: .recording, severity: .info)
+
+        #expect(engine.notices.contains { $0.severity == .error && $0.message == "Disk write failed." })
+        #expect(engine.activeNotice?.severity == .error)
     }
 }

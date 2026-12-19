@@ -22,15 +22,13 @@ struct RenderUniforms {
     float2 scale;               // Aspect-ratio scaling in NDC
     float2 uvOrigin;            // Source UV crop origin (0,0 = uncropped)
     float2 uvSize;              // Source UV crop extent (1,1 = uncropped)
+    float2 chromaOffset;        // Normalized UV offset from luma pixel center to chroma sample site
     uint32_t videoWidth;        // Source pixel width
     uint32_t videoHeight;       // Source pixel height
     uint32_t targetWidth;       // Destination drawable/texture width
     uint32_t targetHeight;      // Destination drawable/texture height
-    uint32_t isFullRange;       // 0 = video range, 1 = full range
-    uint32_t deinterlaceMode;   // 0 = Off, 1 = Blend (3-tap), 2 = Bob (even-field)
+    uint32_t ycbcrRangeMode;    // 0 = 8-bit video, 1 = 8-bit full, 2 = 10-bit MSB video, 3 = 10-bit MSB full
     uint32_t ycbcrMatrixMode;   // 0 = BT.709, 1 = BT.601, 2 = BT.2020
-    uint32_t filterMode;        // 0 = Bicubic (Catmull-Rom), 1 = Smooth (Bilinear), 2 = Pixel (Nearest)
-    uint32_t compositeMode;     // 0 = Off, 1 = Mild, 2 = Strong
     uint32_t effectFlags;       // Bitmask: 1=Scanlines, 2=CRTPhosphor, 4=LCDGrid, 8=Mono, 16=Vivid, 32=CubeLUT, 64=Picture
     uint32_t transformFlags;    // Bits 0-1: quarter turns CW (0..3), Bit 2: flipH, Bit 3: flipV
     uint32_t colorPrimariesMode;// 0 = Rec.709/sRGB, 1 = Display P3, 2 = Rec.2020
@@ -104,29 +102,53 @@ vertex VertexOut vertexPassThrough(uint vertexID [[vertex_id]],
 
 // MARK: - Color Space & YCbCr Conversion
 
-inline half3 ycbcrToRGBHalf(half y, half cb, half cr, bool fullRange, uint32_t matrixMode) {
-    half yAdj = fullRange ? y : (y - half(16.0 / 255.0)) * half(255.0 / 219.0);
-    half cbAdj = fullRange ? (cb - half(0.5)) : (cb - half(128.0 / 255.0)) * half(255.0 / 224.0);
-    half crAdj = fullRange ? (cr - half(0.5)) : (cr - half(128.0 / 255.0)) * half(255.0 / 224.0);
+inline half3 ycbcrToRGBHalf(half y, half cb, half cr, uint32_t rangeMode, uint32_t matrixMode) {
+    float yf = float(y);
+    float cbf = float(cb);
+    float crf = float(cr);
+    float yAdj, cbAdj, crAdj;
 
-    half r, g, b;
+    if (rangeMode == 2u) {
+        // 10-bit MSB-aligned video range (CoreVideo x420 / x422 in r16Unorm/rg16Unorm):
+        // Y: [64<<6 .. 940<<6] = [4096 .. 60160] (span 56064); CbCr: [64<<6 .. 960<<6], zero = 512<<6 = 32768 (span 57344)
+        yAdj = (yf - (4096.0 / 65535.0)) * (65535.0 / 56064.0);
+        cbAdj = (cbf - (32768.0 / 65535.0)) * (65535.0 / 57344.0);
+        crAdj = (crf - (32768.0 / 65535.0)) * (65535.0 / 57344.0);
+    } else if (rangeMode == 3u) {
+        // 10-bit MSB-aligned full range (CoreVideo xf20 / xf22): [0 .. 1023<<6] = [0 .. 65472], zero = 32768
+        yAdj = yf * (65535.0 / 65472.0);
+        cbAdj = (cbf - (32768.0 / 65535.0)) * (65535.0 / 65472.0);
+        crAdj = (crf - (32768.0 / 65535.0)) * (65535.0 / 65472.0);
+    } else if (rangeMode == 1u) {
+        // 8-bit full range (420f)
+        yAdj = yf;
+        cbAdj = cbf - 0.5;
+        crAdj = crf - 0.5;
+    } else {
+        // 8-bit video range (420v / 2vuy / yuvs): Y [16..235], CbCr [16..240]
+        yAdj = (yf - (16.0 / 255.0)) * (255.0 / 219.0);
+        cbAdj = (cbf - (128.0 / 255.0)) * (255.0 / 224.0);
+        crAdj = (crf - (128.0 / 255.0)) * (255.0 / 224.0);
+    }
+
+    float r, g, b;
     if (matrixMode == 1u) {
         // BT.601 (SD / NTSC / PAL)
-        r = yAdj + half(1.402) * crAdj;
-        g = yAdj - half(0.344136) * cbAdj - half(0.714136) * crAdj;
-        b = yAdj + half(1.772) * cbAdj;
+        r = yAdj + 1.402 * crAdj;
+        g = yAdj - 0.344136 * cbAdj - 0.714136 * crAdj;
+        b = yAdj + 1.772 * cbAdj;
     } else if (matrixMode == 2u) {
         // BT.2020 (UHD / HDR10 / HLG)
-        r = yAdj + half(1.4746) * crAdj;
-        g = yAdj - half(0.164553) * cbAdj - half(0.571353) * crAdj;
-        b = yAdj + half(1.8814) * cbAdj;
+        r = yAdj + 1.4746 * crAdj;
+        g = yAdj - 0.164553 * cbAdj - 0.571353 * crAdj;
+        b = yAdj + 1.8814 * cbAdj;
     } else {
         // BT.709 (HD)
-        r = yAdj + half(1.5748) * crAdj;
-        g = yAdj - half(0.187324) * cbAdj - half(0.468124) * crAdj;
-        b = yAdj + half(1.8556) * cbAdj;
+        r = yAdj + 1.5748 * crAdj;
+        g = yAdj - 0.187324 * cbAdj - 0.468124 * crAdj;
+        b = yAdj + 1.8556 * cbAdj;
     }
-    return clamp(half3(r, g, b), half(0.0), half(1.0));
+    return half3(clamp(float3(r, g, b), 0.0, 1.0));
 }
 
 inline half3 srgbToLinearHalf(half3 c) {
@@ -169,7 +191,7 @@ inline float3 pqToLinearEDR(float3 pq) {
     return linearNits01 * (10000.0 / 203.0);
 }
 
-inline float3 hlgToLinearEDR(float3 hlg, float headroom) {
+inline float3 hlgToLinearEDR(float3 hlg) {
     const float a = 0.17883277;
     const float b = 0.28466892;
     const float c = 0.55991073;
@@ -180,7 +202,9 @@ inline float3 hlgToLinearEDR(float3 hlg, float headroom) {
     float3 scene = select(high, low, e <= 0.5);
     float ys = dot(scene, float3(0.2627, 0.6780, 0.0593));
     float ootf = pow(max(ys, 1e-6), 0.2);
-    return scene * ootf * max(headroom, 1.0);
+    // ITU-R BT.2100 1000-nit reference HLG (gamma = 1.2) normalized to 203-nit EDR white:
+    // HLG nominal white (E' = 0.75) maps to 1.000 EDR (203 nits), matching pqToLinearEDR.
+    return scene * ootf * (1000.0 / 203.0);
 }
 
 inline float3 convertGamut(float3 linearRGB, uint32_t srcPrimaries, uint32_t dstTarget) {
@@ -228,17 +252,22 @@ inline half3 finalizeColorSpaceHalf(half3 signalRGB, constant RenderUniforms &u)
     if (u.transferMode == 1u) {
         linearRGB = pqToLinearEDR(sig);
     } else if (u.transferMode == 2u) {
-        linearRGB = hlgToLinearEDR(sig, headroom);
+        linearRGB = hlgToLinearEDR(sig);
     } else {
         linearRGB = srgbToLinear(clamp(sig, 0.0, 1.0));
     }
 
     linearRGB = max(convertGamut(linearRGB, u.colorPrimariesMode, u.outputMode), 0.0);
 
-    if (u.transferMode != 0u) {
+    // Smooth C1-continuous Reinhard shoulder for display/snapshot targets (modes 0-2).
+    // PQ recordings (mode 3) preserve full ST.2084 HDR headroom up to 10,000 nits unclipped.
+    if (u.transferMode != 0u && u.outputMode != 3u) {
         float peak = max3(linearRGB.r, linearRGB.g, linearRGB.b);
-        if (peak > headroom) {
-            float compressed = headroom * (peak / (peak + headroom * 0.35));
+        float knee = headroom * 0.8;
+        if (peak > knee) {
+            float span = max(headroom - knee, 1e-4);
+            float excess = peak - knee;
+            float compressed = knee + span * (excess / (excess + span));
             linearRGB *= (compressed / max(peak, 1e-6));
         }
     }
@@ -291,7 +320,8 @@ inline half3 decodePacked422Pixel(texture2d<half, access::sample> packedTex,
                                   int maxY,
                                   float invW,
                                   float invH,
-                                  bool fullRange,
+                                  float2 chromaOffset,
+                                  uint32_t rangeMode,
                                   uint32_t matrixMode,
                                   bool isUYVY) {
     half4 t = packedTex.read(uint2(uint(sx) >> 1, uint(sy)));
@@ -299,7 +329,7 @@ inline half3 decodePacked422Pixel(texture2d<half, access::sample> packedTex,
                        : (((sx & 1) != 0) ? t.b : t.r);
 
     constexpr sampler linearS(mag_filter::linear, min_filter::linear, address::clamp_to_edge);
-    float2 chromaCoord = float2((float(sx) + 1.0) * invW, (float(sy) + 0.5) * invH);
+    float2 chromaCoord = float2((float(sx) + 0.5) * invW, (float(sy) + 0.5) * invH) + chromaOffset;
     half4 chroma = packedTex.sample(linearS, chromaCoord);
 
     if (FC_COMPOSITE_MODE > 0u) {
@@ -334,8 +364,8 @@ inline half3 decodePacked422Pixel(texture2d<half, access::sample> packedTex,
         }
     }
 
-    return isUYVY ? ycbcrToRGBHalf(yVal, chroma.r, chroma.b, fullRange, matrixMode)
-                  : ycbcrToRGBHalf(yVal, chroma.g, chroma.a, fullRange, matrixMode);
+    return isUYVY ? ycbcrToRGBHalf(yVal, chroma.r, chroma.b, rangeMode, matrixMode)
+                  : ycbcrToRGBHalf(yVal, chroma.g, chroma.a, rangeMode, matrixMode);
 }
 
 inline half3 decodeNV12Pixel(texture2d<half, access::sample> yTex,
@@ -346,11 +376,12 @@ inline half3 decodeNV12Pixel(texture2d<half, access::sample> yTex,
                              int maxY,
                              float invW,
                              float invH,
-                             bool fullRange,
+                             float2 chromaOffset,
+                             uint32_t rangeMode,
                              uint32_t matrixMode) {
     half yVal = yTex.read(uint2(uint(sx), uint(sy))).r;
     constexpr sampler linearS(mag_filter::linear, min_filter::linear, address::clamp_to_edge);
-    float2 coord = float2((float(sx) + 0.5) * invW, (float(sy) + 0.5) * invH);
+    float2 coord = float2((float(sx) + 0.5) * invW, (float(sy) + 0.5) * invH) + chromaOffset;
     half2 uv;
 
     if (FC_COMPOSITE_MODE > 0u) {
@@ -427,7 +458,7 @@ inline half3 decodeNV12Pixel(texture2d<half, access::sample> yTex,
         uv = uvTex.sample(linearS, coord).rg;
     }
 
-    return ycbcrToRGBHalf(yVal, uv.x, uv.y, fullRange, matrixMode);
+    return ycbcrToRGBHalf(yVal, uv.x, uv.y, rangeMode, matrixMode);
 }
 
 inline half3 decodeBGRAPixel(texture2d<half, access::sample> tex,
@@ -475,19 +506,19 @@ fragment half4 fragmentUnpackYUY2(VertexOut in [[stage_in]],
     float invH = 1.0 / max(float(u.videoHeight), 1.0);
     int sx = clamp(int(floor(in.texCoord.x * float(u.videoWidth))), 0, maxX);
     int sy = clamp(int(floor(in.texCoord.y * float(u.videoHeight))), 0, maxY);
-    bool full = u.isFullRange != 0u;
+    uint32_t rangeMode = u.ycbcrRangeMode;
     uint32_t matrix = u.ycbcrMatrixMode;
 
     if (FC_DEINTERLACE_MODE == 2u) {
         int evenY = min((sy & ~1), maxY);
-        return half4(decodePacked422Pixel(packedTex, sx, evenY, maxX, maxY, invW, invH, full, matrix, false), half(1.0));
+        return half4(decodePacked422Pixel(packedTex, sx, evenY, maxX, maxY, invW, invH, u.chromaOffset, rangeMode, matrix, false), half(1.0));
     } else if (FC_DEINTERLACE_MODE == 1u) {
-        half3 c0 = decodePacked422Pixel(packedTex, sx, max(sy - 1, 0), maxX, maxY, invW, invH, full, matrix, false);
-        half3 c1 = decodePacked422Pixel(packedTex, sx, sy, maxX, maxY, invW, invH, full, matrix, false);
-        half3 c2 = decodePacked422Pixel(packedTex, sx, min(sy + 1, maxY), maxX, maxY, invW, invH, full, matrix, false);
+        half3 c0 = decodePacked422Pixel(packedTex, sx, max(sy - 1, 0), maxX, maxY, invW, invH, u.chromaOffset, rangeMode, matrix, false);
+        half3 c1 = decodePacked422Pixel(packedTex, sx, sy, maxX, maxY, invW, invH, u.chromaOffset, rangeMode, matrix, false);
+        half3 c2 = decodePacked422Pixel(packedTex, sx, min(sy + 1, maxY), maxX, maxY, invW, invH, u.chromaOffset, rangeMode, matrix, false);
         return half4(half(0.25) * c0 + half(0.5) * c1 + half(0.25) * c2, half(1.0));
     }
-    return half4(decodePacked422Pixel(packedTex, sx, sy, maxX, maxY, invW, invH, full, matrix, false), half(1.0));
+    return half4(decodePacked422Pixel(packedTex, sx, sy, maxX, maxY, invW, invH, u.chromaOffset, rangeMode, matrix, false), half(1.0));
 }
 
 fragment half4 fragmentUnpackUYVY(VertexOut in [[stage_in]],
@@ -499,19 +530,19 @@ fragment half4 fragmentUnpackUYVY(VertexOut in [[stage_in]],
     float invH = 1.0 / max(float(u.videoHeight), 1.0);
     int sx = clamp(int(floor(in.texCoord.x * float(u.videoWidth))), 0, maxX);
     int sy = clamp(int(floor(in.texCoord.y * float(u.videoHeight))), 0, maxY);
-    bool full = u.isFullRange != 0u;
+    uint32_t rangeMode = u.ycbcrRangeMode;
     uint32_t matrix = u.ycbcrMatrixMode;
 
     if (FC_DEINTERLACE_MODE == 2u) {
         int evenY = min((sy & ~1), maxY);
-        return half4(decodePacked422Pixel(packedTex, sx, evenY, maxX, maxY, invW, invH, full, matrix, true), half(1.0));
+        return half4(decodePacked422Pixel(packedTex, sx, evenY, maxX, maxY, invW, invH, u.chromaOffset, rangeMode, matrix, true), half(1.0));
     } else if (FC_DEINTERLACE_MODE == 1u) {
-        half3 c0 = decodePacked422Pixel(packedTex, sx, max(sy - 1, 0), maxX, maxY, invW, invH, full, matrix, true);
-        half3 c1 = decodePacked422Pixel(packedTex, sx, sy, maxX, maxY, invW, invH, full, matrix, true);
-        half3 c2 = decodePacked422Pixel(packedTex, sx, min(sy + 1, maxY), maxX, maxY, invW, invH, full, matrix, true);
+        half3 c0 = decodePacked422Pixel(packedTex, sx, max(sy - 1, 0), maxX, maxY, invW, invH, u.chromaOffset, rangeMode, matrix, true);
+        half3 c1 = decodePacked422Pixel(packedTex, sx, sy, maxX, maxY, invW, invH, u.chromaOffset, rangeMode, matrix, true);
+        half3 c2 = decodePacked422Pixel(packedTex, sx, min(sy + 1, maxY), maxX, maxY, invW, invH, u.chromaOffset, rangeMode, matrix, true);
         return half4(half(0.25) * c0 + half(0.5) * c1 + half(0.25) * c2, half(1.0));
     }
-    return half4(decodePacked422Pixel(packedTex, sx, sy, maxX, maxY, invW, invH, full, matrix, true), half(1.0));
+    return half4(decodePacked422Pixel(packedTex, sx, sy, maxX, maxY, invW, invH, u.chromaOffset, rangeMode, matrix, true), half(1.0));
 }
 
 fragment half4 fragmentUnpackNV12(VertexOut in [[stage_in]],
@@ -524,19 +555,19 @@ fragment half4 fragmentUnpackNV12(VertexOut in [[stage_in]],
     float invH = 1.0 / max(float(u.videoHeight), 1.0);
     int sx = clamp(int(floor(in.texCoord.x * float(u.videoWidth))), 0, maxX);
     int sy = clamp(int(floor(in.texCoord.y * float(u.videoHeight))), 0, maxY);
-    bool full = u.isFullRange != 0u;
+    uint32_t rangeMode = u.ycbcrRangeMode;
     uint32_t matrix = u.ycbcrMatrixMode;
 
     if (FC_DEINTERLACE_MODE == 2u) {
         int evenY = min((sy & ~1), maxY);
-        return half4(decodeNV12Pixel(yTex, uvTex, sx, evenY, maxX, maxY, invW, invH, full, matrix), half(1.0));
+        return half4(decodeNV12Pixel(yTex, uvTex, sx, evenY, maxX, maxY, invW, invH, u.chromaOffset, rangeMode, matrix), half(1.0));
     } else if (FC_DEINTERLACE_MODE == 1u) {
-        half3 c0 = decodeNV12Pixel(yTex, uvTex, sx, max(sy - 1, 0), maxX, maxY, invW, invH, full, matrix);
-        half3 c1 = decodeNV12Pixel(yTex, uvTex, sx, sy, maxX, maxY, invW, invH, full, matrix);
-        half3 c2 = decodeNV12Pixel(yTex, uvTex, sx, min(sy + 1, maxY), maxX, maxY, invW, invH, full, matrix);
+        half3 c0 = decodeNV12Pixel(yTex, uvTex, sx, max(sy - 1, 0), maxX, maxY, invW, invH, u.chromaOffset, rangeMode, matrix);
+        half3 c1 = decodeNV12Pixel(yTex, uvTex, sx, sy, maxX, maxY, invW, invH, u.chromaOffset, rangeMode, matrix);
+        half3 c2 = decodeNV12Pixel(yTex, uvTex, sx, min(sy + 1, maxY), maxX, maxY, invW, invH, u.chromaOffset, rangeMode, matrix);
         return half4(half(0.25) * c0 + half(0.5) * c1 + half(0.25) * c2, half(1.0));
     }
-    return half4(decodeNV12Pixel(yTex, uvTex, sx, sy, maxX, maxY, invW, invH, full, matrix), half(1.0));
+    return half4(decodeNV12Pixel(yTex, uvTex, sx, sy, maxX, maxY, invW, invH, u.chromaOffset, rangeMode, matrix), half(1.0));
 }
 
 fragment half4 fragmentUnpackBGRA(VertexOut in [[stage_in]],
@@ -754,16 +785,23 @@ inline half3 applyEffectsHalf(half3 color,
         outColor = mix(outColor, luma * tintColor, half(clamp(uniforms.monochromeIntensity, 0.0, 1.0)));
     }
 
-    // 4. Handheld LCD Grid
+    // 4. Handheld LCD Grid (computed in source coordinates so rotation and cropping stay pixel-locked)
     if ((flags & 4u) != 0u && uniforms.lcdGridIntensity > 0.001) {
-        float tWidth = float(max(uniforms.targetWidth, 2u));
-        float tHeight = float(max(uniforms.targetHeight, 2u));
-        half gx = half((float(uniforms.videoWidth) * 2.0 <= tWidth)
+        bool swapsAxes = FC_HAS_TRANSFORM && ((uniforms.transformFlags & 1u) != 0u);
+        float quadW = max(float(max(uniforms.targetWidth, 2u)) * uniforms.scale.x, 2.0);
+        float quadH = max(float(max(uniforms.targetHeight, 2u)) * uniforms.scale.y, 2.0);
+        float outAlongSrcX = swapsAxes ? quadH : quadW;
+        float outAlongSrcY = swapsAxes ? quadW : quadH;
+        float visSrcW = max(float(uniforms.videoWidth) * uniforms.uvSize.x, 1.0);
+        float visSrcH = max(float(uniforms.videoHeight) * uniforms.uvSize.y, 1.0);
+        float normSrcX = (texCoord.x - uniforms.uvOrigin.x) / max(uniforms.uvSize.x, 1e-4);
+        float normSrcY = (texCoord.y - uniforms.uvOrigin.y) / max(uniforms.uvSize.y, 1e-4);
+        half gx = half((visSrcW * 2.0 <= outAlongSrcX)
             ? (0.5 + 0.5 * sin(texCoord.x * float(uniforms.videoWidth) * 6.2831853))
-            : (0.5 + 0.5 * sin(texCoord.x * tWidth * 3.14159265)));
-        half gy = half((float(uniforms.videoHeight) * 2.0 <= tHeight)
+            : (0.5 + 0.5 * sin(normSrcX * outAlongSrcX * 3.14159265)));
+        half gy = half((visSrcH * 2.0 <= outAlongSrcY)
             ? (0.5 + 0.5 * sin(texCoord.y * float(uniforms.videoHeight) * 6.2831853))
-            : (0.5 + 0.5 * sin(texCoord.y * tHeight * 3.14159265)));
+            : (0.5 + 0.5 * sin(normSrcY * outAlongSrcY * 3.14159265)));
         half grid = mix(half(1.0), half(0.65) + half(0.35) * min(gx, gy), half(clamp(uniforms.lcdGridIntensity, 0.0, 1.0)));
         outColor = clamp(outColor * grid, half(0.0), half(1.0));
     }
@@ -810,7 +848,8 @@ fragment half4 fragmentCRTHalation(VertexOut in [[stage_in]],
 // SFU-optimized for Apple Silicon: merged EOTF pow, rational highlight shoulder, ALU slot/grain.
 inline half3 applyCRTOpticsHalf(half3 displayRGB,
                                 half3 precomputedHaloEnergy,
-                                float2 texCoord,
+                                float2 outputUV,
+                                float2 sourceUV,
                                 constant RenderUniforms &u) {
     if (!FC_CRT_SCANLINES && !FC_CRT_PHOSPHOR) {
         return displayRGB;
@@ -824,18 +863,19 @@ inline half3 applyCRTOpticsHalf(half3 displayRGB,
     half sInt = FC_CRT_SCANLINES ? half(clamp(u.scanlineIntensity, 0.0, 1.0)) : half(0.0);
     half sWeight = FC_CRT_SCANLINES ? half(clamp(u.scanlineWeight, 0.0, 1.0)) : half(0.0);
     half crtStrength = max(sInt, pInt);
-    half eotfGamma = half(1.0) + half(0.10) * crtStrength;
+    float eotfGammaF = 1.0 + 0.10 * float(crtStrength);
+    half eotfGamma = half(eotfGammaF);
 
-    // Merge sRGB->linear (gamma 2.4) and CRT EOTF (1.0 + 0.10*crtStrength) into one pow() per channel,
-    // saving 3 full SFU pow() ops per Retina pixel while preserving shadow richness.
+    // Merge sRGB->linear (gamma 2.4) and CRT EOTF (1.0 + 0.10*crtStrength) continuously across
+    // the sRGB threshold so dark shades below 0.04045 stay strictly monotonic (T6).
     half3 linearCol;
     if (isLinearHDR) {
         linearCol = pow(max(displayRGB, half(0.0)), half3(eotfGamma));
     } else {
-        half3 c = clamp(displayRGB, half(0.0), half(1.0));
-        half3 low = (c * half(1.0 / 12.92));
-        half3 high = pow((c + half(0.055)) * half(1.0 / 1.055), half3(half(2.4) * eotfGamma));
-        linearCol = select(high, low * low * half(0.08) + low, c <= half(0.04045));
+        float3 c = clamp(float3(displayRGB), 0.0, 1.0);
+        float3 low = pow(c * (1.0 / 12.92), float3(eotfGammaF));
+        float3 high = pow((c + 0.055) * (1.0 / 1.055), float3(2.4 * eotfGammaF));
+        linearCol = half3(select(high, low, c <= 0.04045));
     }
 
     if (!FC_HAS_EFFECTS || (flags & 8u) == 0u || u.monochromeIntensity < 0.05) {
@@ -849,18 +889,27 @@ inline half3 applyCRTOpticsHalf(half3 displayRGB,
         glassFaceplateScatter = precomputedHaloEnergy * half(0.16);
     }
 
-    float tHeight = float(max(u.targetHeight, 2u));
+    // Compute scanline and phosphor grille geometry in source coordinates so 90°/270° TATE
+    // rotation and anamorphic/overscan cropping stay aligned with the source's scanlines (T16).
+    bool swapsAxes = FC_HAS_TRANSFORM && ((u.transformFlags & 1u) != 0u);
+    float quadW = max(float(max(u.targetWidth, 12u)) * u.scale.x, 2.0);
+    float quadH = max(float(max(u.targetHeight, 2u)) * u.scale.y, 2.0);
+    float outAlongSrcX = swapsAxes ? quadH : quadW;
+    float outAlongSrcY = swapsAxes ? quadW : quadH;
+    float visSrcW = max(float(u.videoWidth) * u.uvSize.x, 1.0);
+    float visSrcH = max(float(u.videoHeight) * u.uvSize.y, 1.0);
+
     float scanLines;
-    if (u.videoHeight <= 480u && tHeight >= float(u.videoHeight) * 2.0) {
+    if (visSrcH <= 480.0 && outAlongSrcY >= visSrcH * 2.0) {
         scanLines = float(u.videoHeight);
-    } else if (u.videoHeight <= 480u) {
-        scanLines = tHeight * 0.5;
+    } else if (visSrcH <= 480.0) {
+        scanLines = (outAlongSrcY * 0.5) / max(u.uvSize.y, 1e-4);
     } else {
-        scanLines = clamp(round(tHeight / 4.0), 224.0, 360.0);
+        scanLines = clamp(round(outAlongSrcY / 4.0), 224.0, 360.0) / max(u.uvSize.y, 1e-4);
     }
 
     if (FC_CRT_SCANLINES && sInt > half(0.001)) {
-        half distFromCenter = half(fract(texCoord.y * scanLines + 0.25) - 0.5);
+        half distFromCenter = half(fract(sourceUV.y * scanLines + 0.25) - 0.5);
         half sigmaDark = mix(half(0.28), half(0.16), sWeight);
         half sigmaBright = mix(half(0.56), half(0.42), sWeight);
         half3 chEnergy = sqrt(clamp(linearCol, half(0.0), half(1.0)));
@@ -871,17 +920,17 @@ inline half3 applyCRTOpticsHalf(half3 displayRGB,
     }
 
     if (FC_CRT_PHOSPHOR && pInt > half(0.001)) {
-        float tWidth = float(max(u.targetWidth, 12u));
-        float grilleCycles = min(float(u.videoWidth) * 0.5, max(round(tWidth / 5.5), 4.0));
-        half px = half(fract(texCoord.x * grilleCycles) * 3.0);
+        float visibleGrilleCycles = min(visSrcW * 0.5, max(round(outAlongSrcX / 5.5), 4.0));
+        float grilleCycles = visibleGrilleCycles / max(u.uvSize.x, 1e-4);
+        half px = half(fract(sourceUV.x * grilleCycles) * 3.0);
         half3 centers = half3(0.5, 1.5, 2.5);
         half3 delta = abs(half3(px) - centers);
         half3 wrapped = min(delta, half(3.0) - delta);
         half3 triad = exp(-wrapped * wrapped * half(2.1));
 
         // Branchless ALU slot-mask bridge (replaces fmod + sin SFU ops)
-        float colHalf = fract(floor(texCoord.x * grilleCycles) * 0.5);
-        half slotWave = half(abs(fract(texCoord.y * scanLines + colHalf) * 2.0 - 1.0));
+        float colHalf = fract(floor(sourceUV.x * grilleCycles) * 0.5);
+        half slotWave = half(abs(fract(sourceUV.y * scanLines + colHalf) * 2.0 - 1.0));
         half slotBridge = half(0.89) + half(0.11) * (half(1.0) - slotWave * slotWave);
 
         half3 maskGain = (half(0.30) + half(1.18) * triad) * slotBridge;
@@ -890,9 +939,9 @@ inline half3 applyCRTOpticsHalf(half3 displayRGB,
 
     if (u.timeSeconds > 0.0001) {
         // Pure ALU raster hum + micro-scintillation (zero sin() SFU stalls at 4.5K/5K)
-        half humWave = half(fract(texCoord.y - u.timeSeconds * 0.716) * 2.0 - 1.0);
+        half humWave = half(fract(sourceUV.y - u.timeSeconds * 0.716) * 2.0 - 1.0);
         half hum = half(1.0) + half(0.014) * crtStrength * (half(1.0) - half(2.0) * humWave * humWave);
-        uint2 pxCoord = uint2(floor(texCoord * float2(float(max(u.targetWidth, 1u)), float(max(u.targetHeight, 1u)))));
+        uint2 pxCoord = uint2(floor(outputUV * float2(float(max(u.targetWidth, 1u)), float(max(u.targetHeight, 1u)))));
         uint h = (pxCoord.x * 1664525u) ^ (pxCoord.y * 1013904223u) ^ (uint(u.timeSeconds * 60.0) * 2654435761u);
         h ^= h >> 16;
         h *= 2246822519u;
@@ -904,7 +953,7 @@ inline half3 applyCRTOpticsHalf(half3 displayRGB,
 
     linearCol += glassFaceplateScatter;
 
-    half2 vUV = half2((texCoord - 0.5) * 2.0);
+    half2 vUV = half2((outputUV - 0.5) * 2.0);
     half vignette = max(half(0.85), half(1.0) - half(0.05) * crtStrength * dot(vUV, vUV));
     linearCol *= vignette;
 
@@ -953,8 +1002,8 @@ fragment half4 fragmentDisplayRGB(VertexOut in [[stage_in]],
         halationEnergy = halationTex.sample(linearS, sampleUV).rgb;
     }
 
-    half3 base = finalizeColorSpaceHalf(applyEffectsHalf(rgb, in.texCoord, uniforms, lutTex), uniforms);
-    return half4(encodeOutputHalf(applyCRTOpticsHalf(base, halationEnergy, in.texCoord, uniforms), uniforms), half(1.0));
+    half3 base = finalizeColorSpaceHalf(applyEffectsHalf(rgb, sampleUV, uniforms, lutTex), uniforms);
+    return half4(encodeOutputHalf(applyCRTOpticsHalf(base, halationEnergy, in.texCoord, sampleUV, uniforms), uniforms), half(1.0));
 }
 
 // MARK: - Stage B (direct YUV): bi-planar Y/CbCr sampled without a Stage A RGB prepass
@@ -1016,14 +1065,14 @@ fragment half4 fragmentDisplayNV12(VertexOut in [[stage_in]],
     half yVal;
     half2 cbcr;
     if (FC_FILTER_MODE == 2u) {
-        // Pixel: nearest luma texel, chroma sampled at that texel's centre (matches decodeNV12Pixel).
+        // Pixel: nearest luma texel, chroma sampled at that texel's chroma site (matches decodeNV12Pixel).
         float w = max(float(uniforms.videoWidth), 1.0);
         float h = max(float(uniforms.videoHeight), 1.0);
         float2 texel = clamp(floor(sampleUV * float2(w, h)), float2(0.0), float2(w - 1.0, h - 1.0));
         float2 centre = (texel + 0.5) / float2(w, h);
         constexpr sampler nearestS(mag_filter::nearest, min_filter::nearest, address::clamp_to_edge);
         yVal = yTex.sample(nearestS, centre).r;
-        cbcr = uvTex.sample(linearS, centre).rg;
+        cbcr = uvTex.sample(linearS, centre + uniforms.chromaOffset).rg;
     } else if (FC_FILTER_MODE == 1u) {
         float2 halfTexel = float2(0.5 / max(float(uniforms.videoWidth), 1.0),
                                   0.5 / max(float(uniforms.videoHeight), 1.0));
@@ -1031,11 +1080,15 @@ fragment half4 fragmentDisplayNV12(VertexOut in [[stage_in]],
         float2 uvMax = max(uvMin, uniforms.uvOrigin + uniforms.uvSize - halfTexel);
         float2 clampedUV = clamp(sampleUV, uvMin, uvMax);
         yVal = yTex.sample(linearS, clampedUV).r;
-        cbcr = uvTex.sample(linearS, clampedUV).rg;
+        float2 chromaHalfTexel = float2(0.5 / max(float(uvTex.get_width()), 1.0),
+                                        0.5 / max(float(uvTex.get_height()), 1.0));
+        float2 chromaMin = uniforms.uvOrigin + chromaHalfTexel;
+        float2 chromaMax = max(chromaMin, uniforms.uvOrigin + uniforms.uvSize - chromaHalfTexel);
+        cbcr = uvTex.sample(linearS, clamp(sampleUV + uniforms.chromaOffset, chromaMin, chromaMax)).rg;
     } else {
         yVal = sampleLumaBicubicHalf(yTex, sampleUV, uniforms.videoWidth, uniforms.videoHeight,
                                      uniforms.uvOrigin, uniforms.uvSize);
-        cbcr = sampleChromaBicubicHalf(uvTex, sampleUV, uniforms.uvOrigin, uniforms.uvSize);
+        cbcr = sampleChromaBicubicHalf(uvTex, sampleUV + uniforms.chromaOffset, uniforms.uvOrigin, uniforms.uvSize);
     }
     if (FC_HAS_SHARPNESS && uniforms.sharpness > 0.001) {
         float2 invLuma = float2(1.0 / max(float(uniforms.videoWidth), 1.0),
@@ -1049,15 +1102,15 @@ fragment half4 fragmentDisplayNV12(VertexOut in [[stage_in]],
         half yE = yTex.sample(linearS, clamp(sampleUV + float2( invLuma.x, 0.0), lumaMin, lumaMax)).r;
         yVal = applyContrastAdaptiveSharpenLumaHalf(yVal, yN, yS, yW, yE, half(clamp(uniforms.sharpness, 0.0, 1.0)));
     }
-    half3 rgb = ycbcrToRGBHalf(yVal, cbcr.x, cbcr.y, uniforms.isFullRange != 0u, uniforms.ycbcrMatrixMode);
+    half3 rgb = ycbcrToRGBHalf(yVal, cbcr.x, cbcr.y, uniforms.ycbcrRangeMode, uniforms.ycbcrMatrixMode);
 
     half3 halationEnergy = half3(0.0);
     if (FC_CRT_PHOSPHOR && uniforms.phosphorGlow > 0.001) {
         halationEnergy = halationTex.sample(linearS, sampleUV).rgb;
     }
 
-    half3 base = finalizeColorSpaceHalf(applyEffectsHalf(rgb, in.texCoord, uniforms, lutTex), uniforms);
-    return half4(encodeOutputHalf(applyCRTOpticsHalf(base, halationEnergy, in.texCoord, uniforms), uniforms), half(1.0));
+    half3 base = finalizeColorSpaceHalf(applyEffectsHalf(rgb, sampleUV, uniforms, lutTex), uniforms);
+    return half4(encodeOutputHalf(applyCRTOpticsHalf(base, halationEnergy, in.texCoord, sampleUV, uniforms), uniforms), half(1.0));
 }
 
 // MARK: - Stage C: Temporal LCD Ghosting Blend

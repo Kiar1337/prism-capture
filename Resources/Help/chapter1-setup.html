@@ -39,16 +39,18 @@
         <li>You can update permissions at any time under <em>System Settings &rarr; Privacy &amp; Security &rarr; Camera / Microphone</em>.</li>
     </ul>
 
-    <h2>Choosing a Source &amp; Capture Format</h2>
+    <h2>Choosing a Source, Live Preview &amp; Capture Format</h2>
     <ol>
-        <li>Open the <strong>Sources</strong> tab on the Home screen and select your capture card.</li>
-        <li>Leave <strong>Format</strong> on <em>Best available</em> to automatically select the lowest-latency 60 fps+ mode within your USB link budget, or click the Format pill to browse by capture goal (<em>All</em>, <em>Lowest Latency</em>, <em>Best Quality</em>, or <em>Low Bandwidth</em>).</li>
-        <li>Click <strong>Launch Capture</strong> to start the live zero-copy Metal feed.</li>
+        <li>Open the <strong>Sources</strong> tab on the Home screen and select your capture card. Prism ranks wired USB capture cards first, built-in cameras next, virtual cameras after that, and wireless Continuity Camera iPhones last.</li>
+        <li>Home never turns on a camera or capture card on its own. Single-click the preview area on the right to start a muted live preview, or click the eye icon in the top-right corner to stop it. Selecting another source or launching capture stops the preview, and hiding or covering the window pauses any active preview automatically until the window returns.</li>
+        <li>Leave <strong>Format</strong> on <em>Auto</em> to automatically select the lowest-latency 60 fps+ mode within your USB link budget, or click the Format pill to browse by capture goal (<em>All</em>, <em>Lowest Latency</em>, <em>Best Quality</em>, or <em>Low Bandwidth</em>).</li>
+        <li>Click <strong>Launch Capture</strong> (or double-click the preview) to start the live zero-copy Metal feed.</li>
     </ol>
 
     <h2>Switching Feeds Live &amp; Window Gestures</h2>
     <ul>
         <li><strong>Live Switching:</strong> Use the source and format pills on the left side of the floating control bar to switch cards or change resolution, frame rate, and pixel format on the fly.</li>
+        <li><strong>Brief Disconnects:</strong> If a wired capture device unplugs unexpectedly, Prism returns to Home with a notice and automatically resumes capture if the same device reconnects within 10 seconds (excluding wireless Continuity Camera). Dismissing the notice, starting a Home preview, or waiting past 10 seconds keeps you on Home.</li>
         <li><strong>Return Home:</strong> Click the Home button or press <kbd>&#8997;&#8984;E</kbd> to stop capture and return to the launcher.</li>
         <li><strong>Window &amp; Full Screen:</strong> Drag anywhere on the video to reposition the window, double-click (or press <kbd>&#8963;&#8984;F</kbd>) to enter Full Screen, and press <kbd>Esc</kbd> to exit. When your pointer is idle, the floating bar, traffic lights, and cursor fade away automatically.</li>
     </ul>

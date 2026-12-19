@@ -198,9 +198,10 @@ public final class CaptureProfileStore {
     private static let storageKey = "prism.savedCaptureProfiles"
     private let defaults: UserDefaults?
     private let storageURL: URL?
-    /// Set when the presets file exists but couldn't be read or moved aside; saving then never
-    /// overwrites it, so a temporary read failure can't wipe the user's presets.
+    /// Set when the presets file exists but couldn't be read/moved aside, or was written by a newer
+    /// schema version; saving then never overwrites or downgrades it.
     private var storageWriteBlocked = false
+    private var blockedByNewerSchemaVersion: Int?
     @ObservationIgnored public var onPersistenceError: ((String) -> Void)?
     @ObservationIgnored private var hasReportedWriteBlocked = false
 
@@ -407,6 +408,13 @@ public final class CaptureProfileStore {
             entries = array
         } else if let dict = jsonObject as? [String: Any],
                   let array = dict["profiles"] as? [Any] {
+            if let version = dict["schemaVersion"] as? Int, version > Self.currentSchemaVersion {
+                storageWriteBlocked = true
+                blockedByNewerSchemaVersion = version
+                PrismLog.persistence.warning(
+                    "Capture profiles file uses newer schemaVersion \(version) (supported: \(Self.currentSchemaVersion)); loading read-only to avoid downgrading"
+                )
+            }
             entries = array
         } else {
             // Not valid JSON or unexpected root type: back up the raw bytes before starting empty.
@@ -439,7 +447,11 @@ public final class CaptureProfileStore {
             if storageWriteBlocked {
                 if !hasReportedWriteBlocked {
                     hasReportedWriteBlocked = true
-                    onPersistenceError?("Presets file could not be read or backed up safely; changes will not overwrite it right now.")
+                    if let newerVersion = blockedByNewerSchemaVersion {
+                        onPersistenceError?("Capture presets were saved by a newer version of Prism Capture (schema v\(newerVersion)); changes will not overwrite them.")
+                    } else {
+                        onPersistenceError?("Presets file could not be read or backed up safely; changes will not overwrite it right now.")
+                    }
                 }
                 return
             }

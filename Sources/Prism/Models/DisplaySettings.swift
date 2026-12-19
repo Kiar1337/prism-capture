@@ -128,6 +128,7 @@ public final class SettingsModel {
     public var showHUD: Bool
     public var showDebugHUD: Bool
     public var alwaysOnTop: Bool
+    public var hiddenVideoSources: [HiddenVideoSource]
 
     @ObservationIgnored private var saveTask: Task<Void, Never>?
     @ObservationIgnored public var onPersistenceError: ((String) -> Void)?
@@ -138,6 +139,46 @@ public final class SettingsModel {
         showHUD = preferences.showHUD
         showDebugHUD = preferences.showDebugHUD
         alwaysOnTop = preferences.alwaysOnTop
+        hiddenVideoSources = preferences.hiddenVideoSources
+    }
+
+    public var hiddenVideoSourceIDs: Set<String> {
+        Set(hiddenVideoSources.map(\.id))
+    }
+
+    public func isVideoSourceHidden(_ id: String) -> Bool {
+        hiddenVideoSources.contains { $0.id == id }
+    }
+
+    public func setVideoSourceHidden(_ hidden: Bool, id: String, name: String) {
+        if hidden {
+            if let idx = hiddenVideoSources.firstIndex(where: { $0.id == id }) {
+                if hiddenVideoSources[idx].name != name {
+                    hiddenVideoSources[idx].name = name
+                }
+            } else {
+                hiddenVideoSources.append(HiddenVideoSource(id: id, name: name))
+            }
+        } else {
+            hiddenVideoSources.removeAll { $0.id == id }
+        }
+    }
+
+    public func visibleVideoDevices(from allDevices: [VideoDeviceOption]) -> [VideoDeviceOption] {
+        let hiddenIDs = hiddenVideoSourceIDs
+        guard !hiddenIDs.isEmpty else { return allDevices }
+        return allDevices.filter { !hiddenIDs.contains($0.id) }
+    }
+
+    public func refreshHiddenSourceNames(from connectedDevices: [VideoDeviceOption]) {
+        guard !hiddenVideoSources.isEmpty else { return }
+        let byID = Dictionary(uniqueKeysWithValues: connectedDevices.map { ($0.id, $0.localizedName) })
+        for idx in hiddenVideoSources.indices {
+            let id = hiddenVideoSources[idx].id
+            if let latestName = byID[id], hiddenVideoSources[idx].name != latestName {
+                hiddenVideoSources[idx].name = latestName
+            }
+        }
     }
 
     /// The full preference set: these settings plus the ones the capture engine owns.
@@ -152,10 +193,11 @@ public final class SettingsModel {
         prefs.volume = engine.volume
         prefs.isMuted = engine.isMuted
         prefs.audioDelayMs = engine.audioDelayMs
-        prefs.selectedOutputDeviceID = engine.selectedOutputDeviceID
+        prefs.selectedOutputDeviceID = engine.preferredOutputDeviceID
         prefs.recordingConfig = engine.recordingConfig
         prefs.replayBufferEnabled = engine.replayBufferEnabled
         prefs.replayBufferSeconds = engine.replayBufferSeconds
+        prefs.hiddenVideoSources = hiddenVideoSources
         return prefs
     }
 

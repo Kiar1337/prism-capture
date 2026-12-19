@@ -14,6 +14,10 @@ struct PrismSettingsView: View {
     @Bindable var engine: CaptureEngine
     @Bindable var settings: SettingsModel
     @Binding var appearanceMode: AppearanceMode
+    @Binding var accentColor: AccentColorPreference
+
+    @Environment(\.prismAccent) private var prismAccent
+    @State private var draftCustomBitrate: Int?
 
     private var currentPreferences: AppPreferences {
         settings.preferences(with: engine)
@@ -21,7 +25,9 @@ struct PrismSettingsView: View {
 
     var body: some View {
         settingsTabs
-            .frame(width: 500)
+            .frame(minWidth: 520, idealWidth: 520, maxWidth: 520)
+            .frame(minHeight: 420, idealHeight: 660, maxHeight: 920)
+            .background(SettingsWindowVerticalResizeAccessor(fixedWidth: 520, minHeight: 420, idealHeight: 660, maxHeight: 920))
             .onChange(of: currentPreferences) { _, updated in
                 settings.scheduleSave(updated)
             }
@@ -80,6 +86,43 @@ struct PrismSettingsView: View {
                     )
                     .frame(width: 216)
                 }
+
+                LabeledContent("Accent Color") {
+                    HStack(spacing: 8) {
+                        ForEach(AccentColorPreference.allCases) { option in
+                            let isSelected = (accentColor == option)
+                            Button {
+                                accentColor = option
+                            } label: {
+                                ZStack {
+                                    Circle()
+                                        .fill(option.resolvedColor)
+                                        .frame(width: 18, height: 18)
+                                        .overlay(
+                                            Circle()
+                                                .strokeBorder(.primary.opacity(0.22), lineWidth: 0.75)
+                                        )
+                                    if isSelected {
+                                        Circle()
+                                            .strokeBorder(.primary, lineWidth: 1.75)
+                                            .frame(width: 24, height: 24)
+                                    }
+                                    if option == .system {
+                                        Image(systemName: "apple.logo")
+                                            .font(.system(size: 8.5, weight: .bold))
+                                            .foregroundStyle(.white.opacity(0.92))
+                                            .shadow(color: .black.opacity(0.45), radius: 1)
+                                    }
+                                }
+                                .frame(width: 26, height: 26)
+                                .contentShape(Circle())
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel(option.label)
+                            .help(option == .system ? "System (match macOS System Settings accent color)" : "\(option.label) accent override")
+                        }
+                    }
+                }
             }
 
             Section("Viewing & Performance") {
@@ -115,6 +158,10 @@ struct PrismSettingsView: View {
                 )
             }
 
+            Section("Sources") {
+                sourcesVisibilityRows
+            }
+
             Section("Permissions") {
                 permissionRow(
                     icon: "video.fill",
@@ -134,7 +181,6 @@ struct PrismSettingsView: View {
             }
         }
         .formStyle(.grouped)
-        .fixedSize(horizontal: false, vertical: true)
     }
 
     // MARK: - Recording Tab
@@ -182,15 +228,26 @@ struct PrismSettingsView: View {
 
                     if engine.recordingConfig.bitrate == .custom {
                         LabeledContent("Custom Bitrate") {
+                            let displayedBitrate = draftCustomBitrate ?? engine.recordingConfig.customBitrateMbps
                             HStack(spacing: 10) {
                                 Slider(
                                     value: Binding(
-                                        get: { Double(engine.recordingConfig.customBitrateMbps) },
-                                        set: { engine.recordingConfig.customBitrateMbps = Int($0.rounded()) }
+                                        get: { Double(displayedBitrate) },
+                                        set: { draftCustomBitrate = Int($0.rounded()) }
                                     ),
-                                    in: Double(RecordingConfig.minBitrateMbps)...Double(RecordingConfig.maxBitrateMbps)
+                                    in: Double(RecordingConfig.minBitrateMbps)...Double(RecordingConfig.maxBitrateMbps),
+                                    onEditingChanged: { editing in
+                                        if !editing {
+                                            if let committed = draftCustomBitrate,
+                                               committed != engine.recordingConfig.customBitrateMbps {
+                                                engine.recordingConfig.customBitrateMbps = committed
+                                            }
+                                            draftCustomBitrate = nil
+                                        }
+                                    }
                                 )
-                                Text("\(engine.recordingConfig.customBitrateMbps) Mbps")
+                                .transaction { $0.animation = nil }
+                                Text("\(displayedBitrate) Mbps")
                                     .font(.callout.monospacedDigit())
                                     .foregroundStyle(.secondary)
                                     .frame(width: 68, alignment: .trailing)
@@ -203,7 +260,7 @@ struct PrismSettingsView: View {
 
                 if engine.recordingConfig.codec == .h264
                     && (engine.isHDRSignalDetected || engine.recordingConfig.colorSpaceMode.isHDR) {
-                    Text("H.264 encodes at 8-bit. Choose HEVC or ProRes 422 to preserve 10-bit HDR.")
+                    Text("HDR active: recordings automatically upgrade from H.264 to 10-bit HEVC Main10 (.mp4).")
                         .font(.caption)
                         .foregroundStyle(.orange)
                 }
@@ -219,6 +276,13 @@ struct PrismSettingsView: View {
                     "Include Audio",
                     subtitle: "Records active capture audio alongside video",
                     isOn: $engine.recordingConfig.includeAudio
+                )
+                .disabled(engine.isRecording)
+
+                settingsToggle(
+                    "Auto-Split on SDR → HDR",
+                    subtitle: "Stops the active SDR recording and immediately starts a new 10-bit HDR clip when the source switches to HDR",
+                    isOn: $engine.recordingConfig.autoSplitRecordingOnHDRSwitch
                 )
                 .disabled(engine.isRecording)
             }
@@ -277,7 +341,7 @@ struct PrismSettingsView: View {
                 } label: {
                     HStack(spacing: 8) {
                         Image(systemName: "folder.fill")
-                            .foregroundStyle(Color.accentColor)
+                            .foregroundStyle(prismAccent)
                         VStack(alignment: .leading, spacing: 2) {
                             Text(engine.recordingConfig.effectiveDirectory.lastPathComponent)
                                 .font(.body)
@@ -294,10 +358,69 @@ struct PrismSettingsView: View {
             }
         }
         .formStyle(.grouped)
-        .fixedSize(horizontal: false, vertical: true)
     }
 
     // MARK: - Helpers
+
+    @ViewBuilder
+    private var sourcesVisibilityRows: some View {
+        let connectedIDs = Set(engine.videoDevices.map(\.id))
+        let disconnectedHidden = settings.hiddenVideoSources.filter { !connectedIDs.contains($0.id) }
+
+        if engine.videoDevices.isEmpty && disconnectedHidden.isEmpty {
+            Text("No video sources detected.")
+                .font(.callout)
+                .foregroundStyle(.secondary)
+        } else {
+            ForEach(engine.videoDevices) { device in
+                Toggle(isOn: Binding(
+                    get: { !settings.isVideoSourceHidden(device.id) },
+                    set: { show in
+                        settings.setVideoSourceHidden(!show, id: device.id, name: device.localizedName)
+                    }
+                )) {
+                    HStack(spacing: 8) {
+                        Image(systemName: device.connectionKind.symbolName)
+                            .foregroundStyle(.secondary)
+                            .frame(width: 18)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(device.localizedName)
+                                .lineLimit(1)
+                            Text(device.connectionSubtitle)
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        }
+                    }
+                }
+            }
+
+            ForEach(disconnectedHidden) { hidden in
+                Toggle(isOn: Binding(
+                    get: { false },
+                    set: { show in
+                        if show {
+                            settings.setVideoSourceHidden(false, id: hidden.id, name: hidden.name)
+                        }
+                    }
+                )) {
+                    HStack(spacing: 8) {
+                        Image(systemName: "video.slash")
+                            .foregroundStyle(.secondary)
+                            .frame(width: 18)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(hidden.name)
+                                .lineLimit(1)
+                            Text("Disconnected · Hidden")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     private func settingsToggle(
         _ title: String,
@@ -380,5 +503,91 @@ struct PrismSettingsView: View {
 
     private func abbreviatedPath(_ url: URL) -> String {
         (url.path as NSString).abbreviatingWithTildeInPath
+    }
+}
+
+/// Configures the macOS Settings window to allow vertical resizing (top & bottom edges only)
+/// while keeping the column width fixed at `fixedWidth` so grouped `Form` scrolling works
+/// seamlessly when shortened and hides its scrollbar when fully expanded.
+private struct SettingsWindowVerticalResizeAccessor: NSViewRepresentable {
+    let fixedWidth: CGFloat
+    let minHeight: CGFloat
+    let idealHeight: CGFloat
+    let maxHeight: CGFloat
+
+    func makeNSView(context: Context) -> ResizeConfigNSView {
+        let view = ResizeConfigNSView()
+        view.fixedWidth = fixedWidth
+        view.minHeight = minHeight
+        view.idealHeight = idealHeight
+        view.maxHeight = maxHeight
+        return view
+    }
+
+    func updateNSView(_ nsView: ResizeConfigNSView, context: Context) {
+        nsView.fixedWidth = fixedWidth
+        nsView.minHeight = minHeight
+        nsView.idealHeight = idealHeight
+        nsView.maxHeight = maxHeight
+        nsView.applyWindowConstraints(snapHeightIfNeeded: false)
+    }
+
+    final class ResizeConfigNSView: NSView {
+        var fixedWidth: CGFloat = 520
+        var minHeight: CGFloat = 420
+        var idealHeight: CGFloat = 660
+        var maxHeight: CGFloat = 920
+        private var hasAppliedInitialSize = false
+
+        override func viewWillMove(toWindow newWindow: NSWindow?) {
+            super.viewWillMove(toWindow: newWindow)
+            if let newWindow {
+                applyWindowConstraints(to: newWindow, snapHeightIfNeeded: true)
+            }
+        }
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            guard let window else { return }
+            applyWindowConstraints(to: window, snapHeightIfNeeded: true)
+        }
+
+        func applyWindowConstraints(snapHeightIfNeeded: Bool) {
+            guard let window else { return }
+            applyWindowConstraints(to: window, snapHeightIfNeeded: snapHeightIfNeeded)
+        }
+
+        private func applyWindowConstraints(to window: NSWindow, snapHeightIfNeeded: Bool) {
+            if !window.styleMask.contains(.resizable) {
+                window.styleMask.insert(.resizable)
+            }
+            let screenCap = (window.screen ?? NSScreen.main).map { max(minHeight, $0.visibleFrame.height - 90) } ?? maxHeight
+            let effectiveMaxHeight = min(maxHeight, screenCap)
+            window.contentMinSize = NSSize(width: fixedWidth, height: minHeight)
+            window.contentMaxSize = NSSize(width: fixedWidth, height: effectiveMaxHeight)
+
+            let currentContent = window.contentRect(forFrameRect: window.frame).size
+            let targetHeight: CGFloat
+            if snapHeightIfNeeded && !hasAppliedInitialSize {
+                hasAppliedInitialSize = true
+                targetHeight = min(max(idealHeight, minHeight), effectiveMaxHeight)
+            } else {
+                targetHeight = min(max(currentContent.height, minHeight), effectiveMaxHeight)
+            }
+
+            if abs(currentContent.width - fixedWidth) > 0.5
+                || abs(currentContent.height - targetHeight) > 0.5 {
+                let oldFrame = window.frame
+                let newSize = window.frameRect(
+                    forContentRect: NSRect(x: 0, y: 0, width: fixedWidth, height: targetHeight)
+                ).size
+                // Keep the top-left corner anchored while snapping width/height before display.
+                let newOrigin = NSPoint(
+                    x: oldFrame.origin.x,
+                    y: oldFrame.maxY - newSize.height
+                )
+                window.setFrame(NSRect(origin: newOrigin, size: newSize), display: false)
+            }
+        }
     }
 }

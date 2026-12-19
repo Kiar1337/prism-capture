@@ -10,6 +10,8 @@ extension ReplayBufferManager {
     /// Generates a unique timestamped replay file URL in `directory`.
     public static func makeReplayURL(in directory: URL, now: Date = Date()) -> URL {
         let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.calendar = Calendar(identifier: .gregorian)
         formatter.dateFormat = "yyyy-MM-dd HH-mm-ss"
         let base = "Prism Replay \(formatter.string(from: now))"
         var candidate = directory.appendingPathComponent("\(base).mp4")
@@ -90,7 +92,7 @@ extension ReplayBufferManager {
                     if audioSnapshot.isEmpty {
                         audioIssue = "no audio was received while buffering"
                     } else {
-                        let url = exportScratch.appendingPathComponent("audio.m4a")
+                        let url = exportScratch.appendingPathComponent("audio.mov")
                         audioIssue = await Self.encodeAudioTrack(audioSnapshot, start: audioStart, end: audioEnd, to: url)
                         if audioIssue == nil {
                             audioURL = url
@@ -238,7 +240,10 @@ extension ReplayBufferManager {
         }
     }
 
-    /// Encodes the buffered PCM into one continuous AAC track whose time 0 is `start`.
+    /// Encodes the buffered PCM into one continuous lossless LPCM track whose time 0 is `start`,
+    /// padding late starts and real mid-clip gaps (> 5 ms, including skipped mismatched-format buffers)
+    /// with silence so downstream AAC encoding preserves exact capture-clock A/V sync without injecting
+    /// ticks on small device-clock timestamp wobble.
     /// Returns nil on success, or why it failed.
     static func encodeAudioTrack(
         _ buffers: [CMSampleBuffer],
@@ -246,7 +251,7 @@ extension ReplayBufferManager {
         end: CMTime,
         to url: URL
     ) async -> String? {
-        // AVAssetWriter's AAC SampleBufferProcessor allocates its AudioBufferList from the first
+        // AVAssetWriter's SampleBufferProcessor allocates its AudioBufferList from the first
         // buffer's PCM layout; a mid-stream format change (e.g. interleaved <-> planar at device
         // startup) fails with kCMSampleBufferError_ArrayTooSmall (-12737). Keep the dominant format.
         var counts: [PCMFormatKey: Int] = [:]
@@ -267,37 +272,109 @@ extension ReplayBufferManager {
         let skippedCount = buffers.count - homogeneousBuffers.count
         if skippedCount > 0 {
             PrismLog.replay.warning(
-                "Instant Replay skipped \(skippedCount) mismatched-format PCM audio buffer(s) before AAC encode"
+                "Instant Replay skipped \(skippedCount) mismatched-format PCM audio buffer(s) before encode"
             )
+        }
+        guard let firstBuffer = homogeneousBuffers.first,
+              let pcmFormatDesc = CMSampleBufferGetFormatDescription(firstBuffer),
+              let pcmASBD = CMAudioFormatDescriptionGetStreamBasicDescription(pcmFormatDesc)?.pointee,
+              pcmASBD.mSampleRate.isFinite, pcmASBD.mSampleRate > 0,
+              pcmASBD.mChannelsPerFrame > 0, pcmASBD.mBytesPerFrame > 0 else {
+            return "no valid PCM audio buffers were available"
         }
 
         try? FileManager.default.removeItem(at: url)
         let writer: AVAssetWriter
         do {
-            writer = try AVAssetWriter(outputURL: url, fileType: .m4a)
+            writer = try AVAssetWriter(outputURL: url, fileType: .mov)
         } catch {
             return "could not create the audio file (\(error.localizedDescription))"
         }
-        let input = AVAssetWriterInput(mediaType: .audio, outputSettings: audioSettings)
+        let input = AVAssetWriterInput(mediaType: .audio, outputSettings: pcmSettings)
         guard let sink = AssetWriterBridge.makeSampleBufferSink(
             writer: writer,
             input: input,
             expectsRealTime: false
         ) else {
-            return "the AAC encoder is unavailable"
+            return "the PCM audio writer is unavailable"
         }
         do {
             try AssetWriterBridge.start(writer, errorDomain: "Prism.ReplayBuffer")
         } catch {
-            return "the audio encoder did not start (\(writer.error?.localizedDescription ?? error.localizedDescription))"
+            return "the audio writer did not start (\(writer.error?.localizedDescription ?? error.localizedDescription))"
         }
         writer.startSession(atSourceTime: start)
 
+        let sampleRate = pcmASBD.mSampleRate
+        let sampleTimescale = CMTimeScale(max(1, Int32(sampleRate.rounded())))
+        let maxSilentChunkFrames = 4096
+        // Capture timestamps wobble slightly (converted between device clocks). Filling tiny steps
+        // would insert audible ticks into continuous audio, so only real gaps (> 5 ms, e.g. a lost
+        // 256-frame buffer at 48 kHz) are filled. A late start has no prior sound and is always filled.
+        let gapThresholdSeconds = 0.005
+        var expectedNextPTS = start
+        // Tracks where the next sample actually lands in the file so wobble cannot accumulate drift.
+        var writtenEnd = start
+        var hasWrittenAudio = false
+
         for buffer in homogeneousBuffers {
+            let pts = CMSampleBufferGetPresentationTimeStamp(buffer)
+            guard pts.isValid, pts.isNumeric else { continue }
+            if end.isValid, end.isNumeric, pts >= end {
+                break
+            }
+
+            let gapEnd = (end.isValid && end.isNumeric) ? CMTimeMinimum(pts, end) : pts
+            let gapSeconds = CMTimeGetSeconds(CMTimeSubtract(gapEnd, expectedNextPTS))
+            let fillSeconds = CMTimeGetSeconds(CMTimeSubtract(gapEnd, writtenEnd))
+            if gapSeconds.isFinite, fillSeconds.isFinite, fillSeconds > 0,
+               gapSeconds > (hasWrittenAudio ? gapThresholdSeconds : 0) {
+                var remainingFrames = Int((fillSeconds * sampleRate).rounded())
+                var silencePTS = writtenEnd
+                while remainingFrames > 0 {
+                    let chunkFrames = min(remainingFrames, maxSilentChunkFrames)
+                    guard let silentBuffer = makeSilentPCMBuffer(
+                        formatDescription: pcmFormatDesc,
+                        asbd: pcmASBD,
+                        frameCount: chunkFrames,
+                        pts: silencePTS
+                    ) else {
+                        return "could not allocate silence buffer for audio gap"
+                    }
+                    do {
+                        try await sink.appendAsync(silentBuffer, writer: writer)
+                    } catch {
+                        return "audio encoding stopped (\(writer.error?.localizedDescription ?? error.localizedDescription))"
+                    }
+                    silencePTS = CMTimeAdd(silencePTS, CMTime(value: CMTimeValue(chunkFrames), timescale: sampleTimescale))
+                    remainingFrames -= chunkFrames
+                }
+                expectedNextPTS = gapEnd
+                writtenEnd = silencePTS
+            }
+
             do {
                 try await sink.appendAsync(buffer, writer: writer)
             } catch {
                 return "audio encoding stopped (\(writer.error?.localizedDescription ?? error.localizedDescription))"
+            }
+
+            let rawDuration = CMSampleBufferGetDuration(buffer)
+            let bufferDuration: CMTime
+            if rawDuration.isValid, rawDuration.isNumeric, CMTimeGetSeconds(rawDuration) > 0 {
+                bufferDuration = rawDuration
+            } else {
+                let sampleCount = CMSampleBufferGetNumSamples(buffer)
+                bufferDuration = CMTime(value: CMTimeValue(max(0, sampleCount)), timescale: sampleTimescale)
+            }
+            let bufferEnd = CMTimeAdd(pts, bufferDuration)
+            // The writer trims what lies before `start`, so the first buffer may count only in part.
+            writtenEnd = hasWrittenAudio || pts >= start
+                ? CMTimeAdd(writtenEnd, bufferDuration)
+                : CMTimeMaximum(bufferEnd, start)
+            hasWrittenAudio = true
+            if bufferEnd.isValid, bufferEnd.isNumeric, bufferEnd > expectedNextPTS {
+                expectedNextPTS = bufferEnd
             }
         }
         sink.finish()
@@ -307,6 +384,65 @@ extension ReplayBufferManager {
             return "audio encoding failed (\(writer.error?.localizedDescription ?? "unknown error"))"
         }
         return nil
+    }
+
+    /// Allocates a bounded silent LPCM `CMSampleBuffer` matching `formatDescription` / `asbd`
+    /// (supports both interleaved and non-interleaved/planar PCM layouts).
+    private static func makeSilentPCMBuffer(
+        formatDescription: CMAudioFormatDescription,
+        asbd: AudioStreamBasicDescription,
+        frameCount: Int,
+        pts: CMTime
+    ) -> CMSampleBuffer? {
+        guard frameCount > 0, asbd.mBytesPerFrame > 0, asbd.mChannelsPerFrame > 0 else { return nil }
+        let isNonInterleaved = (asbd.mFormatFlags & kAudioFormatFlagIsNonInterleaved) != 0
+        let planes = isNonInterleaved ? Int(asbd.mChannelsPerFrame) : 1
+        let (planeBytes, planeOverflow) = frameCount.multipliedReportingOverflow(by: Int(asbd.mBytesPerFrame))
+        guard !planeOverflow, planeBytes > 0 else { return nil }
+        let (totalBytes, totalOverflow) = planeBytes.multipliedReportingOverflow(by: planes)
+        guard !totalOverflow, totalBytes > 0 else { return nil }
+
+        var block: CMBlockBuffer?
+        guard CMBlockBufferCreateWithMemoryBlock(
+            allocator: kCFAllocatorDefault,
+            memoryBlock: nil,
+            blockLength: totalBytes,
+            blockAllocator: kCFAllocatorDefault,
+            customBlockSource: nil,
+            offsetToData: 0,
+            dataLength: totalBytes,
+            flags: kCMBlockBufferAssureMemoryNowFlag,
+            blockBufferOut: &block
+        ) == kCMBlockBufferNoErr, let block else {
+            return nil
+        }
+
+        // Unsigned 8-bit PCM silence is 0x80; signed integer and IEEE float silence is 0x00.
+        let isFloat = (asbd.mFormatFlags & kAudioFormatFlagIsFloat) != 0
+        let isSigned = (asbd.mFormatFlags & kAudioFormatFlagIsSignedInteger) != 0
+        let fillByte: CChar = (!isFloat && !isSigned && asbd.mBitsPerChannel == 8) ? CChar(bitPattern: 0x80) : 0
+        guard CMBlockBufferFillDataBytes(
+            with: fillByte,
+            blockBuffer: block,
+            offsetIntoDestination: 0,
+            dataLength: totalBytes
+        ) == kCMBlockBufferNoErr else {
+            return nil
+        }
+
+        var sampleBuffer: CMSampleBuffer?
+        guard CMAudioSampleBufferCreateReadyWithPacketDescriptions(
+            allocator: kCFAllocatorDefault,
+            dataBuffer: block,
+            formatDescription: formatDescription,
+            sampleCount: frameCount,
+            presentationTimeStamp: pts,
+            packetDescriptions: nil,
+            sampleBufferOut: &sampleBuffer
+        ) == noErr else {
+            return nil
+        }
+        return sampleBuffer
     }
 
     // MARK: - Passthrough Stitching
@@ -346,29 +482,94 @@ extension ReplayBufferManager {
             maxDurationSeconds: maxDurationSeconds
         )
         try? FileManager.default.removeItem(at: outputURL)
-        guard let exporter = AVAssetExportSession(asset: composition, presetName: AVAssetExportPresetPassthrough) else {
-            throw NSError(
-                domain: "Prism.ReplayBuffer",
-                code: 5,
-                userInfo: [NSLocalizedDescriptionKey: "Could not create passthrough replay exporter."]
-            )
-        }
-        exporter.timeRange = exportRange
-        exporter.shouldOptimizeForNetworkUse = true
+        try await writeComposition(composition, range: exportRange, to: outputURL)
+    }
 
-        if #available(macOS 15.0, *) {
-            try await exporter.export(to: outputURL, as: .mp4)
-        } else {
-            exporter.outputURL = outputURL
-            exporter.outputFileType = .mp4
-            await exporter.export()
-            if exporter.status != .completed {
-                throw exporter.error ?? NSError(
-                    domain: "Prism.ReplayBuffer",
-                    code: 6,
-                    userInfo: [NSLocalizedDescriptionKey: "Replay export failed."]
-                )
+    /// Lossless intermediate format so the audio is AAC-encoded only once, by the final writer.
+    private static var pcmSettings: [String: Any] {
+        [
+            AVFormatIDKey: kAudioFormatLinearPCM,
+            AVSampleRateKey: 48_000,
+            AVNumberOfChannelsKey: 2,
+            AVLinearPCMBitDepthKey: 32,
+            AVLinearPCMIsFloatKey: true,
+            AVLinearPCMIsBigEndianKey: false,
+            AVLinearPCMIsNonInterleaved: false
+        ]
+    }
+
+    /// Writes the composition with `AVAssetWriter`: video by passthrough, audio encoded to AAC here.
+    /// `AVAssetExportSession` passthrough drops the AAC encoder-delay (`elst`/`sgpd`) info, which
+    /// makes non-Apple players play the audio 44 ms late, and cannot sample-accurately trim leading audio.
+    private static func writeComposition(
+        _ composition: AVMutableComposition,
+        range: CMTimeRange,
+        to outputURL: URL
+    ) async throws {
+        func failure(_ message: String, _ underlying: Error?) -> Error {
+            underlying ?? NSError(domain: "Prism.ReplayBuffer", code: 6, userInfo: [NSLocalizedDescriptionKey: message])
+        }
+        let reader = try AVAssetReader(asset: composition)
+        reader.timeRange = range
+        let writer = try AVAssetWriter(outputURL: outputURL, fileType: .mp4)
+        writer.shouldOptimizeForNetworkUse = true
+
+        var pipes: [UncheckedSendableBox<(output: AVAssetReaderTrackOutput, sink: any SampleBufferSink)>] = []
+        for track in composition.tracks where !track.timeRange.isEmpty {
+            let isVideo = track.mediaType == .video
+            let output = AVAssetReaderTrackOutput(track: track, outputSettings: isVideo ? nil : pcmSettings)
+            output.alwaysCopiesSampleData = false
+            let input: AVAssetWriterInput
+            if isVideo {
+                let hint = try await track.load(.formatDescriptions).first
+                input = AVAssetWriterInput(mediaType: .video, outputSettings: nil, sourceFormatHint: hint)
+            } else {
+                input = AVAssetWriterInput(mediaType: .audio, outputSettings: audioSettings)
             }
+            guard reader.canAdd(output),
+                  let sink = AssetWriterBridge.makeSampleBufferSink(writer: writer, input: input, expectsRealTime: false) else {
+                throw failure("Could not set up the replay export.", nil)
+            }
+            reader.add(output)
+            pipes.append(UncheckedSendableBox((output, sink)))
+        }
+        guard !pipes.isEmpty else {
+            throw failure("Replay contained no playable tracks.", nil)
+        }
+
+        guard reader.startReading() else { throw failure("Could not read the replay.", reader.error) }
+        let boxedWriter = UncheckedSendableBox(writer)
+        do {
+            try AssetWriterBridge.start(writer, errorDomain: "Prism.ReplayBuffer")
+            writer.startSession(atSourceTime: range.start)
+            // Feed video and audio tracks concurrently so AVAssetWriter interleaving cannot stall.
+            try await withThrowingTaskGroup(of: Void.self) { group in
+                for pipe in pipes {
+                    group.addTask {
+                        do {
+                            while let sample = pipe.value.output.copyNextSampleBuffer() {
+                                guard CMSampleBufferGetNumSamples(sample) > 0 else { continue }
+                                try await pipe.value.sink.appendAsync(sample, writer: boxedWriter.value)
+                            }
+                            pipe.value.sink.finish()
+                        } catch {
+                            // Unblocks the other track if it is waiting on writer interleaving.
+                            boxedWriter.value.cancelWriting()
+                            throw error
+                        }
+                    }
+                }
+                try await group.waitForAll()
+            }
+            guard reader.status == .completed else { throw failure("Could not read the replay.", reader.error) }
+            writer.endSession(atSourceTime: range.end)
+            await writer.finishWriting()
+            guard writer.status == .completed else { throw failure("Replay export failed.", writer.error) }
+        } catch {
+            reader.cancelReading()
+            if writer.status == .writing { writer.cancelWriting() }
+            try? FileManager.default.removeItem(at: outputURL)
+            throw error
         }
     }
 

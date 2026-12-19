@@ -21,6 +21,7 @@ public final class RecordingManager: Sendable {
         var audioSink: (any SampleBufferSink)?
         var isWriting = false
         var isFinalizing = false
+        var startedInHDR = false
         var sessionStarted = false
         var currentOutputURL: URL?
         var pendingStopCompletions: [@Sendable (URL?) -> Void] = []
@@ -36,9 +37,28 @@ public final class RecordingManager: Sendable {
         qos: .utility,
         autoreleaseFrequency: .workItem
     )
+    public static let partialFileURLUserInfoKey = "PrismPartialRecordingURL"
+
+    public static func partialFileURL(from error: Error) -> URL? {
+        (error as NSError).userInfo[partialFileURLUserInfoKey] as? URL
+    }
+
     private let activeLock = OSAllocatedUnfairLock(initialState: false)
     private let processedModeLock = OSAllocatedUnfairLock(initialState: false)
     private let sessionBusyLock = OSAllocatedUnfairLock(initialState: false)
+    private let hdrSplitWithholdLock = OSAllocatedUnfairLock(initialState: false)
+    private let activeOutputURLLock = OSAllocatedUnfairLock<URL?>(initialState: nil)
+
+    /// The output file URL of the recording currently being written, if any.
+    public var activeOutputURL: URL? {
+        activeOutputURLLock.withLock { $0 }
+    }
+
+    /// Marks the currently closing SDR recording as splitting to HDR so trailing HDR frames
+    /// queued before `stopRecording` drains are withheld. Reset automatically on each new recording.
+    public func beginHDRSplitWithhold() {
+        hdrSplitWithholdLock.withLock { $0 = true }
+    }
     private let errorHandlerLock = OSAllocatedUnfairLock<(@Sendable (Error) -> Void)?>(initialState: nil)
     public var onRecordingError: (@Sendable (Error) -> Void)? {
         get { errorHandlerLock.withLock { $0 } }
@@ -113,6 +133,8 @@ public final class RecordingManager: Sendable {
 
     private static let filenameDateFormatterLock: OSAllocatedUnfairLock<DateFormatter> = {
         let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.calendar = Calendar(identifier: .gregorian)
         formatter.dateFormat = "yyyy-MM-dd_HH-mm-ss"
         return OSAllocatedUnfairLock(initialState: formatter)
     }()
@@ -184,6 +206,13 @@ public final class RecordingManager: Sendable {
             fileExtension: codec.fileExtension,
             date: date
         )
+    }
+
+    /// Resolves the hardware video codec for the active signal. 8-bit H.264 cannot encode 10-bit
+    /// HDR10/HLG cleanly, so HDR captures automatically upgrade from `.h264` to `.hevc` (Main10,
+    /// keeping the `.mp4` container).
+    public static func resolvedCodec(for requested: RecordingCodec, isHDR: Bool) -> RecordingCodec {
+        (requested == .h264 && isHDR) ? .hevc : requested
     }
 
     /// - Parameter detectedHDRMode: In `.auto`, the detected HDR transfer (`.hdr10PQ` or `.hlg`);
@@ -285,14 +314,19 @@ public final class RecordingManager: Sendable {
                 return
             }
 
-            let url = Self.makeOutputURL(directory: targetDir, codec: config.codec)
+            let isHDR = config.colorSpaceMode.isHDR || (config.colorSpaceMode == .auto && hdrSignalDetected)
+            let effectiveCodec = Self.resolvedCodec(for: config.codec, isHDR: isHDR)
+            if effectiveCodec != config.codec {
+                PrismLog.recording.info("HDR signal active: upgrading recording codec from H.264 to 10-bit HEVC Main10")
+            }
+
+            let url = Self.makeOutputURL(directory: targetDir, codec: effectiveCodec)
             do {
-                let writer = try AVAssetWriter(outputURL: url, fileType: config.codec.fileType)
+                let writer = try AVAssetWriter(outputURL: url, fileType: effectiveCodec.fileType)
                 writer.movieFragmentInterval = CMTime(seconds: 2, preferredTimescale: 600)
-                let isHDR = config.colorSpaceMode.isHDR || (config.colorSpaceMode == .auto && hdrSignalDetected)
 
                 var videoSettings: [String: Any] = [
-                    AVVideoCodecKey: config.codec.avCodecType,
+                    AVVideoCodecKey: effectiveCodec.avCodecType,
                     AVVideoWidthKey: w,
                     AVVideoHeightKey: h,
                     // Processed HDR frames are rendered as BT.2020 PQ whatever the source transfer;
@@ -306,14 +340,14 @@ public final class RecordingManager: Sendable {
                         )
                 ]
 
-                if config.codec.supportsBitrateControl {
+                if effectiveCodec.supportsBitrateControl {
                     var compression: [String: Any] = [
                         AVVideoAverageBitRateKey: config.effectiveBitsPerSecond,
                         AVVideoAllowFrameReorderingKey: false
                     ]
-                    if config.codec == .h264 {
+                    if effectiveCodec == .h264 {
                         compression[AVVideoProfileLevelKey] = AVVideoProfileLevelH264HighAutoLevel
-                    } else if config.codec == .hevc && isHDR {
+                    } else if effectiveCodec == .hevc && isHDR {
                         compression[AVVideoProfileLevelKey] = kVTProfileLevel_HEVC_Main10_AutoLevel as String
                     }
                     videoSettings[AVVideoCompressionPropertiesKey] = compression
@@ -380,15 +414,18 @@ public final class RecordingManager: Sendable {
                 state.videoPixelSink = vPixelSink
                 state.audioSink = aSink
                 state.currentOutputURL = url
+                state.startedInHDR = isHDR
                 state.sessionStarted = false
                 state.lastAppendedVideoPTS = .invalid
                 self.droppedVideoFrames.withLock { $0 = 0 }
                 state.isWriting = true
+                self.hdrSplitWithholdLock.withLock { $0 = false }
                 self.sessionBusyLock.withLock { $0 = true }
                 self.processedModeLock.withLock { $0 = useProcessed }
+                self.activeOutputURLLock.withLock { $0 = url }
                 self.activeLock.withLock { $0 = true }
                 PrismLog.recording.info(
-                    "Recording started: codec=\(config.codec.rawValue, privacy: .public) \(w)x\(h) bitrate=\(config.effectiveBitrateMbps)Mbps processed=\(useProcessed) audio=\(aSink != nil) path=\(url.path, privacy: .private)"
+                    "Recording started: codec=\(effectiveCodec.rawValue, privacy: .public) \(w)x\(h) bitrate=\(config.effectiveBitrateMbps)Mbps processed=\(useProcessed) audio=\(aSink != nil) path=\(url.path, privacy: .private)"
                 )
                 completion(.success(url))
             } catch {
@@ -418,6 +455,12 @@ public final class RecordingManager: Sendable {
                 return
             }
             guard writer.status == .writing, let vSink = state.videoSampleSink else {
+                return
+            }
+            if !state.startedInHDR,
+               self.hdrSplitWithholdLock.withLock({ $0 }),
+               Self.isHDRSampleBuffer(buffer) {
+                // An explicit SDR -> HDR split is finalizing: keep trailing HDR frames out of the closing SDR clip.
                 return
             }
 
@@ -477,6 +520,13 @@ public final class RecordingManager: Sendable {
             guard writer.status == .writing,
                   let pSink = state.videoPixelSink,
                   let renderer else {
+                return
+            }
+            if !state.startedInHDR,
+               self.hdrSplitWithholdLock.withLock({ $0 }),
+               renderer.isHDRSignalDetected {
+                // An explicit SDR -> HDR split is finalizing: don't encode an HDR frame into the closing
+                // SDR clip while the split transition finalizes (prevents a 1-frame HDR tail flash).
                 return
             }
 
@@ -574,14 +624,33 @@ public final class RecordingManager: Sendable {
         }
     }
 
-    private func handleWriterFailureLocked(_ writer: AVAssetWriter, state: inout WriterState) {
-        dispatchPrecondition(condition: .onQueue(writeQueue))
-        let error = writer.error ?? NSError(
+    private func enrichedFailureError(from writer: AVAssetWriter, sessionStarted: Bool) -> Error {
+        let baseError = writer.error ?? NSError(
             domain: "com.prism.recording",
             code: -4,
             userInfo: [NSLocalizedDescriptionKey: "Recording aborted due to a media writer failure."]
         )
         let partialURL = writer.outputURL
+        guard sessionStarted,
+              let attrs = try? FileManager.default.attributesOfItem(atPath: partialURL.path),
+              let size = attrs[.size] as? NSNumber,
+              size.int64Value > 0 else {
+            return baseError
+        }
+        let nsErr = baseError as NSError
+        var userInfo = nsErr.userInfo
+        userInfo[Self.partialFileURLUserInfoKey] = partialURL
+        return NSError(domain: nsErr.domain, code: nsErr.code, userInfo: userInfo)
+    }
+
+    private func handleWriterFailureLocked(_ writer: AVAssetWriter, state: inout WriterState) {
+        dispatchPrecondition(condition: .onQueue(writeQueue))
+        let sessionStarted = state.sessionStarted
+        let partialURL = writer.outputURL
+        if !sessionStarted {
+            try? FileManager.default.removeItem(at: partialURL)
+        }
+        let error = enrichedFailureError(from: writer, sessionStarted: sessionStarted)
         PrismLog.recording.error(
             "Recording writer failed: error=\(error.localizedDescription, privacy: .private) path=\(partialURL.path, privacy: .private)"
         )
@@ -619,12 +688,16 @@ public final class RecordingManager: Sendable {
                 state.isFinalizing = true
                 state.pendingStopCompletions.append(completion)
                 let url = state.currentOutputURL
-                state.videoSampleSink?.finish()
-                state.videoPixelSink?.finish()
-                state.audioSink?.finish()
 
-                if !state.sessionStarted || writer.status != .writing {
-                    writer.cancelWriting()
+                if !state.sessionStarted {
+                    let failed = (writer.status == .failed)
+                    if !failed {
+                        state.videoSampleSink?.finish()
+                        state.videoPixelSink?.finish()
+                        state.audioSink?.finish()
+                        writer.cancelWriting()
+                    }
+                    let failError = failed ? self.enrichedFailureError(from: writer, sessionStarted: false) : nil
                     if let url {
                         try? FileManager.default.removeItem(at: url)
                     }
@@ -632,26 +705,54 @@ public final class RecordingManager: Sendable {
                     state.pendingStopCompletions.removeAll()
                     state.isFinalizing = false
                     self.cleanupLocked(onlyIfWriterMatches: writer, state: &state)
+                    if let failError {
+                        self.onRecordingError?(failError)
+                    }
                     for cb in completions { cb(nil) }
                     return
                 }
+
+                if writer.status != .writing {
+                    let completions = state.pendingStopCompletions
+                    state.pendingStopCompletions.removeAll()
+                    state.isFinalizing = false
+                    if writer.status == .failed {
+                        self.handleWriterFailureLocked(writer, state: &state)
+                    } else {
+                        self.cleanupLocked(onlyIfWriterMatches: writer, state: &state)
+                    }
+                    for cb in completions { cb(nil) }
+                    return
+                }
+
+                state.videoSampleSink?.finish()
+                state.videoPixelSink?.finish()
+                state.audioSink?.finish()
 
                 let boxedWriter = UncheckedSendableBox(writer)
                 let manager = self
                 writer.finishWriting {
                     let finishedWriter = boxedWriter.value
                     let finalURL = (finishedWriter.status == .completed) ? url : nil
+                    let failError: Error?
                     if let finalURL {
                         PrismLog.recording.info("Recording stopped and saved: path=\(finalURL.path, privacy: .private)")
+                        failError = nil
                     } else {
                         let errMsg = finishedWriter.error?.localizedDescription ?? "status=\(finishedWriter.status.rawValue)"
                         PrismLog.recording.error("Recording finalization failed: \(errMsg, privacy: .private)")
+                        failError = (finishedWriter.status == .failed)
+                            ? manager.enrichedFailureError(from: finishedWriter, sessionStarted: true)
+                            : nil
                     }
                     manager.writerState.async { state in
                         let completions = state.pendingStopCompletions
                         state.pendingStopCompletions.removeAll()
                         state.isFinalizing = false
                         manager.cleanupLocked(onlyIfWriterMatches: boxedWriter.value, state: &state)
+                        if let failError {
+                            manager.onRecordingError?(failError)
+                        }
                         for cb in completions { cb(finalURL) }
                     }
                 }
@@ -694,10 +795,21 @@ public final class RecordingManager: Sendable {
         state.videoPixelSink = nil
         state.audioSink = nil
         state.currentOutputURL = nil
+        state.startedInHDR = false
         state.sessionStarted = false
         state.lastAppendedVideoPTS = .invalid
         activeLock.withLock { $0 = false }
         processedModeLock.withLock { $0 = false }
+        activeOutputURLLock.withLock { $0 = nil }
         sessionBusyLock.withLock { $0 = false }
+    }
+
+    private static func isHDRSampleBuffer(_ sampleBuffer: CMSampleBuffer) -> Bool {
+        guard let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer),
+              let transfer = CVBufferCopyAttachment(pixelBuffer, kCVImageBufferTransferFunctionKey, nil) else {
+            return false
+        }
+        return CFEqual(transfer, kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ)
+            || CFEqual(transfer, kCVImageBufferTransferFunction_ITU_R_2100_HLG)
     }
 }

@@ -1,10 +1,6 @@
-import AppKit
-import AVFoundation
 import CoreAudio
-import CoreMedia
-import CoreVideo
+import Foundation
 import Testing
-import UniformTypeIdentifiers
 @testable import Prism
 
 extension PrismTests {
@@ -589,5 +585,99 @@ extension PrismTests {
             #expect(ring.diagnostics.rewindCount == 0)
             #expect(ring.diagnostics.underruns == 1)
         }
+    }
+
+    @Test("T3 regression: late audio buffers after stop() cannot restart AudioEngine until a new session begins accepting input")
+    func audioEngineIgnoresLateInputAfterStopUntilReenabled() async {
+        let engine = AudioEngine()
+        defer { engine.stop() }
+
+        // Before accepting input, startIfNeeded must be ignored.
+        #expect(!engine.isAcceptingInput)
+        engine.startIfNeeded(sampleRate: 48_000)
+        await engine.drainEngineQueue()
+        #expect(!engine.isRunningOrScheduled)
+
+        // Session starts accepting input -> engine starts/schedules cleanly.
+        engine.beginAcceptingInput()
+        #expect(engine.isAcceptingInput)
+        engine.startIfNeeded(sampleRate: 48_000)
+        #expect(engine.isRunningOrScheduled)
+        await engine.drainEngineQueue()
+
+        // Stopping clears accepting input; a late buffer calling startIfNeeded must NOT restart it.
+        engine.stop()
+        #expect(!engine.isAcceptingInput)
+        #expect(!engine.isRunningOrScheduled)
+
+        engine.startIfNeeded(sampleRate: 48_000)
+        await engine.drainEngineQueue()
+        #expect(!engine.isAcceptingInput)
+        #expect(!engine.isRunningOrScheduled)
+
+        // A new session re-enables accepting input -> engine starts again.
+        engine.beginAcceptingInput()
+        engine.startIfNeeded(sampleRate: 48_000)
+        #expect(engine.isRunningOrScheduled)
+        engine.stop()
+    }
+
+    @Test("T10 regression: unplugged audio output device is remembered and restored on reconnect")
+    @MainActor
+    func unpluggedOutputDeviceIsPreservedAndRestored() {
+        let engine = CaptureEngine()
+        let dac = AudioOutputDeviceOption(id: "usb-dac-uid", deviceID: 101, localizedName: "USB DAC", isBluetooth: false)
+        let speakers = AudioOutputDeviceOption(id: "builtin-spk", deviceID: 102, localizedName: "MacBook Speakers", isBluetooth: false)
+
+        engine.applyAvailableOutputDevices([speakers, dac], defaultName: "MacBook Speakers")
+        engine.selectOutputDevice(id: dac.id)
+        #expect(engine.preferredOutputDeviceID == dac.id)
+        #expect(engine.selectedOutputDeviceID == dac.id)
+
+        // Unplugging the DAC falls back to System Default without forgetting the user's preference.
+        engine.applyAvailableOutputDevices([speakers], defaultName: "MacBook Speakers")
+        #expect(engine.preferredOutputDeviceID == dac.id)
+        #expect(engine.selectedOutputDeviceID == nil)
+
+        // Plugging the DAC back in automatically restores it.
+        engine.applyAvailableOutputDevices([speakers, dac], defaultName: "MacBook Speakers")
+        #expect(engine.preferredOutputDeviceID == dac.id)
+        #expect(engine.selectedOutputDeviceID == dac.id)
+    }
+
+    @Test("AudioRingBuffer scales limits for >1920-frame high-rate output buffers while keeping 1536/1920 at 48 kHz")
+    func audioRingBufferScalesForLargeOutputBuffers() {
+        let ring = AudioRingBuffer()
+        var left = [Float](repeating: 0, count: 2048)
+        var right = [Float](repeating: 0, count: 2048)
+
+        // First 2048-frame read while empty triggers scaling above 1920 without crashing.
+        _ = ring.readNonInterleaved(left: &left, right: &right, frameCount: 2048, gain: 1.0)
+
+        // Now writing 3072 frames must NOT clamp down to 1536 (which would cause constant underruns on 2048-frame reads).
+        let chunk = [Float](repeating: 0.3, count: 3072 * 2)
+        chunk.withUnsafeBufferPointer { ptr in
+            ring.writeInterleavedStereo(from: ptr.baseAddress!, frameCount: 3072)
+        }
+        #expect(ring.bufferedFrames == 3072)
+
+        let peak = ring.readNonInterleaved(left: &left, right: &right, frameCount: 2048, gain: 1.0)
+        #expect(abs(peak - 0.3) < 0.01)
+        #expect(ring.diagnostics.underruns == 0)
+    }
+
+    @Test("matchAudioDevice does not fall back to unrelated USB audio devices without capture/HDMI keywords")
+    @MainActor
+    func matchAudioDeviceRejectsGenericUSBAudioDevices() {
+        let genericCard = VideoDeviceOption(
+            id: "vid-generic",
+            localizedName: "Generic Grabber",
+            manufacturer: "Generic",
+            isExternal: true,
+            usbLink: nil,
+            formats: []
+        )
+        let shureUSB = AudioDeviceOption(id: "shure-mv7", localizedName: "Shure MV7 USB", manufacturer: "Shure")
+        #expect(CaptureEngine.matchAudioDevice(for: genericCard, in: [shureUSB]) == nil)
     }
 }

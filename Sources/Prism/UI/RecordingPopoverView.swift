@@ -1,4 +1,3 @@
-import AppKit
 import SwiftUI
 
 // MARK: - Capture & Recording Options Popover
@@ -21,24 +20,38 @@ struct RecordingPopoverView: View {
     var isHDRSource: Bool = false
 
     @Environment(\.colorScheme) private var colorScheme
+    @State private var draftCustomBitrate: Int?
+
+    private var bitrateOptions: [DropdownMenuOption<RecordingBitrate>] {
+        RecordingBitrate.allCases.map { bitrate in
+            DropdownMenuOption(
+                value: bitrate,
+                title: bitrate == .custom ? "Custom…" : "\(bitrate.shortLabel) Mbps",
+                showDividerBefore: bitrate == .custom
+            )
+        }
+    }
+
+    private var selectedBitrateTitle: String {
+        recordingConfig.bitrate == .custom
+            ? "Custom"
+            : "\(recordingConfig.effectiveBitrateMbps) Mbps"
+    }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        VStack(alignment: .leading, spacing: 10) {
             Text("Capture & Recording")
                 .font(.headline)
 
-            PopoverSectionCard(spacing: 10) {
-                VStack(alignment: .leading, spacing: 5) {
-                    Text("Screenshot Format")
-                        .font(.caption)
-                        .foregroundStyle(DesignSurfaceTokens.secondaryText(for: colorScheme))
-                    AnimatedSegmentedControl(
-                        options: ScreenshotFormat.allCases,
-                        selection: $recordingConfig.screenshotFormat,
-                        label: { $0.label }
-                    )
-                    .help("PNG saves lossless stills; JPEG creates compact universal photos; HEIC captures high-efficiency HDR-ready stills")
-                }
+            PopoverSectionCard(spacing: 8) {
+                PopoverDropdownRow(
+                    label: "Screenshot Format",
+                    title: recordingConfig.screenshotFormat.label,
+                    options: ScreenshotFormat.allCases.map { DropdownMenuOption(value: $0, title: $0.label) },
+                    selection: $recordingConfig.screenshotFormat,
+                    menuWidth: 136
+                )
+                .help("PNG saves lossless stills (16-bit BT.2100 PQ in HDR); JPEG creates compact universal photos (ISO HDR gain map on macOS 15+); HEIC captures 10-bit HDR-ready stills")
 
                 HStack {
                     Text("Apply Filters & Color")
@@ -52,66 +65,74 @@ struct RecordingPopoverView: View {
                 .help("Apply active GPU shaders, LUTs, aspect override, and color adjustments to saved screenshots; turn off to save raw frames")
             }
 
-            PopoverSectionCard(spacing: 12) {
-                VStack(alignment: .leading, spacing: 5) {
-                    Text("Video Codec")
-                        .font(.caption)
-                        .foregroundStyle(DesignSurfaceTokens.secondaryText(for: colorScheme))
-                    AnimatedSegmentedControl(
-                        options: RecordingCodec.allCases,
-                        selection: $recordingConfig.codec,
-                        label: { $0.rawValue }
-                    )
-                    .help("H.264/HEVC record compact MP4 files (HEVC preserves 10-bit HDR); ProRes 422 writes editing-grade MOV files")
+            PopoverSectionCard(spacing: 8) {
+                PopoverDropdownRow(
+                    label: "Video Codec",
+                    title: recordingConfig.codec.rawValue,
+                    options: RecordingCodec.allCases.map { DropdownMenuOption(value: $0, title: $0.rawValue) },
+                    selection: $recordingConfig.codec,
+                    menuWidth: 136
+                )
+                .help("H.264/HEVC record compact MP4 files (HEVC preserves 10-bit HDR); ProRes 422 writes editing-grade MOV files")
 
-                    if isHDRSource && recordingConfig.codec == .h264 {
-                        Label("HDR source: H.264 records 8-bit, which bands. Choose HEVC or ProRes 422 to keep 10-bit HDR.", systemImage: "exclamationmark.triangle.fill")
-                            .font(.caption)
-                            .foregroundStyle(.orange)
-                            .fixedSize(horizontal: false, vertical: true)
-                    }
+                if isHDRSource && recordingConfig.codec == .h264 {
+                    Label("HDR active: upgrades H.264 to 10-bit HEVC Main10 (.mp4).", systemImage: "info.circle.fill")
+                        .font(.caption2)
+                        .foregroundStyle(.orange)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
 
                 if recordingConfig.codec.supportsBitrateControl {
-                    VStack(alignment: .leading, spacing: 8) {
-                        HStack {
-                            Text("Bitrate")
-                                .font(.caption)
-                                .foregroundStyle(DesignSurfaceTokens.secondaryText(for: colorScheme))
-                            Spacer()
-                            Text("\(recordingConfig.effectiveBitrateMbps) Mbps")
-                                .font(.caption.monospacedDigit())
-                                .foregroundStyle(DesignSurfaceTokens.secondaryText(for: colorScheme))
-                        }
+                    PopoverDropdownRow(
+                        label: "Bitrate",
+                        title: selectedBitrateTitle,
+                        options: bitrateOptions,
+                        selection: $recordingConfig.bitrate,
+                        menuWidth: 136
+                    )
+                    .help("Higher bitrates preserve fast motion detail in recordings; choose Custom to set an exact Mbps target")
 
-                        AnimatedSegmentedControl(
-                            options: RecordingBitrate.allCases,
-                            selection: $recordingConfig.bitrate,
-                            label: { $0.shortLabel }
-                        )
-                        .help("Higher bitrates preserve fast motion detail in recordings; choose Custom to type an exact Mbps target")
+                    if recordingConfig.bitrate == .custom {
+                        let displayedBitrate = draftCustomBitrate ?? recordingConfig.customBitrateMbps
+                        HStack(spacing: 10) {
+                            Slider(
+                                value: Binding(
+                                    get: { Double(displayedBitrate) },
+                                    set: { draftCustomBitrate = Int($0.rounded()) }
+                                ),
+                                in: Double(RecordingConfig.minBitrateMbps)...Double(RecordingConfig.maxBitrateMbps),
+                                onEditingChanged: { editing in
+                                    if !editing {
+                                        if let committed = draftCustomBitrate,
+                                           committed != recordingConfig.customBitrateMbps {
+                                            recordingConfig.customBitrateMbps = committed
+                                        }
+                                        draftCustomBitrate = nil
+                                    }
+                                }
+                            )
+                            .frame(maxWidth: .infinity)
+                            .transaction { $0.animation = nil }
 
-                        if recordingConfig.bitrate == .custom {
-                            HStack(spacing: 10) {
-                                Slider(
-                                    value: Binding(
-                                        get: { Double(recordingConfig.customBitrateMbps) },
-                                        set: { recordingConfig.customBitrateMbps = Int($0.rounded()) }
-                                    ),
-                                    in: Double(RecordingConfig.minBitrateMbps)...Double(RecordingConfig.maxBitrateMbps)
-                                )
-
-                                EditableNumberPill(
-                                    value: $recordingConfig.customBitrateMbps,
-                                    range: RecordingConfig.minBitrateMbps...RecordingConfig.maxBitrateMbps,
-                                    unit: "Mbps",
-                                    numberWidth: 38
-                                )
-                                .help("Click to type an exact recording bitrate in Mbps")
-                            }
+                            EditableNumberPill(
+                                value: Binding(
+                                    get: { draftCustomBitrate ?? recordingConfig.customBitrateMbps },
+                                    set: { newValue in
+                                        draftCustomBitrate = nil
+                                        recordingConfig.customBitrateMbps = newValue
+                                    }
+                                ),
+                                range: RecordingConfig.minBitrateMbps...RecordingConfig.maxBitrateMbps,
+                                unit: "Mbps",
+                                numberWidth: 38
+                            )
+                            .help("Click to type an exact recording bitrate in Mbps")
                         }
                     }
                 }
+
+                Divider()
+                    .opacity(0.35)
 
                 HStack {
                     Text("Apply Filters & Color")
@@ -134,50 +155,61 @@ struct RecordingPopoverView: View {
                         .labelsHidden()
                 }
                 .help("Include the active capture audio input track inside saved video recordings")
+
+                HStack {
+                    Text("Auto-Split on SDR → HDR")
+                        .font(.callout)
+                    Spacer()
+                    Toggle("Auto-Split on SDR → HDR", isOn: $recordingConfig.autoSplitRecordingOnHDRSwitch)
+                        .toggleStyle(.switch)
+                        .controlSize(.small)
+                        .labelsHidden()
+                }
+                .help("Automatically finishes the active SDR recording and starts a new 10-bit HDR clip when a console switches from SDR to HDR mid-recording")
             }
             .disabled(isRecording)
             .opacity(isRecording ? 0.55 : 1.0)
 
-            PopoverSectionCard(spacing: 10) {
-                HStack {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("Instant Replay Buffer")
+            PopoverSectionCard(spacing: 8) {
+                HStack(spacing: 8) {
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text("Instant Replay")
                             .font(.callout)
-                        Text("Rolls last \(replayBufferSeconds)s in background (⌘⇧L to save)")
+                        Text("Rolls last \(replayBufferSeconds)s · ⌘⇧L")
                             .font(.caption2)
                             .foregroundStyle(DesignSurfaceTokens.secondaryText(for: colorScheme))
+                            .lineLimit(1)
                     }
-                    Spacer()
-                    Toggle("Instant Replay Buffer", isOn: $replayBufferEnabled)
+                    Spacer(minLength: 4)
+                    if replayBufferEnabled {
+                        RecessedDropdownMenu(
+                            title: "\(replayBufferSeconds)s",
+                            options: ReplayDurationOption.allCases.map { DropdownMenuOption(value: $0, title: $0.label) },
+                            selection: Binding(
+                                get: { ReplayDurationOption(rawValue: replayBufferSeconds) ?? .sec30 },
+                                set: { replayBufferSeconds = $0.rawValue }
+                            ),
+                            horizontalPadding: 8,
+                            verticalPadding: 4
+                        )
+                        .frame(width: 74)
+                        .help("Rolling Instant Replay buffer duration")
+                    }
+                    Toggle("Instant Replay", isOn: $replayBufferEnabled)
                         .toggleStyle(.switch)
                         .controlSize(.small)
                         .labelsHidden()
                 }
                 .help("Continuously buffers rolling hardware-encoded segments with zero preview latency impact so you can clip the last \(replayBufferSeconds)s on demand")
 
-                if replayBufferEnabled {
-                    if isReplaySuspendedForMemoryPressure {
-                        HStack(spacing: 5) {
-                            Image(systemName: "exclamationmark.triangle.fill")
-                                .font(.caption2)
-                            Text("Paused due to low system memory — resumes automatically")
-                                .font(.caption2)
-                        }
-                        .foregroundStyle(.orange)
+                if replayBufferEnabled && isReplaySuspendedForMemoryPressure {
+                    HStack(spacing: 5) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .font(.caption2)
+                        Text("Paused due to low system memory — resumes automatically")
+                            .font(.caption2)
                     }
-                    VStack(alignment: .leading, spacing: 5) {
-                        Text("Replay Length")
-                            .font(.caption)
-                            .foregroundStyle(DesignSurfaceTokens.secondaryText(for: colorScheme))
-                        AnimatedSegmentedControl(
-                            options: ReplayDurationOption.allCases,
-                            selection: Binding(
-                                get: { ReplayDurationOption(rawValue: replayBufferSeconds) ?? .sec30 },
-                                set: { replayBufferSeconds = $0.rawValue }
-                            ),
-                            label: { $0.label }
-                        )
-                    }
+                    .foregroundStyle(.orange)
                 }
             }
 
@@ -233,7 +265,7 @@ struct RecordingPopoverView: View {
                 }
             }
         }
-        .frame(minWidth: 315, idealWidth: 340, maxWidth: 365)
+        .frame(minWidth: 325, idealWidth: 340, maxWidth: 365)
         .padding(16)
     }
 }

@@ -5,6 +5,8 @@ import Foundation
 public struct BandwidthMonitor: Sendable {
     private var sessionStartDate: Date?
     private var lowFPSConsecutiveTicks = 0
+    private var lowFPSLastDropCount: Int?
+    private var lowFPSLastDropDate: Date?
     private var dropWindowStartDate: Date?
     private var dropWindowStartDrops = 0
     private var dropWindowStartFrames = 0
@@ -16,6 +18,8 @@ public struct BandwidthMonitor: Sendable {
     public mutating func resetWindow(now: Date = Date()) {
         sessionStartDate = now
         lowFPSConsecutiveTicks = 0
+        lowFPSLastDropCount = nil
+        lowFPSLastDropDate = nil
         dropWindowStartDate = nil
         dropWindowStartDrops = 0
         dropWindowStartFrames = 0
@@ -32,6 +36,8 @@ public struct BandwidthMonitor: Sendable {
     public mutating func evaluate(
         snapshot s: LatencySnapshot,
         connectionKind: VideoConnectionKind?,
+        estimatedFormatMbps: Double? = nil,
+        usbLink: USBLinkInfo? = nil,
         now: Date = Date()
     ) -> String? {
         guard autoFallbackAttempts < 2,
@@ -40,19 +46,42 @@ public struct BandwidthMonitor: Sendable {
             return nil
         }
 
-        // Check sustained FPS throttling (< 72% of target for 3.0 seconds).
+        // Check sustained FPS throttling (< 72% of target for 3.5 seconds).
         // Skip built-in, Continuity, and virtual cameras because they legitimately lower FPS
         // in low light or match their host app's render cadence rather than hitting USB bandwidth limits.
+        // Also require concrete bottleneck evidence (recent dropped frames within 1.5 s, irregular/jittery
+        // intervals, or format bandwidth near the USB link ceiling) so a healthy 24/30 fps source inside a
+        // 60 fps UVC mode on a fast link is never mistakenly downgraded — even after an isolated drop or
+        // brief burst whose 3.0 s peak-interval window clears before the 3.5 s threshold.
         let allowLowFPSFallback = connectionKind != .builtInCamera
             && connectionKind != .continuityCamera
             && connectionKind != .virtualCamera
         if allowLowFPSFallback, s.targetFPS >= 45, s.totalFrames > 60, s.fps > 0, s.fps < (s.targetFPS * 0.72) {
-            lowFPSConsecutiveTicks += 1
+            if let last = lowFPSLastDropCount, s.droppedFrames > last {
+                lowFPSLastDropDate = now
+            }
+            lowFPSLastDropCount = s.droppedFrames
+            let hasNewDrops = lowFPSLastDropDate.map { now.timeIntervalSince($0) < 1.5 } ?? false
+            let hasIrregularIntervals = s.frameIntervalMs > 0
+                && s.maxIntervalMs > (s.frameIntervalMs * 1.45)
+            let nearLinkLimit: Bool = {
+                guard let est = estimatedFormatMbps, let link = usbLink, link.speedTier != .unknown else {
+                    return false
+                }
+                return est >= (link.usablePayloadMbps * 0.70)
+            }()
+            if hasNewDrops || hasIrregularIntervals || nearLinkLimit {
+                lowFPSConsecutiveTicks += 1
+            } else {
+                lowFPSConsecutiveTicks = 0
+            }
         } else {
             lowFPSConsecutiveTicks = 0
+            lowFPSLastDropCount = nil
+            lowFPSLastDropDate = nil
         }
 
-        if lowFPSConsecutiveTicks >= 30 {
+        if lowFPSConsecutiveTicks >= 35 {
             return String(format: "Low capture rate (%.1f / %.0f FPS)", s.fps, s.targetFPS)
         }
 

@@ -13,12 +13,12 @@ extension CaptureEngine {
 
     func stopSession(preserveActiveReplayExport: Bool) {
         sessionGeneration &+= 1
+        cancelPendingHDRSplitRestart = true
         if isRecording {
             stopRecording()
         }
-        if !preserveActiveReplayExport && (isReplayBufferActive || replayBufferManager.isArmed) {
-            isReplayBufferActive = false
-            replayBufferManager.stop()
+        if !preserveActiveReplayExport && (isReplayBufferActive || replayBufferManager.isArmed || isSavingReplay || replayBufferManager.hasActiveExport) {
+            stopOrDeferReplayBuffer()
         } else if preserveActiveReplayExport {
             isReplayBufferActive = false
         }
@@ -36,6 +36,7 @@ extension CaptureEngine {
         updateCaptureActivity(isCapturing: false)
         let session = self.session
         let audioSession = self.audioSession
+        let audioEngine = self.audioEngine
         sessionQueue.async {
             if session.isRunning {
                 session.stopRunning()
@@ -43,6 +44,7 @@ extension CaptureEngine {
             if audioSession.isRunning {
                 audioSession.stopRunning()
             }
+            audioEngine.stop()
         }
         isRunning = false
     }
@@ -131,9 +133,14 @@ extension CaptureEngine {
 
             do {
                 let vInput = try AVCaptureDeviceInput(device: videoDevice)
-                if session.canAddInput(vInput) {
-                    session.addInput(vInput)
+                guard session.canAddInput(vInput) else {
+                    throw NSError(
+                        domain: "com.prism.capture",
+                        code: -10,
+                        userInfo: [NSLocalizedDescriptionKey: "Could not add video input for \(videoDevice.localizedName)."]
+                    )
                 }
+                session.addInput(vInput)
 
                 // Configure video format & lock maximum frame rate
                 _ = try Self.applyVideoFormatLock(to: videoDevice, formatIndex: formatIndex)
@@ -150,7 +157,14 @@ extension CaptureEngine {
                 ]
                 videoOutput.setSampleBufferDelegate(videoDelegate, queue: videoQueue)
 
-                if !session.outputs.contains(videoOutput), session.canAddOutput(videoOutput) {
+                if !session.outputs.contains(videoOutput) {
+                    guard session.canAddOutput(videoOutput) else {
+                        throw NSError(
+                            domain: "com.prism.capture",
+                            code: -11,
+                            userInfo: [NSLocalizedDescriptionKey: "Could not add video output to capture session."]
+                        )
+                    }
                     session.addOutput(videoOutput)
                 }
 
@@ -266,6 +280,7 @@ extension CaptureEngine {
                 audioSession.addOutput(audioOutput)
             }
             audioSession.commitConfiguration()
+            audioEngine.beginAcceptingInput()
             if !audioSession.isRunning {
                 audioSession.startRunning()
             }
