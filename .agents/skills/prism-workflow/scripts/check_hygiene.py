@@ -54,7 +54,7 @@ GENERIC_PARENT_DIRS = {
     "work", "workspace", "src", "source", "sources", "repo", "repos",
     "code", "project", "projects", "documents", "desktop", "downloads",
     "tmp", "temp", "var", "opt", "home", "users", "runner", "a", "s",
-    "project prism", "prism",
+    "project prism", "prism", "prism-capture",
 }
 
 # Exact placeholder tokens allowed in specific documentation/test files.
@@ -105,7 +105,11 @@ def detect_host_identifiers(root: pathlib.Path) -> tuple[str | None, str | None,
     parent_name = root.parent.name
     parent_check = (
         parent_name
-        if (len(parent_name) >= 5 and parent_name.lower() not in GENERIC_PARENT_DIRS)
+        if (
+            len(parent_name) >= 5
+            and parent_name.lower() not in GENERIC_PARENT_DIRS
+            and parent_name.lower() != root.name.lower()
+        )
         else None
     )
     return home_check, user_check, parent_check
