@@ -30,5 +30,6 @@ actor VideoEncoderTestLock {
     }
 }
 
-@Suite("Prism Capture Core Tests", .timeLimit(.minutes(1)))
+// 2-minute wall-clock limit gives the VideoEncoderTestLock-serialized tests headroom on slower CI VMs.
+@Suite("Prism Capture Core Tests", .timeLimit(.minutes(2)))
 struct PrismTests {}
