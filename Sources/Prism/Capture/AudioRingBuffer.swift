@@ -3,10 +3,10 @@ import os
 
 /// Low-latency stereo circular buffer with jitter prebuffering and smooth drift clamping.
 ///
-/// The reader is CoreAudio's real-time render thread, so it never blocks: it takes the lock with
-/// `os_unfair_lock_trylock` (with a bounded 100 µs retry) and outputs silence for that one cycle
-/// if the writer happens to hold it. The lock is an `os_unfair_lock` (which donates priority to
-/// its owner, unlike `NSLock`), and the writer's critical section is a bounded two-segment copy.
+/// The reader runs on CoreAudio's real-time render thread and never blocks indefinitely: it takes
+/// the lock via `os_unfair_lock_trylock` with a bounded 100 µs retry budget (< 1% of a 10.7 ms
+/// audio quantum) and outputs silence for that cycle if the writer still holds the lock. The lock
+/// is an `os_unfair_lock` (priority-donating), and the writer's critical section is a bounded copy.
 ///
 /// Synchronization:
 /// - `lockPtr` (`os_unfair_lock`): guards `storage`, `writeIndex`, `readIndex`, `availableFrames`,
@@ -64,7 +64,7 @@ public final class AudioRingBuffer: @unchecked Sendable {
     public init(
         capacityFrames: Int = 32768,
         prebufferFrames: Int = 512,
-        // 1536/1920 chosen for lowest latency (AUDIT_2026-12-02 P9, AUDIT_2026-12-03 R2)
+        // 1536/1920 (~32–40 ms at 48 kHz) balances minimal latency with USB audio jitter headroom
         maxBufferedFrames: Int = 1920,
         targetClampFrames: Int = 1536
     ) {

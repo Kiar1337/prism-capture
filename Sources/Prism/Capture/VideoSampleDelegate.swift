@@ -218,10 +218,12 @@ final class VideoSampleDelegate: NSObject, AVCaptureVideoDataOutputSampleBufferD
             // Immediately replace the pool-backed reference with an off-pool copy so freezing
             // indefinitely never starves AVFoundation's capture buffer pool.
             snapshotQueue.async { [weak self] in
-                guard let self, let copied = Self.copyPixelBuffer(copyJob.buffer.value) else { return }
-                let boxedCopy = UncheckedSendableBox(copied)
+                guard let self else { return }
+                let boxedCopy = Self.copyPixelBuffer(copyJob.buffer.value).map(UncheckedSendableBox.init)
                 self.controlState.withLock { state in
                     if state.isFrozen && state.freezeGeneration == copyJob.generation {
+                        // Replace with off-pool copy, or drop the pool reference if allocation failed
+                        // so a failed copy never pins an AVFoundation capture-pool buffer indefinitely.
                         state.frozenPixelBuffer = boxedCopy
                     }
                 }
@@ -379,10 +381,11 @@ final class VideoSampleDelegate: NSObject, AVCaptureVideoDataOutputSampleBufferD
 
         if captureFreezeFrame && frozen {
             snapshotQueue.async { [weak self] in
-                guard let self, let copied = Self.copyPixelBuffer(boxedPixelBuffer.value) else { return }
-                let boxedCopy = UncheckedSendableBox(copied)
+                guard let self else { return }
+                let boxedCopy = Self.copyPixelBuffer(boxedPixelBuffer.value).map(UncheckedSendableBox.init)
                 self.controlState.withLock { state in
                     if state.isFrozen && state.freezeGeneration == freezeGen {
+                        // Replace with off-pool copy, or release the pool buffer if copying failed.
                         state.frozenPixelBuffer = boxedCopy
                     }
                 }

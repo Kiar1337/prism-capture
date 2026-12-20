@@ -17,7 +17,9 @@ struct PrismSettingsView: View {
     @Binding var accentColor: AccentColorPreference
 
     @Environment(\.prismAccent) private var prismAccent
+    @AppStorage("prism.animatedHomeBackdrop") private var animatedHomeBackdrop: Bool = true
     @State private var draftCustomBitrate: Int?
+    @State private var sourceSearchText = ""
 
     private var currentPreferences: AppPreferences {
         settings.preferences(with: engine)
@@ -53,6 +55,9 @@ struct PrismSettingsView: View {
                 Tab("General", systemImage: "gearshape") {
                     generalTab
                 }
+                Tab("Sources", systemImage: "video") {
+                    sourcesTab
+                }
                 Tab("Recording", systemImage: "record.circle") {
                     recordingTab
                 }
@@ -62,6 +67,11 @@ struct PrismSettingsView: View {
                 generalTab
                     .tabItem {
                         Label("General", systemImage: "gearshape")
+                    }
+
+                sourcesTab
+                    .tabItem {
+                        Label("Sources", systemImage: "video")
                     }
 
                 recordingTab
@@ -123,6 +133,12 @@ struct PrismSettingsView: View {
                         }
                     }
                 }
+
+                settingsToggle(
+                    "Animated Home Backdrop",
+                    subtitle: "Uses a subtle animated backdrop on the Home screen; turn off for a static gradient",
+                    isOn: $animatedHomeBackdrop
+                )
             }
 
             Section("Viewing & Performance") {
@@ -156,10 +172,6 @@ struct PrismSettingsView: View {
                     subtitle: "Keeps the capture window above other apps · ⌘T",
                     isOn: $settings.alwaysOnTop
                 )
-            }
-
-            Section("Sources") {
-                sourcesVisibilityRows
             }
 
             Section("Permissions") {
@@ -360,67 +372,167 @@ struct PrismSettingsView: View {
         .formStyle(.grouped)
     }
 
-    // MARK: - Helpers
+    // MARK: - Sources Tab
 
-    @ViewBuilder
-    private var sourcesVisibilityRows: some View {
+    private var sourcesTab: some View {
+        let query = sourceSearchText.trimmingCharacters(in: .whitespacesAndNewlines)
         let connectedIDs = Set(engine.videoDevices.map(\.id))
         let disconnectedHidden = settings.hiddenVideoSources.filter { !connectedIDs.contains($0.id) }
+        let filteredConnected = query.isEmpty
+            ? engine.videoDevices
+            : engine.videoDevices.filter {
+                $0.localizedName.localizedCaseInsensitiveContains(query)
+                    || $0.connectionSubtitle.localizedCaseInsensitiveContains(query)
+            }
+        let filteredDisconnected = query.isEmpty
+            ? disconnectedHidden
+            : disconnectedHidden.filter { $0.name.localizedCaseInsensitiveContains(query) }
+        let totalCount = engine.videoDevices.count + disconnectedHidden.count
+        let hiddenCount = settings.hiddenVideoSources.count
 
-        if engine.videoDevices.isEmpty && disconnectedHidden.isEmpty {
-            Text("No video sources detected.")
-                .font(.callout)
-                .foregroundStyle(.secondary)
-        } else {
-            ForEach(engine.videoDevices) { device in
-                Toggle(isOn: Binding(
-                    get: { !settings.isVideoSourceHidden(device.id) },
-                    set: { show in
-                        settings.setVideoSourceHidden(!show, id: device.id, name: device.localizedName)
-                    }
-                )) {
-                    HStack(spacing: 8) {
-                        Image(systemName: device.connectionKind.symbolName)
-                            .foregroundStyle(.secondary)
-                            .frame(width: 18)
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(device.localizedName)
-                                .lineLimit(1)
-                            Text(device.connectionSubtitle)
+        return VStack(spacing: 0) {
+            HStack(spacing: 8) {
+                HStack(spacing: 6) {
+                    Image(systemName: "magnifyingglass")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    TextField("Search video sources…", text: $sourceSearchText)
+                        .textFieldStyle(.plain)
+                        .font(.callout)
+                    if !sourceSearchText.isEmpty {
+                        Button {
+                            sourceSearchText = ""
+                        } label: {
+                            Image(systemName: "xmark.circle.fill")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
-                                .lineLimit(1)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("Clear search")
+                    }
+                }
+                .padding(.horizontal, 9)
+                .padding(.vertical, 6)
+                .background(.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .strokeBorder(.primary.opacity(0.12), lineWidth: 0.75)
+                )
+
+                Button {
+                    engine.refreshDevices(autoSelectIfNeeded: false)
+                } label: {
+                    Image(systemName: "arrow.clockwise")
+                        .font(.callout)
+                }
+                .adaptiveGlassButton()
+                .controlSize(.small)
+                .accessibilityLabel("Refresh video sources")
+                .help("Refresh connected video sources")
+
+                if hiddenCount > 0 {
+                    Button("Show All") {
+                        settings.hiddenVideoSources.removeAll()
+                    }
+                    .adaptiveGlassButton()
+                    .controlSize(.small)
+                    .help("Show all hidden video sources")
+                }
+            }
+            .padding(.horizontal, 18)
+            .padding(.top, 14)
+            .padding(.bottom, 10)
+
+            Divider()
+
+            Form {
+                if totalCount == 0 {
+                    Section {
+                        Text("No video sources detected.")
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                    }
+                } else if filteredConnected.isEmpty && filteredDisconnected.isEmpty {
+                    Section {
+                        HStack {
+                            Text("No video sources match \"\(query)\".")
+                                .font(.callout)
+                                .foregroundStyle(.secondary)
+                            Spacer()
+                            Button("Clear Search") {
+                                sourceSearchText = ""
+                            }
+                            .adaptiveGlassButton()
+                            .controlSize(.small)
+                        }
+                    }
+                } else {
+                    if !filteredConnected.isEmpty {
+                        Section {
+                            ForEach(filteredConnected) { device in
+                                Toggle(isOn: Binding(
+                                    get: { !settings.isVideoSourceHidden(device.id) },
+                                    set: { show in
+                                        settings.setVideoSourceHidden(!show, id: device.id, name: device.localizedName)
+                                    }
+                                )) {
+                                    HStack(spacing: 8) {
+                                        Image(systemName: device.connectionKind.symbolName)
+                                            .foregroundStyle(.secondary)
+                                            .frame(width: 18)
+                                        VStack(alignment: .leading, spacing: 2) {
+                                            Text(device.localizedName)
+                                                .lineLimit(1)
+                                            Text(device.connectionSubtitle)
+                                                .font(.caption)
+                                                .foregroundStyle(.secondary)
+                                                .lineLimit(1)
+                                        }
+                                    }
+                                }
+                            }
+                        } header: {
+                            Text("Connected (\(filteredConnected.count))")
+                        } footer: {
+                            Text("Hidden sources are omitted from the Home launcher and control bar. Saved presets and active capture sessions are unaffected.")
+                        }
+                    }
+
+                    if !filteredDisconnected.isEmpty {
+                        Section("Disconnected · Hidden (\(filteredDisconnected.count))") {
+                            ForEach(filteredDisconnected) { hidden in
+                                Toggle(isOn: Binding(
+                                    get: { false },
+                                    set: { show in
+                                        if show {
+                                            settings.setVideoSourceHidden(false, id: hidden.id, name: hidden.name)
+                                        }
+                                    }
+                                )) {
+                                    HStack(spacing: 8) {
+                                        Image(systemName: "video.slash")
+                                            .foregroundStyle(.secondary)
+                                            .frame(width: 18)
+                                        VStack(alignment: .leading, spacing: 2) {
+                                            Text(hidden.name)
+                                                .lineLimit(1)
+                                            Text("Disconnected · Hidden")
+                                                .font(.caption)
+                                                .foregroundStyle(.secondary)
+                                                .lineLimit(1)
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
                 }
             }
-
-            ForEach(disconnectedHidden) { hidden in
-                Toggle(isOn: Binding(
-                    get: { false },
-                    set: { show in
-                        if show {
-                            settings.setVideoSourceHidden(false, id: hidden.id, name: hidden.name)
-                        }
-                    }
-                )) {
-                    HStack(spacing: 8) {
-                        Image(systemName: "video.slash")
-                            .foregroundStyle(.secondary)
-                            .frame(width: 18)
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(hidden.name)
-                                .lineLimit(1)
-                            Text("Disconnected · Hidden")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                                .lineLimit(1)
-                        }
-                    }
-                }
-            }
+            .formStyle(.grouped)
         }
     }
+
+    // MARK: - Helpers
 
     private func settingsToggle(
         _ title: String,

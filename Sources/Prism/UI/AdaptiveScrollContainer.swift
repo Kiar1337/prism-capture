@@ -158,8 +158,8 @@ struct AdaptiveScrollContainer<Content: View>: View {
             top: needsScroll ? topFade : 0,
             bottom: needsScroll ? bottomFade : 0
         )
-        .frame(height: contentHeight > 0 ? min(effectiveContentHeight, maxHeight) : nil)
-        .frame(maxHeight: maxHeight)
+        .frame(height: contentHeight > 0 ? min(effectiveContentHeight, maxHeight) : nil, alignment: .top)
+        .frame(maxHeight: maxHeight, alignment: .top)
         .overlay(alignment: .trailing) {
             if showsIndicators && needsScroll {
                 LiquidOverlayScrollbar(

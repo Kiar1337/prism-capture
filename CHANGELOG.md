@@ -8,6 +8,14 @@ All notable changes to **Prism Capture** are documented here.
 
 ---
 
+## v0.6.1 (Build 17) — 2026-12-19 (QoL Hotfix)
+
+- Balanced the Home screen layout by top-aligning the Sources and Presets lists, centering header controls, and refining the Home title and top spacing.
+- Added an **Animated Home Backdrop** toggle in Settings → General → Appearance (turn off for a static gradient).
+- Moved video source visibility into its own scrollable **Sources** tab in Settings with search, Refresh, and **Show All**.
+- Fixed a rendering hiccup when switching between System and app accent colors.
+- Made macOS menu pruning locale-safe, released capture-pool buffers if a freeze-frame copy fails, deduplicated concurrent Metal pipeline compiles, and improved notarization error logging in `build_app.sh`.
+
 ## v0.6.0 (Build 16) — 2026-12-19 (HDR Pipeline, Click-to-Preview Home, Hidden Sources & Audit Hardening)
 
 - **Smooth HDR Tone-Map Shoulder:** Replaced the discontinuous tone-map knee at `peak == headroom` in `Shaders.metal` with a C1-continuous Reinhard shoulder for SDR/EDR display output, while keeping HDR10 PQ recordings (`outputMode = 3`) unclipped up to 10,000 nits.

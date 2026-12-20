@@ -145,7 +145,8 @@ struct HomeLauncherView: View {
                         .frame(width: containerWidth, alignment: .topLeading)
                     }
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
-                    .padding(.vertical, 20)
+                    .padding(.top, 28)
+                    .padding(.bottom, 20)
                 } else {
                     ScrollView(.vertical, showsIndicators: true) {
                         AdaptiveGlassContainer(spacing: 4) {
@@ -199,7 +200,7 @@ struct HomeLauncherView: View {
     // MARK: - Header
 
     private var headerBar: some View {
-        HStack(alignment: .bottom, spacing: 12) {
+        HStack(alignment: .center, spacing: 12) {
             VStack(alignment: .leading, spacing: 3) {
                 prismWordmark
                 Text(homeTab == .sources ? "Choose a video source" : "Saved configurations")
@@ -243,49 +244,21 @@ struct HomeLauncherView: View {
         .padding(.horizontal, 4)
     }
 
-    /// Luminous glass-refraction wordmark: crisp high-contrast primary letterforms with
-    /// subtle chromatic cyan/magenta optical dispersion and specular glass sheen.
+    /// Clean frosted-glass wordmark without colored glow or chromatic blur fringes.
     private var prismWordmark: some View {
         let isDark = (colorScheme == .dark)
-        let titleFont = Font.system(size: 28, weight: .bold, design: .default)
-        return ZStack(alignment: .leading) {
-            // Subtle optical dispersion fringes (cyan left-up, magenta right-down)
-            Text("Prism Capture")
-                .font(titleFont)
-                .foregroundStyle(PrismTheme.cyan.opacity(isDark ? 0.36 : 0.28))
-                .offset(x: -0.85, y: -0.45)
-                .blur(radius: 1.0)
-
-            Text("Prism Capture")
-                .font(titleFont)
-                .foregroundStyle(PrismTheme.magenta.opacity(isDark ? 0.30 : 0.24))
-                .offset(x: 0.85, y: 0.45)
-                .blur(radius: 1.0)
-
-            // Crisp readable glass-sheen foreground
-            Text("Prism Capture")
-                .font(titleFont)
-                .foregroundStyle(
-                    LinearGradient(
-                        colors: isDark
-                            ? [
-                                Color.white,
-                                Color(red: 0.90, green: 0.96, blue: 1.0),
-                                Color(red: 0.84, green: 0.89, blue: 1.0)
-                            ]
-                            : [
-                                Color(red: 0.08, green: 0.11, blue: 0.18),
-                                Color(red: 0.14, green: 0.22, blue: 0.38),
-                                Color(red: 0.20, green: 0.16, blue: 0.36)
-                            ],
-                        startPoint: .top,
-                        endPoint: .bottom
-                    )
+        return Text("Prism Capture")
+            .font(.system(size: 28, weight: .bold, design: .default))
+            .foregroundStyle(
+                LinearGradient(
+                    colors: isDark
+                        ? [Color.white.opacity(0.96), Color.white.opacity(0.76)]
+                        : [Color.primary.opacity(0.92), Color.primary.opacity(0.68)],
+                    startPoint: .top,
+                    endPoint: .bottom
                 )
-                .shadow(color: PrismTheme.cyan.opacity(isDark ? 0.22 : 0.12), radius: 8, x: -2, y: 0)
-                .shadow(color: PrismTheme.magenta.opacity(isDark ? 0.18 : 0.10), radius: 8, x: 2, y: 1)
-        }
-        .accessibilityLabel("Prism Capture")
+            )
+            .accessibilityLabel("Prism Capture")
     }
 
     // MARK: - Live Device Preview Panel
@@ -583,7 +556,7 @@ struct HomeLauncherView: View {
                         Text("All Video Sources Hidden")
                             .font(.headline)
                             .foregroundStyle(.primary)
-                        Text("Every connected video source is hidden. Show sources in Settings > General.")
+                        Text("Every connected video source is hidden. Show sources in Settings > Sources.")
                             .font(.callout)
                             .foregroundStyle(.secondary)
                             .multilineTextAlignment(.center)
@@ -686,6 +659,9 @@ struct HomeLauncherView: View {
                             }
                         }
                         .padding(10)
+                    }
+                    if fillHeight {
+                        Spacer(minLength: 0)
                     }
                 }
             }
@@ -888,6 +864,9 @@ struct HomeLauncherView: View {
                                 )
                             }
                         }
+                    }
+                    if fillHeight {
+                        Spacer(minLength: 0)
                     }
                 }
             }

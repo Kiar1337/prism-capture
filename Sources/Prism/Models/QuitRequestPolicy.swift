@@ -4,10 +4,10 @@ import Darwin
 import Foundation
 import Security
 
-/// Decides whether a Quit Apple Event is the App Intents daemon's idle-lease cleanup (see AUDIT R11)
-/// rather than a quit the user or the system asked for.
+/// Decides whether a Quit Apple Event is the App Intents daemon's idle-lease cleanup
+/// rather than a quit requested by the user or by macOS logout/restart/shutdown.
 enum QuitRequestPolicy {
-    /// Executable names whose Quit we decline. Confirmed from the 2026-12-03 incident and repro.
+    /// System daemon executable names whose unprompted idle-lease Quit we decline.
     static let declinedSenderNames: Set<String> = ["linkd"]
     /// Only system binaries qualify; a user-writable binary named "linkd" must never qualify.
     static let systemPathPrefixes = ["/usr/libexec/", "/System/"]

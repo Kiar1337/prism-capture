@@ -148,13 +148,10 @@ extension EnvironmentValues {
 struct OptionalTintModifier: ViewModifier {
     let color: Color?
 
-    @ViewBuilder
     func body(content: Content) -> some View {
-        if let color {
-            content.tint(color)
-        } else {
-            content
-        }
+        // Passing `Color?` directly to `.tint(_:)` keeps SwiftUI view identity stable when toggling
+        // between System (`nil`) and an app accent override so Metal views are never torn down.
+        content.tint(color)
     }
 }
 

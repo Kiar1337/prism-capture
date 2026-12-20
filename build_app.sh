@@ -211,12 +211,22 @@ if [ -n "${PRISM_SIGN_IDENTITY:-}" ]; then
 
     if [ -n "${PRISM_NOTARY_PROFILE:-}" ]; then
         NOTARY_ZIP="$BUILD_DIR/Prism-Capture-notary.zip"
-        rm -f "$NOTARY_ZIP"
+        NOTARY_JSON="$BUILD_DIR/notary-result.json"
+        rm -f "$NOTARY_ZIP" "$NOTARY_JSON"
         echo "Submitting $APP_BUNDLE for notarization (profile: $PRISM_NOTARY_PROFILE)..."
-        ditto -c -k --keepParent "$APP_BUNDLE" "$NOTARY_ZIP"
-        xcrun notarytool submit "$NOTARY_ZIP" --keychain-profile "$PRISM_NOTARY_PROFILE" --wait
-        rm -f "$NOTARY_ZIP"
+        ditto -c -k --norsrc --keepParent "$APP_BUNDLE" "$NOTARY_ZIP"
+        if ! xcrun notarytool submit "$NOTARY_ZIP" --keychain-profile "$PRISM_NOTARY_PROFILE" --wait --output-format json >"$NOTARY_JSON"; then
+            SUBMISSION_ID="$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(d.get("id",""))' "$NOTARY_JSON" 2>/dev/null || true)"
+            echo "ERROR: Notarization failed." >&2
+            if [ -n "$SUBMISSION_ID" ]; then
+                xcrun notarytool log "$SUBMISSION_ID" --keychain-profile "$PRISM_NOTARY_PROFILE" >&2 || true
+            fi
+            rm -f "$NOTARY_ZIP" "$NOTARY_JSON"
+            exit 1
+        fi
+        rm -f "$NOTARY_ZIP" "$NOTARY_JSON"
         xcrun stapler staple "$APP_BUNDLE"
+        xcrun stapler validate "$APP_BUNDLE"
     fi
 else
     if [ -d "$RESOURCE_BUNDLE" ]; then

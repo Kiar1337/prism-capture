@@ -802,7 +802,8 @@ extension PrismTests {
         let decoded = try JSONDecoder().decode(DisplaySettings.self, from: data)
         #expect(decoded.scalingFilter == .metalFX)
 
-        guard let renderer = MetalRenderer(), renderer.isMetalFXSupported else {
+        let renderer = try #require(MetalRenderer())
+        guard renderer.isMetalFXSupported else {
             return
         }
         renderer.setScalingFilter(.metalFX)
@@ -1295,7 +1296,7 @@ extension PrismTests {
 
     @Test("Stage A NV12 chroma matches direct Pixel path when Pixel filter + Blend deinterlace is active")
     func stageANV12PixelChromaParity() throws {
-        guard let renderer = MetalRenderer() else { return }
+        let renderer = try #require(MetalRenderer())
 
         let attrs: [String: Any] = [kCVPixelBufferMetalCompatibilityKey as String: true]
         var nv12Buf: CVPixelBuffer?

@@ -64,9 +64,6 @@ final class PrismAppDelegate: NSObject, NSApplicationDelegate {
             if let existingHelp = NSApp.helpMenu, item.submenu === existingHelp {
                 return true
             }
-            if item.title == "Help" {
-                return true
-            }
             return item.submenu?.items.contains {
                 $0.title == "Prism Capture Help" || $0.keyEquivalent == "?"
             } ?? false
@@ -76,11 +73,26 @@ final class PrismAppDelegate: NSObject, NSApplicationDelegate {
             NSApp.helpMenu = helpSubmenu
         }
 
-        let allowedMenuTitles: Set<String> = ["Edit", "Capture", "View", "Window", "Help"]
-        // Keep App, Edit (required for ⌘C/⌘V/⌘X/⌘A/⌘Z in text fields), Capture, View, Window, and Help menus; strip unused SwiftUI File menu.
-        for item in mainMenu.items
-        where item !== appMenuItem && item !== helpMenuItem && !allowedMenuTitles.contains(item.title) {
-            mainMenu.removeItem(item)
+        // Remove only SwiftUI's unused default File menu without matching localized English menu
+        // titles, so non-English macOS locales keep Edit, View, Window, and Help intact.
+        let editActions: Set<String> = ["copy:", "paste:", "cut:", "selectAll:", "undo:"]
+        let fileActions: Set<String> = ["performClose:", "newWindowForTab:", "saveDocument:", "print:"]
+        let appDefinedMenus: Set<String> = ["Capture", "View"]
+
+        for item in mainMenu.items {
+            guard item !== appMenuItem,
+                  item !== helpMenuItem,
+                  item.submenu !== NSApp.windowsMenu,
+                  !appDefinedMenus.contains(item.title),
+                  let submenu = item.submenu else {
+                continue
+            }
+            let actions = Set(submenu.items.compactMap { $0.action.map(NSStringFromSelector) })
+            let isEditMenu = !actions.isDisjoint(with: editActions)
+            let isFileMenu = !actions.isDisjoint(with: fileActions) || submenu.items.isEmpty
+            if isFileMenu && !isEditMenu {
+                mainMenu.removeItem(item)
+            }
         }
     }
 }

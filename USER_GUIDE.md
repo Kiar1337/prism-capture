@@ -1,6 +1,6 @@
 # Prism Capture — macOS User Guide
 
-**Version 0.6.0 • Native macOS 14+ Zero-Copy Metal & CoreAudio Capture**
+**Version 0.6.1 • Native macOS 14+ Zero-Copy Metal & CoreAudio Capture**
 
 > **Quick Start:** Plug your USB-C / UVC capture card into a USB 3.0+ (5 Gbps or faster) port, pick it under **Sources**, and click **Launch Capture**. Press `⌘I` for live telemetry, `⌘S` for screenshots, `⌘⇧R` to record, or `⌘,` for Settings.
 

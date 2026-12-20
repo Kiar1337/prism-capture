@@ -22,7 +22,7 @@ Zero third-party dependencies — Apple system frameworks only.
 ## Requirements
 
 - **Runtime:** macOS 14.0 or later (adaptive Liquid Glass UI on macOS 26+, material fallback on macOS 14–15)
-- **Building from source:** Xcode 26 or later (macOS 26 SDK) and Swift 6
+- **Building from source:** Xcode 26 or later (tested on Xcode 26 & 27) and Swift 6
 - **Hardware:** Any macOS-compatible USB-C / UVC capture card (USB 3.0+ recommended for uncompressed 1080p60+)
 
 ## Building & Running

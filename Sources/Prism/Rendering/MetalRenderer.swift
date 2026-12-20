@@ -246,6 +246,9 @@ public final class MetalRenderer: Sendable {
     /// Whether this GPU supports Apple MetalFX spatial upscaling (`MTLFXSpatialScaler`).
     public let isMetalFXSupported: Bool
     private let pipelineCache = MutexBox(PipelineCacheState())
+    /// Serializes cold-start pipeline compilation on cache misses so background pre-warm and live
+    /// rendering never compile the same specialization key concurrently. Cache hits stay fast.
+    private let pipelineCompileLock = UncheckedSendableBox(NSLock())
     /// One context per output: the live preview, processed snapshots, and processed recording frames.
     let previewPath: RenderPath
     let snapshotPath: RenderPath
@@ -448,6 +451,11 @@ public final class MetalRenderer: Sendable {
         if let cached = pipelineCache.withLock({ $0.unpack[key] }) {
             return cached
         }
+        pipelineCompileLock.value.lock()
+        defer { pipelineCompileLock.value.unlock() }
+        if let cached = pipelineCache.withLock({ $0.unpack[key] }) {
+            return cached
+        }
 
         let constants = MTLFunctionConstantValues()
         var deinterlace = key.deinterlaceMode
@@ -498,6 +506,11 @@ public final class MetalRenderer: Sendable {
     }
 
     func displayPipeline(for key: DisplayPipelineKey) -> MTLRenderPipelineState? {
+        if let cached = pipelineCache.withLock({ $0.display[key] }) {
+            return cached
+        }
+        pipelineCompileLock.value.lock()
+        defer { pipelineCompileLock.value.unlock() }
         if let cached = pipelineCache.withLock({ $0.display[key] }) {
             return cached
         }
@@ -556,6 +569,11 @@ public final class MetalRenderer: Sendable {
     }
 
     func halationPipeline(for key: HalationPipelineKey) -> MTLRenderPipelineState? {
+        if let cached = pipelineCache.withLock({ $0.halation[key] }) {
+            return cached
+        }
+        pipelineCompileLock.value.lock()
+        defer { pipelineCompileLock.value.unlock() }
         if let cached = pipelineCache.withLock({ $0.halation[key] }) {
             return cached
         }

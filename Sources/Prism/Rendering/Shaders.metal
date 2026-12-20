@@ -1,8 +1,8 @@
 #include <metal_stdlib>
 using namespace metal;
 
-// Compile-time specialization constants eliminate dead branches and slash register pressure
-// on Apple Silicon GPUs (6x-24x faster at 4K/4.5K/5K Retina with identical visual output).
+// Compile-time specialization constants eliminate dead branches and reduce register pressure
+// on Apple Silicon GPUs when only a subset of display and effect stages are active.
 constant uint FC_DEINTERLACE_MODE [[function_constant(0)]];  // 0 = Off, 1 = Blend, 2 = Bob
 constant uint FC_COMPOSITE_MODE   [[function_constant(1)]];  // 0 = Off, 1 = Mild, 2 = Strong
 constant uint FC_FILTER_MODE      [[function_constant(2)]];  // 0 = Bicubic, 1 = Smooth, 2 = Pixel
@@ -867,7 +867,7 @@ inline half3 applyCRTOpticsHalf(half3 displayRGB,
     half eotfGamma = half(eotfGammaF);
 
     // Merge sRGB->linear (gamma 2.4) and CRT EOTF (1.0 + 0.10*crtStrength) continuously across
-    // the sRGB threshold so dark shades below 0.04045 stay strictly monotonic (T6).
+    // the sRGB threshold so dark shades below 0.04045 stay strictly monotonic.
     half3 linearCol;
     if (isLinearHDR) {
         linearCol = pow(max(displayRGB, half(0.0)), half3(eotfGamma));
@@ -890,7 +890,7 @@ inline half3 applyCRTOpticsHalf(half3 displayRGB,
     }
 
     // Compute scanline and phosphor grille geometry in source coordinates so 90°/270° TATE
-    // rotation and anamorphic/overscan cropping stay aligned with the source's scanlines (T16).
+    // rotation and anamorphic/overscan cropping stay aligned with the source's scanlines.
     bool swapsAxes = FC_HAS_TRANSFORM && ((u.transformFlags & 1u) != 0u);
     float quadW = max(float(max(u.targetWidth, 12u)) * u.scale.x, 2.0);
     float quadH = max(float(max(u.targetHeight, 2u)) * u.scale.y, 2.0);

@@ -16,13 +16,14 @@ import SwiftUI
 struct PrismAuroraBackgroundView: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @AppStorage("prism.animatedHomeBackdrop") private var animatedHomeBackdrop: Bool = true
     @State private var pipelineReady = PrismAuroraMetalRepresentable.Coordinator.isPipelineReady
 
     var body: some View {
         ZStack {
             fallbackGradient
 
-            if pipelineReady {
+            if animatedHomeBackdrop && pipelineReady {
                 PrismAuroraMetalRepresentable(
                     isDark: colorScheme == .dark,
                     reduceMotion: reduceMotion
@@ -30,8 +31,8 @@ struct PrismAuroraBackgroundView: View {
                 .allowsHitTesting(false)
             }
         }
-        .task {
-            if !pipelineReady {
+        .task(id: animatedHomeBackdrop) {
+            if animatedHomeBackdrop && !pipelineReady {
                 pipelineReady = await PrismAuroraMetalRepresentable.Coordinator.preparePipelineAsync()
             }
         }
