@@ -271,6 +271,29 @@ public final class AudioEngine: NSObject, AVCaptureAudioDataOutputSampleBufferDe
     }
 
     public func stop() {
+        let detached = detachForStop()
+        detached.engine?.stop()
+        if let node = detached.node {
+            detached.engine?.detach(node)
+        }
+    }
+
+    /// Resets audio state immediately and tears down `AVAudioEngine` on `engineQueue` so callers
+    /// on `@MainActor` never block on CoreAudio teardown.
+    public func stopAsync() {
+        let detached = detachForStop()
+        guard let engine = detached.engine else { return }
+        let boxedEngine = UncheckedSendableBox(engine)
+        let boxedNode = detached.node.map(UncheckedSendableBox.init)
+        engineQueue.async {
+            boxedEngine.value.stop()
+            if let node = boxedNode?.value {
+                boxedEngine.value.detach(node)
+            }
+        }
+    }
+
+    private func detachForStop() -> (engine: AVAudioEngine?, node: AVAudioSourceNode?) {
         engineState.withLock { state in
             state.isAcceptingInput = false
             state.shouldBeRunning = false
@@ -281,7 +304,7 @@ public final class AudioEngine: NSObject, AVCaptureAudioDataOutputSampleBufferDe
             state.startupRetryCount = 0
             resetRebuildBackoffLocked(&state)
             fastStartState.withLock { $0.isAcceptingInput = false }
-            stopLocked(&state, clearRingBuffer: true)
+            return detachEngineLocked(&state, clearRingBuffer: true)
         }
     }
 
@@ -326,7 +349,7 @@ public final class AudioEngine: NSObject, AVCaptureAudioDataOutputSampleBufferDe
     }
 
     private func rebuildEngineOnQueue() {
-        let params: (sampleRate: Double, preferredUID: String?, previousDeviceID: AudioDeviceID)? = engineState.withLock { state in
+        let params: (sampleRate: Double, preferredUID: String?, previousDeviceID: AudioDeviceID, oldEngine: AVAudioEngine?, oldNode: AVAudioSourceNode?)? = engineState.withLock { state in
             guard state.shouldBeRunning else {
                 state.isRebuildScheduled = false
                 state.needsPostBuildRebuild = false
@@ -335,14 +358,18 @@ public final class AudioEngine: NSObject, AVCaptureAudioDataOutputSampleBufferDe
             let sampleRate = state.desiredSampleRate > 0 ? state.desiredSampleRate : 48000
             let preferredUID = state.selectedOutputDeviceUID
             let previousDeviceID = state.activeOutputDeviceID
-            stopLocked(&state, clearRingBuffer: false)
+            let detached = detachEngineLocked(&state, clearRingBuffer: false)
             state.isRebuildScheduled = false
             state.isRebuildInProgress = true
             state.needsPostBuildRebuild = false
             state.buildingSampleRate = sampleRate
-            return (sampleRate, preferredUID, previousDeviceID)
+            return (sampleRate, preferredUID, previousDeviceID, detached.engine, detached.node)
         }
-        guard let (sampleRate, preferredUID, previousDeviceID) = params else { return }
+        guard let (sampleRate, preferredUID, previousDeviceID, oldEngine, oldNode) = params else { return }
+        oldEngine?.stop()
+        if let oldNode {
+            oldEngine?.detach(oldNode)
+        }
 
         let explicitDeviceID = preferredUID.flatMap(Self.deviceID(forUID:))
         let targetDeviceID = explicitDeviceID ?? Self.defaultOutputDeviceID()
@@ -354,29 +381,7 @@ public final class AudioEngine: NSObject, AVCaptureAudioDataOutputSampleBufferDe
 
         let engine = AVAudioEngine()
         if let explicitDeviceID {
-            var devID = explicitDeviceID
-            if #available(macOS 27.0, *) {
-                engine.outputNode.withAudioUnit { audioUnit in
-                    guard let audioUnit else { return }
-                    AudioUnitSetProperty(
-                        audioUnit,
-                        kAudioOutputUnitProperty_CurrentDevice,
-                        kAudioUnitScope_Global,
-                        0,
-                        &devID,
-                        UInt32(MemoryLayout<AudioDeviceID>.size)
-                    )
-                }
-            } else if let audioUnit = engine.outputNode.audioUnit {
-                AudioUnitSetProperty(
-                    audioUnit,
-                    kAudioOutputUnitProperty_CurrentDevice,
-                    kAudioUnitScope_Global,
-                    0,
-                    &devID,
-                    UInt32(MemoryLayout<AudioDeviceID>.size)
-                )
-            }
+            Self.setOutputDevice(explicitDeviceID, on: engine.outputNode)
         }
 
         let hwFormat = engine.outputNode.outputFormat(forBus: 0)
@@ -435,13 +440,7 @@ public final class AudioEngine: NSObject, AVCaptureAudioDataOutputSampleBufferDe
         engine.attach(node)
 
         do {
-            if #available(macOS 27.0, *) {
-                try engine.connectNode(node, to: engine.mainMixerNode, format: format)
-                try engine.connectNode(engine.mainMixerNode, to: engine.outputNode, format: nil)
-            } else {
-                engine.connect(node, to: engine.mainMixerNode, format: format)
-                engine.connect(engine.mainMixerNode, to: engine.outputNode, format: nil)
-            }
+            try Self.connectAudioGraph(engine, source: node, format: format)
             try engine.start()
         } catch {
             PrismLog.audio.error("AVAudioEngine failed to start: \(error.localizedDescription, privacy: .private)")
@@ -551,7 +550,58 @@ public final class AudioEngine: NSObject, AVCaptureAudioDataOutputSampleBufferDe
         }
     }
 
-    private func stopLocked(_ state: inout EngineState, clearRingBuffer: Bool) {
+    static func setOutputDevice(
+        _ deviceID: AudioDeviceID,
+        on outputNode: AVAudioOutputNode,
+        forceLegacy: Bool = false
+    ) {
+        var devID = deviceID
+        #if compiler(>=6.3)
+        if !forceLegacy, #available(macOS 27.0, *) {
+            outputNode.withAudioUnit { audioUnit in
+                guard let audioUnit else { return }
+                AudioUnitSetProperty(
+                    audioUnit,
+                    kAudioOutputUnitProperty_CurrentDevice,
+                    kAudioUnitScope_Global,
+                    0,
+                    &devID,
+                    UInt32(MemoryLayout<AudioDeviceID>.size)
+                )
+            }
+            return
+        }
+        #endif
+        if let audioUnit = outputNode.audioUnit {
+            AudioUnitSetProperty(
+                audioUnit,
+                kAudioOutputUnitProperty_CurrentDevice,
+                kAudioUnitScope_Global,
+                0,
+                &devID,
+                UInt32(MemoryLayout<AudioDeviceID>.size)
+            )
+        }
+    }
+
+    static func connectAudioGraph(
+        _ engine: AVAudioEngine,
+        source node: AVAudioSourceNode,
+        format: AVAudioFormat,
+        forceLegacy: Bool = false
+    ) throws {
+        #if compiler(>=6.3)
+        if !forceLegacy, #available(macOS 27.0, *) {
+            try engine.connectNode(node, to: engine.mainMixerNode, format: format)
+            try engine.connectNode(engine.mainMixerNode, to: engine.outputNode, format: nil)
+            return
+        }
+        #endif
+        engine.connect(node, to: engine.mainMixerNode, format: format)
+        engine.connect(engine.mainMixerNode, to: engine.outputNode, format: nil)
+    }
+
+    private func detachEngineLocked(_ state: inout EngineState, clearRingBuffer: Bool) -> (engine: AVAudioEngine?, node: AVAudioSourceNode?) {
         fastStartState.withLock { fast in
             fast.isRunning = false
             fast.activeSampleRate = 0
@@ -561,10 +611,8 @@ public final class AudioEngine: NSObject, AVCaptureAudioDataOutputSampleBufferDe
             NotificationCenter.default.removeObserver(observer)
             state.configObserver = nil
         }
-        state.audioEngine?.stop()
-        if let node = state.sourceNode {
-            state.audioEngine?.detach(node)
-        }
+        let oldEngine = state.audioEngine
+        let oldNode = state.sourceNode
         state.audioEngine = nil
         state.sourceNode = nil
         state.activeSampleRate = 0
@@ -574,5 +622,6 @@ public final class AudioEngine: NSObject, AVCaptureAudioDataOutputSampleBufferDe
         if clearRingBuffer {
             ringBuffer.clear()
         }
+        return (oldEngine, oldNode)
     }
 }

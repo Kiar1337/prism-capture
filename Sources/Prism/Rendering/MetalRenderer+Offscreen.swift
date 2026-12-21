@@ -29,6 +29,10 @@ extension MetalRenderer {
         recordingPath.withLock { $0.passState.hasPrevious = false }
     }
 
+    public func resetReplayTemporalState() {
+        replayPath.withLock { $0.passState.hasPrevious = false }
+    }
+
     /// Renders a processed offscreen CGImage matching the active aspect override, color pipeline, and GPU filters/LUTs.
     public func renderSnapshotCGImage(pixelBuffer: CVPixelBuffer) -> CGImage? {
         snapshotPath.withLock { pathState in
@@ -160,14 +164,16 @@ extension MetalRenderer {
     public func renderOffscreenPixelBuffer(
         source: CVPixelBuffer,
         destination: CVPixelBuffer,
-        presentationTime: CMTime = .invalid
+        presentationTime: CMTime = .invalid,
+        outputKind: OffscreenOutputKind = .recording
     ) -> Bool {
         let done = DispatchSemaphore(value: 0)
         let result = OSAllocatedUnfairLock(initialState: false)
         let submitted = encodeOffscreenPixelBuffer(
             source: source,
             destination: destination,
-            presentationTime: presentationTime
+            presentationTime: presentationTime,
+            outputKind: outputKind
         ) { success in
             result.withLock { $0 = success }
             done.signal()
@@ -184,9 +190,11 @@ extension MetalRenderer {
         source: CVPixelBuffer,
         destination: CVPixelBuffer,
         presentationTime: CMTime = .invalid,
+        outputKind: OffscreenOutputKind = .recording,
         completion: @escaping @Sendable (Bool) -> Void
     ) -> Bool {
-        recordingPath.withLock { pathState in
+        let path = (outputKind == .replay) ? replayPath : recordingPath
+        return path.withLock { pathState in
             let textureCache = pathState.textureCache
             let srcWidth = CVPixelBufferGetWidth(source)
             let srcHeight = CVPixelBufferGetHeight(source)

@@ -350,13 +350,19 @@ public final class CaptureProfileStore {
             }
     }
 
+    public static let maxProfileFileSizeBytes: Int = 16 * 1024 * 1024
+
     private func load() {
         profiles = []
         unreadableEntries = []
 
         if let storageURL {
             if FileManager.default.fileExists(atPath: storageURL.path) {
-                guard let data = try? Data(contentsOf: storageURL) else {
+                let resolvedURL = storageURL.resolvingSymlinksInPath()
+                let values = try? resolvedURL.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])
+                let isValidFile = (values?.isRegularFile == true)
+                    && (values?.fileSize.map { $0 <= Self.maxProfileFileSizeBytes } ?? true)
+                guard isValidFile, let data = try? Data(contentsOf: resolvedURL) else {
                     // Couldn't read it: move it aside so a fresh file can be written, or, if even
                     // that fails, refuse to overwrite it.
                     let backupURL = storageURL.deletingLastPathComponent()

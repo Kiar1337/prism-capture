@@ -1,3 +1,4 @@
+import AVFoundation
 import CoreServices
 import CoreVideo
 import Foundation
@@ -634,5 +635,63 @@ extension PrismTests {
         )
         #expect(engine.selectedAudioDeviceID == nil)
         #expect(engine.userSelectedNoAudio == true)
+    }
+
+    @Test("Freeze-frame clears lastRenderedPixelBuffer and swaps to an off-pool copy")
+    func freezeFrameReleasesCapturePoolReference() async throws {
+        let attrs: [CFString: Any] = [
+            kCVPixelBufferMetalCompatibilityKey: true,
+            kCVPixelBufferIOSurfacePropertiesKey: [:] as CFDictionary
+        ]
+        var bufOut: CVPixelBuffer?
+        #expect(CVPixelBufferCreate(kCFAllocatorDefault, 16, 16, kCVPixelFormatType_32BGRA, attrs as CFDictionary, &bufOut) == kCVReturnSuccess)
+        let poolBuffer = try #require(bufOut)
+        let originalID = ObjectIdentifier(poolBuffer)
+
+        let session = AVCaptureSession()
+        let delegate = VideoSampleDelegate(
+            session: session,
+            renderer: nil,
+            latencyTracker: LatencyTracker(),
+            recordingManager: RecordingManager()
+        )
+        delegate.seedLastRenderedPixelBufferForTesting(poolBuffer)
+        #expect(delegate.hasLastRenderedPixelBuffer)
+
+        delegate.setFrozen(true)
+        #expect(!delegate.hasLastRenderedPixelBuffer)
+        await delegate.drainSnapshotQueue()
+
+        #expect(!delegate.hasLastRenderedPixelBuffer)
+        let frozenID = delegate.frozenPixelBufferIdentity
+        #expect(frozenID != nil)
+        #expect(frozenID != originalID)
+    }
+
+    @Test("Frozen frame skips late mailbox frames popped during drainLatestRenderFrame")
+    func frozenFrameSkipsLateMailboxDrain() throws {
+        let attrs: [CFString: Any] = [
+            kCVPixelBufferMetalCompatibilityKey: true,
+            kCVPixelBufferIOSurfacePropertiesKey: [:] as CFDictionary
+        ]
+        var bufA: CVPixelBuffer?
+        var bufB: CVPixelBuffer?
+        #expect(CVPixelBufferCreate(kCFAllocatorDefault, 16, 16, kCVPixelFormatType_32BGRA, attrs as CFDictionary, &bufA) == kCVReturnSuccess)
+        #expect(CVPixelBufferCreate(kCFAllocatorDefault, 16, 16, kCVPixelFormatType_32BGRA, attrs as CFDictionary, &bufB) == kCVReturnSuccess)
+        let frameA = try #require(bufA)
+        let frameB = try #require(bufB)
+
+        let delegate = VideoSampleDelegate(
+            session: AVCaptureSession(),
+            renderer: nil,
+            latencyTracker: LatencyTracker(),
+            recordingManager: RecordingManager()
+        )
+        delegate.seedLastRenderedPixelBufferForTesting(frameA)
+        delegate.setFrozen(true)
+        delegate.enqueueAndDrainForTesting(frameB)
+
+        #expect(!delegate.hasLastRenderedPixelBuffer)
+        #expect(delegate.frozenPixelBufferIdentity == ObjectIdentifier(frameA))
     }
 }

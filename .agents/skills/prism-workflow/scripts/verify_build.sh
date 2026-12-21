@@ -6,12 +6,16 @@ cd "$ROOT_DIR"
 
 DO_BUILD=0
 HYGIENE_ONLY=0
+GUARDRAILS_ONLY=0
+BUNDLE_ONLY=0
 for arg in "$@"; do
     case "$arg" in
         --build) DO_BUILD=1 ;;
         --hygiene-only) HYGIENE_ONLY=1 ;;
+        --guardrails-only) GUARDRAILS_ONLY=1 ;;
+        --bundle-only) BUNDLE_ONLY=1 ;;
         *)
-            echo "Unknown option: $arg (expected --build or --hygiene-only)" >&2
+            echo "Unknown option: $arg (expected --build, --hygiene-only, --guardrails-only, or --bundle-only)" >&2
             exit 2
             ;;
     esac
@@ -20,18 +24,10 @@ done
 HYGIENE_SCRIPT="$ROOT_DIR/.agents/skills/prism-workflow/scripts/check_hygiene.py"
 APP_BUNDLE="build/Prism Capture.app"
 
-if [[ "$HYGIENE_ONLY" -eq 1 ]]; then
-    echo "==> Running repo & asset hygiene checks..."
-    if [[ -d "$APP_BUNDLE" ]]; then
-        python3 "$HYGIENE_SCRIPT" --bundle "$APP_BUNDLE"
-    else
-        python3 "$HYGIENE_SCRIPT"
-    fi
-    exit 0
-fi
-
-echo "==> Running static guardrails (uniform parity, function constants, HTML, hygiene)..."
-python3 - <<'PY'
+run_guardrails() {
+    local start_s=$SECONDS
+    echo "==> Running static guardrails (uniform parity, function constants, HTML, hygiene)..."
+    python3 - <<'PY'
 import pathlib, re, sys
 from html.parser import HTMLParser
 
@@ -107,34 +103,47 @@ if errors:
     sys.exit(1)
 print("    Static guardrails passed (RenderUniforms parity, function constants, Help HTML).")
 PY
+    python3 "$HYGIENE_SCRIPT"
+    echo "    (guardrails + repo hygiene completed in $((SECONDS - start_s))s)"
+}
 
-python3 "$HYGIENE_SCRIPT"
-
-echo "==> Running Swift test suite..."
-swift test
-
-if [[ "$DO_BUILD" -eq 1 ]]; then
-    echo "==> Building Prism Capture.app..."
-    ./build_app.sh
-fi
-
-if [[ -d "$APP_BUNDLE" ]]; then
-    echo "==> Verifying $APP_BUNDLE signature, hygiene & resources..."
+verify_bundle() {
+    local check_staleness="${1:-0}"
+    echo "==> Verifying $APP_BUNDLE signature, deployment target, hygiene & resources..."
     codesign --verify --deep --strict "$APP_BUNDLE"
-    BUNDLE_NAME="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleName' "$APP_BUNDLE/Contents/Info.plist")"
-    VERSION="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP_BUNDLE/Contents/Info.plist")"
-    BUILD_NUM="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$APP_BUNDLE/Contents/Info.plist")"
-    echo "    Bundle: $BUNDLE_NAME $VERSION ($BUILD_NUM)"
+    local bundle_name version build_num
+    bundle_name="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleName' "$APP_BUNDLE/Contents/Info.plist")"
+    version="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP_BUNDLE/Contents/Info.plist")"
+    build_num="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$APP_BUNDLE/Contents/Info.plist")"
+    echo "    Bundle: $bundle_name $version ($build_num)"
     for res in "Assets.car" "Shaders.metallib" "prismcapture.icns" "Prism.help" "Prism_Prism.bundle"; do
         if [[ ! -e "$APP_BUNDLE/Contents/Resources/$res" ]]; then
             echo "ERROR: Missing bundle resource: $res" >&2
             exit 1
         fi
     done
+
+    # Standard release builds must keep macOS 14.0 deployment target and exclude all demo assets/code.
+    if ! vtool -show-build "$APP_BUNDLE/Contents/MacOS/Prism" | grep -q "minos 14.0"; then
+        echo "ERROR: Expected minos 14.0 in $APP_BUNDLE/Contents/MacOS/Prism" >&2
+        vtool -show-build "$APP_BUNDLE/Contents/MacOS/Prism" >&2 || true
+        exit 1
+    fi
+    if [[ -e "$APP_BUNDLE/Contents/Resources/demo-gen-example.mp4" ]]; then
+        echo "ERROR: Demo video demo-gen-example.mp4 must not be present in a standard release bundle!" >&2
+        exit 1
+    fi
+    if strings "$APP_BUNDLE/Contents/MacOS/Prism" | grep -q "PRISM_DEMO"; then
+        echo "ERROR: PRISM_DEMO strings found in standard release binary!" >&2
+        exit 1
+    fi
+
     # Comprehensive binary-safe hygiene, Mach-O debug-symbol, metadata & xattr scan of the .app bundle
     python3 "$HYGIENE_SCRIPT" --bundle-only --bundle "$APP_BUNDLE"
-    if [[ "$DO_BUILD" -eq 0 ]]; then
-        STALE_CHECK="$(python3 - "$APP_BUNDLE" <<'PY'
+
+    if [[ "$check_staleness" -eq 1 ]]; then
+        local stale_check
+        stale_check="$(python3 - "$APP_BUNDLE" <<'PY'
 import pathlib, sys
 bundle = pathlib.Path(sys.argv[1])
 bin_path = bundle / "Contents/MacOS/Prism"
@@ -153,15 +162,54 @@ stale = any(p.is_file() and p.stat().st_mtime > bin_mtime for p in candidates)
 print("stale" if stale else "fresh")
 PY
 )"
-        if [[ "$STALE_CHECK" != "fresh" ]]; then
+        if [[ "$stale_check" != "fresh" ]]; then
             echo "WARNING: $APP_BUNDLE is older than current workspace files (not rebuilt in this run; pass --build to rebuild and verify fresh bundle)."
             echo "==> Tests, guardrails, and existing bundle checks passed (existing bundle is stale)."
-        else
-            echo "==> All checks passed."
+            return
         fi
-    else
-        echo "==> All checks passed."
     fi
+    echo "==> All checks passed."
+}
+
+if [[ "$HYGIENE_ONLY" -eq 1 ]]; then
+    echo "==> Running repo & asset hygiene checks..."
+    if [[ -d "$APP_BUNDLE" ]]; then
+        python3 "$HYGIENE_SCRIPT" --bundle "$APP_BUNDLE"
+    else
+        python3 "$HYGIENE_SCRIPT"
+    fi
+    exit 0
+fi
+
+if [[ "$GUARDRAILS_ONLY" -eq 1 ]]; then
+    run_guardrails
+    exit 0
+fi
+
+if [[ "$BUNDLE_ONLY" -eq 1 ]]; then
+    bundle_start=$SECONDS
+    echo "==> Building Prism Capture.app..."
+    ./build_app.sh
+    verify_bundle 0
+    echo "    (bundle build & verify completed in $((SECONDS - bundle_start))s)"
+    exit 0
+fi
+
+run_guardrails
+
+test_start=$SECONDS
+echo "==> Running Swift test suite..."
+swift test
+echo "    (swift test completed in $((SECONDS - test_start))s)"
+
+if [[ "$DO_BUILD" -eq 1 ]]; then
+    bundle_start=$SECONDS
+    echo "==> Building Prism Capture.app..."
+    ./build_app.sh
+    verify_bundle 0
+    echo "    (bundle build & verify completed in $((SECONDS - bundle_start))s)"
+elif [[ -d "$APP_BUNDLE" ]]; then
+    verify_bundle 1
 else
     echo "==> Tests and guardrails passed ($APP_BUNDLE not present; pass --build to build it)."
 fi

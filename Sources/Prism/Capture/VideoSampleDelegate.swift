@@ -113,11 +113,12 @@ final class VideoSampleDelegate: NSObject, AVCaptureVideoDataOutputSampleBufferD
             return current
         }
         guard let boxed else { return }
-        controlState.withLock { state in
-            if !state.isFrozen {
-                state.lastRenderedPixelBuffer = boxed
-            }
+        let shouldRender = controlState.withLock { state -> Bool in
+            guard !state.isFrozen else { return false }
+            state.lastRenderedPixelBuffer = boxed
+            return true
         }
+        guard shouldRender else { return }
         let buffer = boxed.value
         let tracker = latencyTracker
         renderer?.render(pixelBuffer: buffer) { gpuDuration in
@@ -187,6 +188,33 @@ final class VideoSampleDelegate: NSObject, AVCaptureVideoDataOutputSampleBufferD
         }
     }
 
+    /// Test helper: awaits until any queued snapshot/freeze copy work on `snapshotQueue` has completed.
+    func drainSnapshotQueue() async {
+        await withCheckedContinuation { cont in
+            snapshotQueue.async { cont.resume() }
+        }
+    }
+
+    /// Test helpers for verifying off-pool freeze-frame handoff.
+    var hasLastRenderedPixelBuffer: Bool {
+        controlState.withLock { $0.lastRenderedPixelBuffer != nil }
+    }
+
+    var frozenPixelBufferIdentity: ObjectIdentifier? {
+        controlState.withLock { $0.frozenPixelBuffer.map { ObjectIdentifier($0.value) } }
+    }
+
+    func seedLastRenderedPixelBufferForTesting(_ buffer: CVPixelBuffer) {
+        let boxed = UncheckedSendableBox(buffer)
+        controlState.withLock { $0.lastRenderedPixelBuffer = boxed }
+    }
+
+    func enqueueAndDrainForTesting(_ buffer: CVPixelBuffer) {
+        let boxed = UncheckedSendableBox(buffer)
+        mailbox.withLock { $0 = boxed }
+        drainLatestRenderFrame()
+    }
+
     func armStartupBlankFilter() {
         controlState.withLock { $0.startupFramesToInspect = 10 }
     }
@@ -201,10 +229,12 @@ final class VideoSampleDelegate: NSObject, AVCaptureVideoDataOutputSampleBufferD
             state.freezeGeneration &+= 1
             if frozen {
                 if let lastRendered = state.lastRenderedPixelBuffer {
+                    state.lastRenderedPixelBuffer = nil
                     state.frozenPixelBuffer = lastRendered
                     state.needsFreezePixelBuffer = false
                     return (lastRendered, state.freezeGeneration)
                 } else {
+                    state.lastRenderedPixelBuffer = nil
                     state.needsFreezePixelBuffer = true
                     return nil
                 }

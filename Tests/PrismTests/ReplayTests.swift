@@ -813,8 +813,9 @@ extension PrismVideoEncoderTests {
         // 0.15 s audio settle + save-segment finish, shorter than the 1.0 s barrier timeout).
         // Feed 68 frames @ 60 fps (1.133 s) so segment 1 (1.0 s) is still finishing when saveReplay
         // runs and segment 2 (~0.13 s) finishes immediately.
-        manager.testFinishDelaySeconds = 0.5
-        let iterations = 5
+        let isSoak = ProcessInfo.processInfo.environment["PRISM_SOAK"] != nil
+        manager.testFinishDelaySeconds = 0.30
+        let iterations = isSoak ? 5 : 2
         let framesPerIteration = 68
         let frameIntervalNs: UInt64 = 16_666_667
 
@@ -992,22 +993,29 @@ extension PrismVideoEncoderTests {
         )
         let mismatchedFormat = try #require(monoDesc)
 
-        func makeVideoFrame(index: Int, flash: Bool) -> CMSampleBuffer? {
+        // Pre-allocate reusable black/flash pixel buffers so the sync scenarios don't allocate ~1,800 IOSurfaces.
+        let pbAttrs: [String: Any] = [kCVPixelBufferIOSurfacePropertiesKey as String: [:]]
+        func makeReusableBGRA(flash: Bool) throws -> (CVPixelBuffer, CMVideoFormatDescription) {
             var pb: CVPixelBuffer?
-            let attrs: [String: Any] = [kCVPixelBufferIOSurfacePropertiesKey as String: [:]]
-            CVPixelBufferCreate(kCFAllocatorDefault, width, height, kCVPixelFormatType_32BGRA, attrs as CFDictionary, &pb)
-            guard let pixelBuffer = pb else { return nil }
+            #expect(CVPixelBufferCreate(kCFAllocatorDefault, width, height, kCVPixelFormatType_32BGRA, pbAttrs as CFDictionary, &pb) == kCVReturnSuccess)
+            let pixelBuffer = try #require(pb)
             CVPixelBufferLockBaseAddress(pixelBuffer, [])
             if let base = CVPixelBufferGetBaseAddress(pixelBuffer) {
-                let bytes = CVPixelBufferGetBytesPerRow(pixelBuffer) * height
-                memset(base, flash ? 0xFF : 0x00, bytes)
+                memset(base, flash ? 0xFF : 0x00, CVPixelBufferGetBytesPerRow(pixelBuffer) * height)
             }
             CVPixelBufferUnlockBaseAddress(pixelBuffer, [])
             var formatDesc: CMVideoFormatDescription?
-            CMVideoFormatDescriptionCreateForImageBuffer(
+            #expect(CMVideoFormatDescriptionCreateForImageBuffer(
                 allocator: kCFAllocatorDefault, imageBuffer: pixelBuffer, formatDescriptionOut: &formatDesc
-            )
-            guard let desc = formatDesc else { return nil }
+            ) == noErr)
+            return (pixelBuffer, try #require(formatDesc))
+        }
+        let (blackPB, blackDesc) = try makeReusableBGRA(flash: false)
+        let (flashPB, flashDesc) = try makeReusableBGRA(flash: true)
+
+        func makeVideoFrame(index: Int, flash: Bool) -> CMSampleBuffer? {
+            let pixelBuffer = flash ? flashPB : blackPB
+            let desc = flash ? flashDesc : blackDesc
             var timing = CMSampleTimingInfo(
                 duration: CMTime(value: 1, timescale: CMTimeScale(fps)),
                 presentationTimeStamp: CMTime(value: CMTimeValue(index), timescale: CMTimeScale(fps)),
@@ -1019,6 +1027,22 @@ extension PrismVideoEncoderTests {
                 formatDescription: desc, sampleTiming: &timing, sampleBufferOut: &sb
             )
             return sb
+        }
+
+        func appendVideoReliably(_ sampleBuffer: CMSampleBuffer, to manager: ReplayBufferManager) async {
+            let boxed = UncheckedSendableBox(sampleBuffer)
+            let dropsBefore = manager.dropCounts.encoderBackpressure
+            manager.appendVideoSampleBuffer(boxed.value)
+            await manager.drainWriterQueue()
+            if manager.dropCounts.encoderBackpressure == dropsBefore {
+                return
+            }
+            _ = await waitUntil(timeout: .seconds(2), pollInterval: .milliseconds(2)) {
+                let before = manager.dropCounts.encoderBackpressure
+                manager.appendVideoSampleBuffer(boxed.value)
+                await manager.drainWriterQueue()
+                return manager.dropCounts.encoderBackpressure == before
+            }
         }
 
         func makeClickAudioBuffer(startSample: Int, clickSample: Int) -> CMSampleBuffer? {
@@ -1182,15 +1206,9 @@ extension PrismVideoEncoderTests {
                 if i > 0 && segFrames > 0 && i % segFrames == 0 {
                     #expect(await waitUntil { manager.hasSpareSegment })
                 }
-                if i == eventFrame {
-                    // Let VideoToolbox drain any accelerated-feed backlog so the flash frame is never dropped on CI.
-                    try await Task.sleep(for: .milliseconds(20))
-                }
                 if let sb = makeVideoFrame(index: i, flash: i == eventFrame) {
-                    manager.appendVideoSampleBuffer(sb)
+                    await appendVideoReliably(sb, to: manager)
                 }
-                await manager.drainWriterQueue()
-                try await Task.sleep(for: .milliseconds(3))
             }
 
             let outDir = tempDir.appendingPathComponent(name, isDirectory: true)
@@ -1338,6 +1356,18 @@ extension PrismVideoEncoderTests {
             hdrSignalDetected: true,
             detectedHDRMode: .hdr10PQ
         )
+        var hdrPBOut: CVPixelBuffer?
+        CVPixelBufferCreate(
+            kCFAllocatorDefault, width, height,
+            kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange, pbAttrs as CFDictionary, &hdrPBOut
+        )
+        let hdrPB = try #require(hdrPBOut)
+        CVBufferSetAttachment(hdrPB, kCVImageBufferColorPrimariesKey, kCVImageBufferColorPrimaries_ITU_R_2020, .shouldPropagate)
+        CVBufferSetAttachment(hdrPB, kCVImageBufferTransferFunctionKey, kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ, .shouldPropagate)
+        CVBufferSetAttachment(hdrPB, kCVImageBufferYCbCrMatrixKey, kCVImageBufferYCbCrMatrix_ITU_R_2020, .shouldPropagate)
+        var hdrDescOut: CMVideoFormatDescription?
+        CMVideoFormatDescriptionCreateForImageBuffer(allocator: kCFAllocatorDefault, imageBuffer: hdrPB, formatDescriptionOut: &hdrDescOut)
+        let hdrDesc = try #require(hdrDescOut)
         var hdrAudio = 0
         for i in 0..<45 {
             let t = Double(i) / Double(fps)
@@ -1350,36 +1380,19 @@ extension PrismVideoEncoderTests {
             if i > 0 && i % 30 == 0 {
                 #expect(await waitUntil { hdrMgr.hasSpareSegment })
             }
-            var pb: CVPixelBuffer?
-            let attrs: [String: Any] = [kCVPixelBufferIOSurfacePropertiesKey as String: [:]]
-            CVPixelBufferCreate(
-                kCFAllocatorDefault, width, height,
-                kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange, attrs as CFDictionary, &pb
+            var timing = CMSampleTimingInfo(
+                duration: CMTime(value: 1, timescale: CMTimeScale(fps)),
+                presentationTimeStamp: CMTime(value: CMTimeValue(i), timescale: CMTimeScale(fps)),
+                decodeTimeStamp: .invalid
             )
-            if let pixelBuffer = pb {
-                CVBufferSetAttachment(pixelBuffer, kCVImageBufferColorPrimariesKey, kCVImageBufferColorPrimaries_ITU_R_2020, .shouldPropagate)
-                CVBufferSetAttachment(pixelBuffer, kCVImageBufferTransferFunctionKey, kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ, .shouldPropagate)
-                CVBufferSetAttachment(pixelBuffer, kCVImageBufferYCbCrMatrixKey, kCVImageBufferYCbCrMatrix_ITU_R_2020, .shouldPropagate)
-                var desc: CMVideoFormatDescription?
-                CMVideoFormatDescriptionCreateForImageBuffer(allocator: kCFAllocatorDefault, imageBuffer: pixelBuffer, formatDescriptionOut: &desc)
-                if let desc {
-                    var timing = CMSampleTimingInfo(
-                        duration: CMTime(value: 1, timescale: CMTimeScale(fps)),
-                        presentationTimeStamp: CMTime(value: CMTimeValue(i), timescale: CMTimeScale(fps)),
-                        decodeTimeStamp: .invalid
-                    )
-                    var sb: CMSampleBuffer?
-                    CMSampleBufferCreateReadyWithImageBuffer(
-                        allocator: kCFAllocatorDefault, imageBuffer: pixelBuffer,
-                        formatDescription: desc, sampleTiming: &timing, sampleBufferOut: &sb
-                    )
-                    if let sb {
-                        hdrMgr.appendVideoSampleBuffer(sb)
-                    }
-                }
+            var sb: CMSampleBuffer?
+            CMSampleBufferCreateReadyWithImageBuffer(
+                allocator: kCFAllocatorDefault, imageBuffer: hdrPB,
+                formatDescription: hdrDesc, sampleTiming: &timing, sampleBufferOut: &sb
+            )
+            if let sb {
+                await appendVideoReliably(sb, to: hdrMgr)
             }
-            await hdrMgr.drainWriterQueue()
-            try await Task.sleep(for: .milliseconds(3))
         }
         let hdrDir = tempDir.appendingPathComponent("hdr10-replay", isDirectory: true)
         let hdrURL: URL = try await withCheckedThrowingContinuation { cont in
@@ -1461,6 +1474,15 @@ extension PrismVideoEncoderTests {
             return buffer
         }
 
+        var wobblePBOut: CVPixelBuffer?
+        let wobbleAttrs: [String: Any] = [kCVPixelBufferIOSurfacePropertiesKey as String: [:]]
+        CVPixelBufferCreate(kCFAllocatorDefault, 320, 180, kCVPixelFormatType_32BGRA, wobbleAttrs as CFDictionary, &wobblePBOut)
+        let wobblePB = try #require(wobblePBOut)
+        var wobbleDescOut: CMVideoFormatDescription?
+        CMVideoFormatDescriptionCreateForImageBuffer(
+            allocator: kCFAllocatorDefault, imageBuffer: wobblePB, formatDescriptionOut: &wobbleDescOut
+        )
+        let wobbleDesc = try #require(wobbleDescOut)
         var audioFrame = 0
         for i in 0..<120 { // 4.0 s at 30 fps
             let frameTime = CMTime(value: CMTimeValue(i), timescale: 30)
@@ -1470,15 +1492,6 @@ extension PrismVideoEncoderTests {
                 }
                 audioFrame += framesPerBuffer
             }
-            var pb: CVPixelBuffer?
-            let attrs: [String: Any] = [kCVPixelBufferIOSurfacePropertiesKey as String: [:]]
-            CVPixelBufferCreate(kCFAllocatorDefault, 320, 180, kCVPixelFormatType_32BGRA, attrs as CFDictionary, &pb)
-            guard let pixelBuffer = pb else { continue }
-            var formatDesc: CMVideoFormatDescription?
-            CMVideoFormatDescriptionCreateForImageBuffer(
-                allocator: kCFAllocatorDefault, imageBuffer: pixelBuffer, formatDescriptionOut: &formatDesc
-            )
-            guard let desc = formatDesc else { continue }
             var timing = CMSampleTimingInfo(
                 duration: CMTime(value: 1, timescale: 30),
                 presentationTimeStamp: frameTime,
@@ -1486,17 +1499,26 @@ extension PrismVideoEncoderTests {
             )
             var sb: CMSampleBuffer?
             CMSampleBufferCreateReadyWithImageBuffer(
-                allocator: kCFAllocatorDefault, imageBuffer: pixelBuffer,
-                formatDescription: desc, sampleTiming: &timing, sampleBufferOut: &sb
+                allocator: kCFAllocatorDefault, imageBuffer: wobblePB,
+                formatDescription: wobbleDesc, sampleTiming: &timing, sampleBufferOut: &sb
             )
             if i > 0 && i % 30 == 0 {
                 #expect(await waitUntil { manager.hasSpareSegment })
             }
             if let sb {
-                manager.appendVideoSampleBuffer(sb)
+                let boxed = UncheckedSendableBox(sb)
+                let dropsBefore = manager.dropCounts.encoderBackpressure
+                manager.appendVideoSampleBuffer(boxed.value)
+                await manager.drainWriterQueue()
+                if manager.dropCounts.encoderBackpressure != dropsBefore {
+                    _ = await waitUntil(timeout: .seconds(2), pollInterval: .milliseconds(2)) {
+                        let before = manager.dropCounts.encoderBackpressure
+                        manager.appendVideoSampleBuffer(boxed.value)
+                        await manager.drainWriterQueue()
+                        return manager.dropCounts.encoderBackpressure == before
+                    }
+                }
             }
-            await manager.drainWriterQueue()
-            try await Task.sleep(for: .milliseconds(2))
         }
 
         let exportDir = tempDir.appendingPathComponent("Exports", isDirectory: true)

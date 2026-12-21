@@ -30,13 +30,16 @@ public enum CubeLUTParser {
     public static let maxFileSizeBytes: Int64 = 128 * 1024 * 1024
 
     public static func parse(url: URL) throws -> ParsedCubeLUT {
-        if let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
-           let size = (attrs[.size] as? NSNumber)?.int64Value,
-           size > maxFileSizeBytes {
+        let resolvedURL = url.resolvingSymlinksInPath()
+        guard let values = try? resolvedURL.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
+              values.isRegularFile == true else {
             throw CubeLUTError.unreadableFile
         }
-        guard let content = (try? String(contentsOf: url, encoding: .utf8))
-            ?? (try? String(contentsOf: url, encoding: .isoLatin1)) else {
+        if let fileSize = values.fileSize, Int64(fileSize) > maxFileSizeBytes {
+            throw CubeLUTError.unreadableFile
+        }
+        guard let content = (try? String(contentsOf: resolvedURL, encoding: .utf8))
+            ?? (try? String(contentsOf: resolvedURL, encoding: .isoLatin1)) else {
             throw CubeLUTError.unreadableFile
         }
         return try parse(string: content)
@@ -44,6 +47,7 @@ public enum CubeLUTParser {
 
     public static func parse(string: String) throws -> ParsedCubeLUT {
         var lutSize = 0
+        var maxEntries = 0
         var domainMin = SIMD3<Float>(0, 0, 0)
         var domainMax = SIMD3<Float>(1, 1, 1)
         var entries: [UInt8] = []
@@ -64,10 +68,14 @@ public enum CubeLUTParser {
             if cleaned.hasPrefix("TITLE") || cleaned.hasPrefix("LUT_1D_SIZE") {
                 continue
             } else if cleaned.hasPrefix("LUT_3D_SIZE") {
+                guard lutSize == 0 else {
+                    throw CubeLUTError.invalidSize
+                }
                 let parts = cleaned.split(whereSeparator: \.isWhitespace)
                 if parts.count >= 2, let n = Int(parts[1]), n >= 2, n <= 128 {
                     lutSize = n
-                    entries.reserveCapacity(n * n * n * 4)
+                    maxEntries = n * n * n
+                    entries.reserveCapacity(maxEntries * 4)
                 } else {
                     throw CubeLUTError.invalidSize
                 }
@@ -93,6 +101,12 @@ public enum CubeLUTParser {
                    let r = Float(parts[0]), r.isFinite,
                    let g = Float(parts[1]), g.isFinite,
                    let b = Float(parts[2]), b.isFinite {
+                    guard maxEntries > 0 else {
+                        throw CubeLUTError.invalidSize
+                    }
+                    if (entries.count / 4) >= maxEntries {
+                        throw CubeLUTError.incompleteData(expected: maxEntries, actual: (entries.count / 4) + 1)
+                    }
                     entries.append(UInt8(min(max(r, 0), 1) * 255.0 + 0.5))
                     entries.append(UInt8(min(max(g, 0), 1) * 255.0 + 0.5))
                     entries.append(UInt8(min(max(b, 0), 1) * 255.0 + 0.5))

@@ -96,8 +96,8 @@ private struct PrismAuroraMetalRepresentable: NSViewRepresentable {
         nsView.detachWindowObservers()
     }
 
-    /// `MTKView` subclass that renders the smooth volumetric shader at 1x logical resolution
-    /// (4x fewer fragments on Retina displays) and pauses automatically when occluded.
+    /// `MTKView` subclass that renders the smooth volumetric shader at 0.75x logical resolution
+    /// (capped at 960 px wide) and pauses automatically when occluded.
     final class AuroraMTKView: MTKView {
         var onOcclusionChange: ((Bool) -> Void)?
         private nonisolated(unsafe) var occlusionObserver: NSObjectProtocol?

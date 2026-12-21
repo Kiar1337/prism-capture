@@ -11,11 +11,17 @@ extension CaptureEngine {
             while !Task.isCancelled {
                 try? await Task.sleep(for: .milliseconds(100))
                 guard let self else { break }
+                #if PRISM_DEMO
+                if DemoModeConfig.active != nil {
+                    continue
+                }
+                #endif
                 if let diag = self.renderer?.rendererDiagnostics() {
                     self.latencyTracker.updateRendererDiagnostics(
                         vsyncSkips: diag.vsyncSkips,
                         renderSkips: diag.renderSkips,
-                        pathLabel: diag.pathLabel
+                        pathLabel: diag.pathLabel,
+                        metalFXActive: diag.metalFXActive
                     )
                 }
                 let newStats = self.latencyTracker.snapshot()

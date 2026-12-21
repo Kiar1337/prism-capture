@@ -343,6 +343,27 @@ tr:last-child td {
     border-bottom: none;
 }
 
+figure.visual-aid {
+    margin: 14px 0 18px;
+    padding: 0;
+}
+
+.visual-aid img {
+    display: block;
+    width: 100%;
+    height: auto;
+    border-radius: 12px;
+    border: 1px solid var(--card-border);
+    background: #0d1117;
+}
+
+.visual-aid figcaption {
+    margin-top: 6px;
+    font-size: 12px;
+    color: var(--text-secondary);
+    text-align: center;
+}
+
 @media (max-width: 600px) {
     .help-layout {
         flex-direction: column;

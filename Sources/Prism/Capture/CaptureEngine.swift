@@ -15,20 +15,20 @@ public final class CaptureEngine {
         case denied
     }
 
-    public private(set) var videoDevices: [VideoDeviceOption] = []
-    public private(set) var audioDevices: [AudioDeviceOption] = []
-    public private(set) var audioOutputDevices: [AudioOutputDeviceOption] = []
-    public private(set) var defaultAudioOutputName: String = "System Default"
-    public private(set) var selectedVideoDeviceID: String?
-    public private(set) var selectedFormatID: String?
-    public private(set) var selectedAudioDeviceID: String? // nil means muted / no audio
+    public internal(set) var videoDevices: [VideoDeviceOption] = []
+    public internal(set) var audioDevices: [AudioDeviceOption] = []
+    public internal(set) var audioOutputDevices: [AudioOutputDeviceOption] = []
+    public internal(set) var defaultAudioOutputName: String = "System Default"
+    public internal(set) var selectedVideoDeviceID: String?
+    public internal(set) var selectedFormatID: String?
+    public internal(set) var selectedAudioDeviceID: String? // nil means muted / no audio
     public private(set) var selectedOutputDeviceID: String? // nil means currently using Mac default output
     /// User's chosen output device UID, preserved across unplug/replug even while fallen back to System Default.
     public private(set) var preferredOutputDeviceID: String?
 
     public internal(set) var isRunning = false
-    public private(set) var permissionState: PermissionState = .unknown
-    public private(set) var audioPermissionState: PermissionState = .unknown
+    public internal(set) var permissionState: PermissionState = .unknown
+    public internal(set) var audioPermissionState: PermissionState = .unknown
     public private(set) var notices: [CaptureNotice] = []
     public var activeNotice: CaptureNotice? {
         notices.max { lhs, rhs in
@@ -125,8 +125,8 @@ public final class CaptureEngine {
         }
     }
     public private(set) var isReplaySuspendedForMemoryPressure = false
-    /// Only polled while the Debug HUD is visible so the 10 Hz stats loop doesn't touch the
-    /// audio ring-buffer lock during normal capture.
+    /// Only polled while the Debug HUD is visible so the 10 Hz stats loop doesn't touch
+    /// audio ring-buffer diagnostics during normal capture.
     public var collectAudioDiagnostics = false {
         didSet {
             if collectAudioDiagnostics && !oldValue {
@@ -217,6 +217,12 @@ public final class CaptureEngine {
 
     var notificationTasks: [Task<Void, Never>] = []
     var statsTask: Task<Void, Never>?
+    #if PRISM_DEMO
+    var demoFrameTask: Task<Void, Never>?
+    var demoVideoPlayer: DemoVideoPlayer?
+    var lastDemoPixelBuffer: CVPixelBuffer?
+    public internal(set) var demoVideoFadeOpacity: Double = 1.0
+    #endif
     private var memoryPressureSource: DispatchSourceMemoryPressure?
     private var replayMemoryRecoveryTask: Task<Void, Never>?
     var latencyActivity: NSObjectProtocol?
@@ -577,6 +583,11 @@ public final class CaptureEngine {
     }
 
     func applyAvailableOutputDevices(_ outputs: [AudioOutputDeviceOption], defaultName: String) {
+        #if PRISM_DEMO
+        if DemoModeConfig.active != nil {
+            return
+        }
+        #endif
         if outputs != audioOutputDevices {
             audioOutputDevices = outputs
         }

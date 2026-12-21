@@ -25,12 +25,25 @@ struct ContentView: View {
     @State var profileStore = CaptureProfileStore()
 
     var body: some View {
-        let visibleVideoDevices = settings.visibleVideoDevices(from: engine.videoDevices)
+        #if PRISM_DEMO
+        let demo = DemoModeConfig.active
+        let effectiveProfiles = demo != nil ? DemoModeConfig.mockProfiles() : profileStore.profiles
+        let filteredProfiles = demo != nil
+            ? effectiveProfiles
+            : profileStore.filteredProfiles(
+                connectedDevices: engine.videoDevices,
+                searchText: profileSearchText,
+                connectedOnly: showConnectedPresetsOnly
+            )
+        #else
+        let effectiveProfiles = profileStore.profiles
         let filteredProfiles = profileStore.filteredProfiles(
             connectedDevices: engine.videoDevices,
             searchText: profileSearchText,
             connectedOnly: showConnectedPresetsOnly
         )
+        #endif
+        let visibleVideoDevices = settings.visibleVideoDevices(from: engine.videoDevices)
 
         ZStack {
             Group {
@@ -49,11 +62,12 @@ struct ContentView: View {
             } else if engine.selectedVideoDeviceID == nil {
                 HomeLauncherView(
                     devices: visibleVideoDevices,
+                    allConnectedDevices: engine.videoDevices,
                     totalConnectedDeviceCount: engine.videoDevices.count,
                     permissionState: engine.permissionState,
                     audioPermissionState: engine.audioPermissionState,
                     autoBandwidthAdaptation: engine.autoBandwidthAdaptation,
-                    profiles: profileStore.profiles,
+                    profiles: effectiveProfiles,
                     filteredProfiles: filteredProfiles,
                     previewController: launcherPreview,
                     selectedLauncherDeviceID: $selectedLauncherDeviceID,
@@ -72,6 +86,12 @@ struct ContentView: View {
                         isLaunchingFromHome = true
                         launcherPreview.stop {
                             isLaunchingFromHome = false
+                            #if PRISM_DEMO
+                            if DemoModeConfig.active != nil {
+                                engine.startDemoMode(scene: .liveOverview)
+                                return
+                            }
+                            #endif
                             engine.selectVideoDevice(id: deviceID, formatID: formatID)
                         }
                     },
@@ -98,6 +118,14 @@ struct ContentView: View {
                     displayP3SignalDetected: engine.isDisplayP3SignalDetected
                 )
                 .ignoresSafeArea()
+                #if PRISM_DEMO
+                if DemoModeConfig.active != nil && engine.demoVideoFadeOpacity < 1.0 {
+                    Color.black
+                        .opacity(1.0 - engine.demoVideoFadeOpacity)
+                        .ignoresSafeArea()
+                        .allowsHitTesting(false)
+                }
+                #endif
             }
 
             // Structured subsystem notice banner (preserves notices across subsystems)
@@ -156,6 +184,7 @@ struct ContentView: View {
                                     .foregroundStyle(.white.opacity(0.8))
                             }
                             .buttonStyle(.plain)
+                            .accessibilityLabel("Dismiss notice")
                             .help("Dismiss notice")
                         }
                     }
@@ -190,7 +219,6 @@ struct ContentView: View {
                 .padding(.leading, 14)
                 .ignoresSafeArea()
                 .animation(.easeInOut(duration: 0.2), value: shouldShowChrome)
-                .allowsHitTesting(false)
             }
 
             // Frozen Frame Indicator
@@ -237,6 +265,8 @@ struct ContentView: View {
                     .padding(.horizontal, 14)
                     .padding(.bottom, 22)
                     .opacity(shouldShowChrome ? 1 : 0)
+                    .allowsHitTesting(shouldShowChrome)
+                    .accessibilityHidden(!shouldShowChrome)
                     .animation(.easeInOut(duration: 0.2), value: shouldShowChrome)
                 }
             }
@@ -372,7 +402,13 @@ struct ContentView: View {
         }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)) { _ in
             launcherPreview.stop()
+            #if PRISM_DEMO
+            if DemoModeConfig.active == nil {
+                settings.saveNow(currentPreferences)
+            }
+            #else
             settings.saveNow(currentPreferences)
+            #endif
         }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             guard engine.permissionState != .authorized || engine.audioPermissionState != .authorized else {
@@ -418,7 +454,13 @@ struct ContentView: View {
             engine.notifyDisplayGeometryChanged()
         }
         .onChange(of: currentPreferences) { _, updated in
+            #if PRISM_DEMO
+            if DemoModeConfig.active == nil {
+                settings.scheduleSave(updated)
+            }
+            #else
             settings.scheduleSave(updated)
+            #endif
         }
         .onChange(of: settings.showHUD) { _, _ in
             engine.collectAudioDiagnostics = settings.showHUD && settings.showDebugHUD
@@ -427,6 +469,14 @@ struct ContentView: View {
             engine.collectAudioDiagnostics = settings.showHUD && settings.showDebugHUD
         }
         .task {
+            #if PRISM_DEMO
+            if let demo = DemoModeConfig.active {
+                controlsVisible = true
+                engine.startDemoMode(scene: demo.scene)
+                reconcileLauncherSelection(with: engine.videoDevices)
+                return
+            }
+            #endif
             let engineRef = engine
             profileStore.onPersistenceError = { [weak engineRef] message in
                 engineRef?.postNotice(message, source: .system, severity: .warning)
@@ -443,7 +493,13 @@ struct ContentView: View {
             hideControlsTask?.cancel()
             hideCursorTask?.cancel()
             NSCursor.setHiddenUntilMouseMoves(false)
+            #if PRISM_DEMO
+            if DemoModeConfig.active == nil {
+                settings.saveNow(currentPreferences)
+            }
+            #else
             settings.saveNow(currentPreferences)
+            #endif
         }
     }
 

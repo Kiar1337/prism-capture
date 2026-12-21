@@ -4,6 +4,7 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -13,18 +14,104 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  verify:
-    name: Build & Test (Xcode 27)
+  guardrails:
+    name: Static Guardrails & Hygiene
     runs-on: xcode-27
-    timeout-minutes: 20
+    timeout-minutes: 5
     steps:
       - name: Checkout repository
         uses: actions/checkout@v5
 
-      - name: Print toolchain versions
+      - name: Run static guardrails and repo hygiene
+        run: ./.agents/skills/prism-workflow/scripts/verify_build.sh --guardrails-only
+
+  test:
+    name: Unit, GPU & Demo Tests (Xcode 27)
+    needs: guardrails
+    runs-on: xcode-27
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+
+      - name: Record toolchain key
+        id: toolchain
         run: |
           xcodebuild -version
           swift --version
+          key="$(xcodebuild -version | tr '\n ' '--')"
+          echo "key=$key" >> "$GITHUB_OUTPUT"
 
-      - name: Run guardrails, tests, and app bundle verification
-        run: ./.agents/skills/prism-workflow/scripts/verify_build.sh --build
+      - name: Cache SwiftPM debug build
+        uses: actions/cache@v4
+        with:
+          path: .build
+          key: ${{ runner.os }}-debug-${{ steps.toolchain.outputs.key }}-${{ hashFiles('Package.swift', 'Sources/**', 'Tests/**') }}
+          restore-keys: |
+            ${{ runner.os }}-debug-${{ steps.toolchain.outputs.key }}-${{ hashFiles('Package.swift') }}-
+            ${{ runner.os }}-debug-${{ steps.toolchain.outputs.key }}-
+
+      - name: Run standard Swift test suite
+        run: |
+          set -o pipefail
+          swift test | tee test-output.log
+
+      - name: Verify PRISM_DEMO build and tests (isolated scratch path)
+        run: |
+          set -o pipefail
+          swift test --scratch-path .build-demo -Xswiftc -DPRISM_DEMO --filter DemoModeTests | tee demo-test-output.log
+
+      - name: Write test summary
+        if: always()
+        run: |
+          python3 - <<'PY' >> "$GITHUB_STEP_SUMMARY"
+          import pathlib, re
+
+          print("### Test Summary")
+          for label, filename in [("Standard Suite", "test-output.log"), ("PRISM_DEMO Suite", "demo-test-output.log")]:
+              p = pathlib.Path(filename)
+              if not p.is_file():
+                  continue
+              text = p.read_text(encoding="utf-8", errors="replace")
+              summary = re.findall(r"[✔✘] Test run with [^\n]+", text)
+              status = summary[-1] if summary else "No summary line found"
+              print(f"- **{label}:** `{status}`")
+              if label == "Standard Suite":
+                  timings = []
+                  for m in re.finditer(r'✔ Test "([^"]+)" passed after ([0-9.]+) seconds\.', text):
+                      timings.append((float(m.group(2)), m.group(1)))
+                  if timings:
+                      print("\n#### Slowest 5 Tests")
+                      print("| Duration | Test |")
+                      print("| ---: | :--- |")
+                      for secs, name in sorted(timings, reverse=True)[:5]:
+                          print(f"| {secs:.2f}s | {name} |")
+          PY
+
+  build-bundle:
+    name: Release App Bundle & Verify (Xcode 27)
+    needs: guardrails
+    runs-on: xcode-27
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+
+      - name: Record toolchain key
+        id: toolchain
+        run: |
+          xcodebuild -version
+          key="$(xcodebuild -version | tr '\n ' '--')"
+          echo "key=$key" >> "$GITHUB_OUTPUT"
+
+      - name: Cache SwiftPM release build
+        uses: actions/cache@v4
+        with:
+          path: .build
+          key: ${{ runner.os }}-release-${{ steps.toolchain.outputs.key }}-${{ hashFiles('Package.swift', 'Sources/**') }}
+          restore-keys: |
+            ${{ runner.os }}-release-${{ steps.toolchain.outputs.key }}-${{ hashFiles('Package.swift') }}-
+            ${{ runner.os }}-release-${{ steps.toolchain.outputs.key }}-
+
+      - name: Build and verify release Prism Capture.app
+        run: ./.agents/skills/prism-workflow/scripts/verify_build.sh --bundle-only

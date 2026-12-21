@@ -41,7 +41,12 @@ final class PrismAppDelegate: NSObject, NSApplicationDelegate {
         guard let engine = captureEngine else {
             return .terminateNow
         }
-        if let settings = settingsModel {
+        #if PRISM_DEMO
+        let shouldSaveSettings = DemoModeConfig.active == nil
+        #else
+        let shouldSaveSettings = true
+        #endif
+        if shouldSaveSettings, let settings = settingsModel {
             settings.saveNow(settings.preferences(with: engine))
         }
         guard engine.hasPendingMediaFinalization else {
@@ -120,6 +125,23 @@ struct PrismApp: App {
         captureEngine.replayBufferEnabled = prefs.replayBufferEnabled
         captureEngine.replayBufferSeconds = prefs.replayBufferSeconds
         let settingsModel = SettingsModel(preferences: prefs)
+        #if PRISM_DEMO
+        if let demo = DemoModeConfig.active {
+            captureEngine.volume = 1.0
+            captureEngine.isMuted = false
+            captureEngine.audioDelayMs = 0
+            captureEngine.recordingConfig = RecordingConfig()
+            settingsModel.display = DisplaySettings()
+            settingsModel.showHUD = demo.scene.showHUD
+            settingsModel.showDebugHUD = demo.scene.showDebugHUD
+            if demo.scene.enableCRTEffects {
+                settingsModel.display.effects.crtScanlinesEnabled = true
+                settingsModel.display.effects.crtPhosphorEnabled = true
+                settingsModel.display.effects.scanlineIntensity = 0.72
+                settingsModel.display.effects.phosphorIntensity = 0.65
+            }
+        }
+        #endif
         settingsModel.onPersistenceError = { [weak captureEngine] message in
             captureEngine?.postNotice(message, source: .system, severity: .warning)
         }
@@ -136,9 +158,21 @@ struct PrismApp: App {
             .onAppear {
                 appDelegate.captureEngine = engine
                 appDelegate.settingsModel = settings
+                #if PRISM_DEMO
+                if let demo = DemoModeConfig.active {
+                    applyAppAppearance(.dark)
+                    scheduleDemoReadySignal(demo: demo)
+                } else {
+                    applyAppAppearance(appearanceMode)
+                }
+                #else
                 applyAppAppearance(appearanceMode)
+                #endif
             }
             .onChange(of: appearanceMode) { _, newValue in
+                #if PRISM_DEMO
+                guard DemoModeConfig.active == nil else { return }
+                #endif
                 applyAppAppearance(newValue)
             }
         }
@@ -294,4 +328,52 @@ struct PrismApp: App {
             window.appearance = targetAppearance
         }
     }
+
+    #if PRISM_DEMO
+    @MainActor
+    private func scheduleDemoReadySignal(demo: DemoModeConfig) {
+        guard let readyPath = demo.readyFilePath else { return }
+        Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(350))
+            NSApp.activate(ignoringOtherApps: true)
+            if let window = NSApp.windows.first(where: { $0.isVisible && $0.canBecomeKey }) {
+                let targetSize = NSSize(width: 1152, height: 648)
+                window.level = .floating
+                if let screen = window.screen ?? NSScreen.main {
+                    let vis = screen.visibleFrame
+                    let origin = NSPoint(
+                        x: (vis.midX - targetSize.width / 2).rounded(),
+                        y: (vis.midY - targetSize.height / 2).rounded()
+                    )
+                    window.setFrame(NSRect(origin: origin, size: targetSize), display: true)
+                } else {
+                    window.setContentSize(targetSize)
+                    window.center()
+                }
+                window.orderFrontRegardless()
+                window.makeKeyAndOrderFront(nil)
+            }
+
+            try? await Task.sleep(for: .milliseconds(1350))
+
+            guard let window = NSApp.windows.first(where: { $0.isVisible && $0.canBecomeKey }) else {
+                return
+            }
+            window.orderFrontRegardless()
+            let primaryHeight = NSScreen.screens.first?.frame.height ?? window.screen?.frame.height ?? 1080
+            let f = window.frame
+            let qx = Int(f.origin.x.rounded())
+            let qy = Int((primaryHeight - f.origin.y - f.size.height).rounded())
+            let qw = Int(f.size.width.rounded())
+            let qh = Int(f.size.height.rounded())
+            let payload: [String: Any] = [
+                "windowID": window.windowNumber,
+                "rect": "\(qx),\(qy),\(qw),\(qh)",
+            ]
+            if let data = try? JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys]) {
+                try? data.write(to: URL(fileURLWithPath: readyPath), options: .atomic)
+            }
+        }
+    }
+    #endif
 }

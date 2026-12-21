@@ -6,7 +6,7 @@
     <meta name="description" content="Connect your USB-C capture card, verify USB link speed, grant permissions, and select a capture mode." />
     <meta name="robots" content="anchors" />
     <title>Chapter 1: Getting Started &amp; Hardware Setup</title>
-    <link rel="stylesheet" href="style.css?v=2" />
+    <link rel="stylesheet" href="style.css?v=3" />
 </head>
 <body>
     <a name="chapter-1"></a>
@@ -16,43 +16,49 @@
     </div>
 
     <h1>Chapter 1: Getting Started &amp; Hardware Setup</h1>
-    <p>Prism Capture works with any standard macOS UVC / UAC USB-C capture card, as well as Continuity Camera, virtual cameras, and built-in cameras, with zero drivers required.</p>
+    <p>Prism Capture works driver-free with standard macOS UVC/UAC capture cards, Continuity Camera, virtual cameras, and built-in cameras.</p>
 
-    <h2>Hardware Connection &amp; USB Link Inspection</h2>
-    <p>Plug your capture card directly into a USB-C or Thunderbolt port using a high-speed data cable (USB 3.0 / 5 Gbps or faster). Prism queries macOS IOKit on launch and displays the negotiated hardware link directly on each device card:</p>
+    <h2>Hardware Connection &amp; USB Link Check</h2>
+    <figure class="visual-aid">
+        <img src="images/ch1-setup-home.svg" width="700" height="328" alt="Home launcher source ranking, click-to-preview stage, USB 3.0 vs USB 2.0 badges, and 10-second reconnect timeline" />
+        <figcaption>Check for a green USB 3.0+ badge and note the 10-second reconnect window for brief wired unplugs.</figcaption>
+    </figure>
+    <p>Plug directly into a USB-C or Thunderbolt port with a 5 Gbps+ data cable. Each device card shows its negotiated link speed:</p>
     <ul>
-        <li><code>USB 3.0 &bull; 5 Gbps</code>, <code>USB 3.1 &bull; 10 Gbps</code>, <code>USB 3.2 &bull; 20 Gbps</code>, or <code>USB4 &bull; 40 Gbps</code> &mdash; Full bandwidth for uncompressed 1080p60, 1440p60, and 4K60 capture.</li>
-        <li><code>USB 2.0 &bull; 480 Mbps</code> &mdash; Bandwidth-limited link. When <strong>Automatic Latency Compensator</strong> is enabled, Prism automatically chooses a mode that fits within the USB 2.0 payload budget to prevent frame drops.</li>
+        <li><code>USB 3.0 &bull; 5 Gbps</code> &ndash; <code>USB4 &bull; 40 Gbps</code> &mdash; Full bandwidth for uncompressed 1080p60&ndash;4K60 capture.</li>
+        <li><code>USB 2.0 &bull; 480 Mbps</code> &mdash; Limited bandwidth; <strong>Automatic Latency Compensator</strong> picks a mode that fits.</li>
         <li><code>Continuity Camera</code>, <code>Virtual Camera</code>, or <code>Built-in Camera</code> &mdash; Supported for testing or secondary feeds.</li>
     </ul>
 
     <div class="callout">
         <div class="callout-title">Tip: Avoid Charging-Only USB-C Cables</div>
-        <p>Many USB-C cables included with chargers are wired for USB 2.0 data only (480 Mbps). If a USB 3.0 capture card shows an orange <code>USB 2.0</code> badge, swap to a SuperSpeed (5 Gbps+) or Thunderbolt cable and plug directly into your Mac rather than an unpowered hub.</p>
+        <p>Many charger cables are wired for USB 2.0 only (480 Mbps). If a USB 3.0 card shows an orange <code>USB 2.0</code> badge, use a 5 Gbps+ cable directly into your Mac instead of an unpowered hub.</p>
     </div>
 
-    <h2>Camera &amp; Microphone Permissions</h2>
-    <p>macOS classifies UVC video capture cards as cameras and UAC capture audio interfaces as microphones:</p>
+    <h2>Permissions</h2>
     <ul>
-        <li>Approve both <strong>Camera</strong> and <strong>Microphone</strong> prompts on first launch so Prism can display video and play low-latency audio.</li>
-        <li>If you decline Microphone access, video capture continues normally with audio disabled.</li>
-        <li>You can update permissions at any time under <em>System Settings &rarr; Privacy &amp; Security &rarr; Camera / Microphone</em>.</li>
+        <li>Approve <strong>Camera</strong> and <strong>Microphone</strong> access when prompted (or under <em>System Settings &rarr; Privacy &amp; Security</em>).</li>
+        <li>Video still works normally if Microphone access is declined.</li>
     </ul>
 
-    <h2>Choosing a Source, Live Preview &amp; Capture Format</h2>
+    <h2>Choosing a Source &amp; Format</h2>
+    <figure class="visual-aid">
+        <img src="images/shot-home-sources.jxl" width="1400" height="787" alt="Prism Capture Home screen Sources tab showing ranked USB capture cards, USB 2.0 warning badge, and click-to-preview stage" />
+        <figcaption>The Home Sources tab ranks wired cards first and keeps previews off until you click (shown with demo devices).</figcaption>
+    </figure>
     <ol>
-        <li>Open the <strong>Sources</strong> tab on the Home screen and select your capture card. Prism ranks wired USB capture cards first, built-in cameras next, virtual cameras after that, and wireless Continuity Camera iPhones last.</li>
-        <li>Home never turns on a camera or capture card on its own. Single-click the preview area on the right to start a muted live preview, or click the eye icon in the top-right corner to stop it. Selecting another source or launching capture stops the preview, and hiding or covering the window pauses any active preview automatically until the window returns.</li>
-        <li>Leave <strong>Format</strong> on <em>Auto</em> to automatically select the lowest-latency 60 fps+ mode within your USB link budget, or click the Format pill to browse by capture goal (<em>All</em>, <em>Lowest Latency</em>, <em>Best Quality</em>, or <em>Low Bandwidth</em>).</li>
-        <li>Click <strong>Launch Capture</strong> (or double-click the preview) to start the live zero-copy Metal feed.</li>
+        <li>Open <strong>Sources</strong> on Home. Wired capture cards are ranked first, followed by built-in cameras, virtual cameras, and Continuity Camera iPhones last.</li>
+        <li>Home never turns on a camera automatically. Click the preview area to start a muted preview, click the eye icon to stop it, or pause automatically by hiding the window.</li>
+        <li>Leave <strong>Format</strong> on <em>Auto</em> for the lowest-latency 60 fps+ mode, or filter by goal (<em>All</em>, <em>Lowest Latency</em>, <em>Best Quality</em>, <em>Low Bandwidth</em>).</li>
+        <li>Click <strong>Launch Capture</strong> (or double-click the preview) to start capturing.</li>
     </ol>
 
-    <h2>Switching Feeds Live &amp; Window Gestures</h2>
+    <h2>Live Switching &amp; Window Gestures</h2>
     <ul>
-        <li><strong>Live Switching:</strong> Use the source and format pills on the left side of the floating control bar to switch cards or change resolution, frame rate, and pixel format on the fly.</li>
-        <li><strong>Brief Disconnects:</strong> If a wired capture device unplugs unexpectedly, Prism returns to Home with a notice and automatically resumes capture if the same device reconnects within 10 seconds (excluding wireless Continuity Camera). Dismissing the notice, starting a Home preview, or waiting past 10 seconds keeps you on Home.</li>
-        <li><strong>Return Home:</strong> Click the Home button or press <kbd>&#8997;&#8984;E</kbd> to stop capture and return to the launcher.</li>
-        <li><strong>Window &amp; Full Screen:</strong> Drag anywhere on the video to reposition the window, double-click (or press <kbd>&#8963;&#8984;F</kbd>) to enter Full Screen, and press <kbd>Esc</kbd> to exit. When your pointer is idle, the floating bar, traffic lights, and cursor fade away automatically.</li>
+        <li><strong>Live Switching:</strong> Use the left source and format pills on the floating control bar.</li>
+        <li><strong>Brief Disconnects:</strong> If a wired card unplugs, Prism returns to Home and resumes automatically if it reconnects within 10 seconds (unless you dismiss the notice or start a Home preview).</li>
+        <li><strong>Return Home:</strong> Click Home or press <kbd>&#8997;&#8984;E</kbd>.</li>
+        <li><strong>Window &amp; Full Screen:</strong> Drag anywhere to move, double-click (or press <kbd>&#8963;&#8984;F</kbd>) for Full Screen, and press <kbd>Esc</kbd> to exit. Controls and the cursor fade when idle.</li>
     </ul>
     <script src="sidebar.js"></script>
 </body>

@@ -127,25 +127,29 @@ extension AudioEngine {
             0,
             nil,
             &size
-        ) == noErr, size > 0 else {
+        ) == noErr, size >= UInt32(MemoryLayout<AudioDeviceID>.size) else {
             return []
         }
 
         let count = Int(size) / MemoryLayout<AudioDeviceID>.size
+        guard count > 0 else { return [] }
+        var querySize = UInt32(count * MemoryLayout<AudioDeviceID>.size)
         var deviceIDs = [AudioDeviceID](repeating: 0, count: count)
-        let status = deviceIDs.withUnsafeMutableBytes { raw in
-            AudioObjectGetPropertyData(
+        let status = deviceIDs.withUnsafeMutableBytes { raw -> OSStatus in
+            guard let base = raw.baseAddress else { return kAudioHardwareUnspecifiedError }
+            return AudioObjectGetPropertyData(
                 AudioObjectID(kAudioObjectSystemObject),
                 &addr,
                 0,
                 nil,
-                &size,
-                raw.baseAddress!
+                &querySize,
+                base
             )
         }
         guard status == noErr else { return [] }
+        let actualCount = min(count, Int(querySize) / MemoryLayout<AudioDeviceID>.size)
 
-        return deviceIDs.compactMap { devID in
+        return deviceIDs.prefix(actualCount).compactMap { devID in
             guard outputChannelCount(for: devID) > 0,
                   let uid = stringProperty(selector: kAudioDevicePropertyDeviceUID, on: devID),
                   let name = stringProperty(selector: kAudioObjectPropertyName, on: devID) else {
@@ -199,7 +203,8 @@ extension AudioEngine {
             mElement: kAudioObjectPropertyElementMain
         )
         var size: UInt32 = 0
-        guard AudioObjectGetPropertyDataSize(deviceID, &addr, 0, nil, &size) == noErr, size > 0 else {
+        guard AudioObjectGetPropertyDataSize(deviceID, &addr, 0, nil, &size) == noErr,
+              size >= UInt32(MemoryLayout<AudioBufferList>.size) else {
             return 0
         }
         let rawBuffer = UnsafeMutableRawPointer.allocate(

@@ -1,0 +1,111 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 700 310" width="700" height="310" role="img" aria-label="Annotated Telemetry HUD anatomy showing standard metrics, status pills, and Debug Telemetry">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#0d1117"/>
+      <stop offset="100%" stop-color="#131926"/>
+    </linearGradient>
+    <marker id="dotCyan" viewBox="0 0 8 8" refX="4" refY="4" markerWidth="6" markerHeight="6">
+      <circle cx="4" cy="4" r="3" fill="#38bdf8"/>
+    </marker>
+    <marker id="dotGreen" viewBox="0 0 8 8" refX="4" refY="4" markerWidth="6" markerHeight="6">
+      <circle cx="4" cy="4" r="3" fill="#4ade80"/>
+    </marker>
+    <marker id="dotOrange" viewBox="0 0 8 8" refX="4" refY="4" markerWidth="6" markerHeight="6">
+      <circle cx="4" cy="4" r="3" fill="#fb923c"/>
+    </marker>
+    <marker id="dotRed" viewBox="0 0 8 8" refX="4" refY="4" markerWidth="6" markerHeight="6">
+      <circle cx="4" cy="4" r="3" fill="#f87171"/>
+    </marker>
+    <marker id="dotPurple" viewBox="0 0 8 8" refX="4" refY="4" markerWidth="6" markerHeight="6">
+      <circle cx="4" cy="4" r="3" fill="#c084fc"/>
+    </marker>
+    <style>
+      text { font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", Helvetica, Arial, sans-serif; }
+      .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+      .title { font-size: 13px; font-weight: 700; fill: #f8fafc; }
+      .lbl { font-size: 10.5px; font-weight: 600; }
+      .sub { font-size: 9.5px; fill: #94a3b8; }
+    </style>
+  </defs>
+
+  <rect width="700" height="310" rx="12" fill="url(#bg)" stroke="#263042" stroke-width="1.5"/>
+
+  <text x="20" y="28" class="title">Telemetry HUD Anatomy (⌘I)</text>
+  <text x="680" y="28" text-anchor="end" class="sub">Enable extra row under View → Show Debug Telemetry</text>
+
+  <!-- Central HUD Card Mockup (real HUD terminology & aligned leader rows) -->
+  <rect x="176" y="52" width="348" height="198" rx="12" fill="#0b1120" stroke="#38bdf8" stroke-opacity="0.55" stroke-width="1.4"/>
+
+  <!-- Row 1 (y=79): FPS + USB + HDR -->
+  <text x="194" y="83" class="mono" font-size="13.5" font-weight="700" fill="#4ade80">59.9 / 60 FPS</text>
+  <rect x="372" y="68" width="66" height="20" rx="10" fill="#123022" stroke="#4ade80"/>
+  <text x="405" y="81.5" text-anchor="middle" class="mono" font-size="9.5" font-weight="700" fill="#4ade80">USB 3.0</text>
+  <rect x="446" y="68" width="58" height="20" rx="10" fill="#3b2f0e" stroke="#facc15"/>
+  <text x="475" y="81.5" text-anchor="middle" class="mono" font-size="9.5" font-weight="700" fill="#fde047">HDR</text>
+
+  <line x1="194" y1="97" x2="506" y2="97" stroke="#1e293b"/>
+
+  <!-- Row 2 (y=115): Format & Bandwidth -->
+  <text x="194" y="117" class="mono" font-size="11" fill="#e2e8f0">1920×1080 420v  ·  ~1.49 Gbps</text>
+
+  <!-- Row 3 (y=139): GPU & Capture (right-aligned so right callout lands right beside it!) -->
+  <text x="506" y="141" text-anchor="end" class="mono" font-size="10.5" fill="#94a3b8">GPU <tspan fill="#e2e8f0" font-weight="600">1.20 ms</tspan>  ·  Capture <tspan fill="#e2e8f0" font-weight="600">3.4 ms</tspan></text>
+
+  <!-- Row 4 (y=159): Drops & Rec Drops (left-aligned for left red callout) -->
+  <text x="194" y="160" class="mono" font-size="10.5" fill="#94a3b8">Drops <tspan fill="#4ade80" font-weight="700">0</tspan>  ·  Rec Drops <tspan fill="#f87171" font-weight="700">0</tspan></text>
+
+  <!-- Row 5 (y=172..191): Status Pills -->
+  <rect x="194" y="172" width="74" height="19" rx="9.5" fill="#123022" stroke="#4ade80" stroke-opacity="0.7"/>
+  <text x="231" y="185" text-anchor="middle" class="mono" font-size="9" font-weight="600" fill="#86efac">Auto Comp</text>
+
+  <rect x="275" y="172" width="54" height="19" rx="9.5" fill="#291c12" stroke="#fb923c" stroke-opacity="0.75"/>
+  <text x="302" y="185" text-anchor="middle" class="mono" font-size="9" font-weight="600" fill="#fdba74">VSync</text>
+
+  <rect x="336" y="172" width="62" height="19" rx="9.5" fill="#132238" stroke="#38bdf8" stroke-opacity="0.7"/>
+  <text x="367" y="185" text-anchor="middle" class="mono" font-size="9" font-weight="600" fill="#7dd3fc">MetalFX</text>
+
+  <rect x="405" y="172" width="56" height="19" rx="9.5" fill="#291c12" stroke="#fb923c" stroke-opacity="0.75"/>
+  <text x="433" y="185" text-anchor="middle" class="mono" font-size="9" font-weight="600" fill="#fdba74">Replay</text>
+
+  <!-- Row 6: Debug Telemetry Extension -->
+  <rect x="190" y="202" width="320" height="36" rx="7" fill="#141c2c" stroke="#c084fc" stroke-opacity="0.55" stroke-dasharray="3 2"/>
+  <text x="202" y="218" class="mono" font-size="9.5" fill="#d8b4fe">Path: Direct YUV · Δ 16.7 ms · 3s Peak 1.8 ms</text>
+  <text x="202" y="232" class="mono" font-size="9.5" fill="#94a3b8">Mailbox 0 · VSync Trim 0 · Render Skips 0</text>
+
+  <!-- LEFT CALLOUTS -->
+  <text x="20" y="75" class="lbl" fill="#4ade80">Live vs. Target FPS</text>
+  <text x="20" y="89" class="sub">Drops to 0 if feed stops</text>
+  <line x1="142" y1="79" x2="186" y2="79" stroke="#4ade80" stroke-width="1.2" marker-end="url(#dotGreen)"/>
+
+  <text x="20" y="114" class="lbl" fill="#38bdf8">Format &amp; Bandwidth</text>
+  <text x="20" y="128" class="sub">Resolution, FourCC, Gbps</text>
+  <line x1="148" y1="114" x2="186" y2="114" stroke="#38bdf8" stroke-width="1.2" marker-end="url(#dotCyan)"/>
+
+  <text x="20" y="156" class="lbl" fill="#f87171">Watch Out: Drops</text>
+  <text x="20" y="170" class="sub">Rising Rec Drops = reduce</text>
+  <text x="20" y="182" class="sub">bitrate or effects load</text>
+  <line x1="148" y1="157" x2="186" y2="157" stroke="#f87171" stroke-width="1.2" marker-end="url(#dotRed)"/>
+
+  <text x="20" y="219" class="lbl" fill="#c084fc">Debug Telemetry</text>
+  <text x="20" y="233" class="sub">GPU path, peaks &amp; skips</text>
+  <line x1="142" y1="220" x2="184" y2="220" stroke="#c084fc" stroke-width="1.2" marker-end="url(#dotPurple)"/>
+
+  <!-- RIGHT CALLOUTS (every dot lands directly beside its exact metric!) -->
+  <text x="546" y="75" class="lbl" fill="#fb923c">USB Tier &amp; HDR</text>
+  <text x="546" y="89" class="sub">Orange USB 2.0 = swap</text>
+  <text x="546" y="101" class="sub">cable or bypass hub</text>
+  <line x1="538" y1="78" x2="509" y2="78" stroke="#fb923c" stroke-width="1.2" marker-end="url(#dotOrange)"/>
+
+  <text x="546" y="139" class="lbl" fill="#38bdf8">Render &amp; Delivery</text>
+  <text x="546" y="153" class="sub">GPU ms + capture latency</text>
+  <line x1="538" y1="138" x2="511" y2="138" stroke="#38bdf8" stroke-width="1.2" marker-end="url(#dotCyan)"/>
+
+  <text x="546" y="181" class="lbl" fill="#fb923c">Active Modes</text>
+  <text x="546" y="195" class="sub">Auto Comp, VSync,</text>
+  <text x="546" y="207" class="sub">MetalFX &amp; Replay state</text>
+  <line x1="538" y1="181" x2="467" y2="181" stroke="#fb923c" stroke-width="1.2" marker-end="url(#dotOrange)"/>
+
+  <!-- Bottom quick tip bar -->
+  <rect x="20" y="264" width="660" height="32" rx="7" fill="#161e2e" stroke="#263042"/>
+  <text x="350" y="284" text-anchor="middle" font-size="10" fill="#cbd5e1">Quick checks: <tspan fill="#38bdf8" font-weight="600">⌘R</tspan> refresh devices  ·  <tspan fill="#38bdf8" font-weight="600">⌘,</tspan> Settings (theme, Sources, Replay)  ·  <tspan fill="#38bdf8" font-weight="600">⌥⌘K</tspan> Keep Display Awake</text>
+</svg>

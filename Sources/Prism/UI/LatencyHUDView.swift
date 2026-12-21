@@ -87,8 +87,12 @@ struct LatencyHUDView: View {
                 if vsyncEnabled {
                     hudPill(icon: "display.2", label: "VSync", tint: prismAccent)
                 }
-                if scalingFilter == .metalFX {
+                if s.isMetalFXActive {
                     hudPill(icon: "sparkles", label: "MetalFX", tint: prismAccent)
+                        .help("Apple MetalFX 2× spatial upscaling is active")
+                } else if scalingFilter == .metalFX && (engine.renderer?.isMetalFXSupported == true) {
+                    hudPill(icon: "sparkles", label: "MetalFX (1:1)", tint: .secondary)
+                        .help("MetalFX activates when upscaling above source resolution; currently using Bicubic")
                 }
                 if engine.isReplayBufferActive {
                     hudPill(icon: "arrow.counterclockwise.circle.fill", label: "Replay \(engine.replayBufferSeconds)s", tint: prismAccent)
@@ -158,25 +162,23 @@ struct LatencyHUDView: View {
                     let audioDiag = engine.audioDiagnostics
                     HStack(spacing: 10) {
                         metricLabel(
-                            title: "Audio Miss",
-                            value: "\(audioDiag.trylockMisses)",
-                            valueColor: audioDiag.trylockMisses > 0 ? .orange : .white.opacity(0.82)
-                        )
-                        metricLabel(
                             title: "Underrun",
                             value: "\(audioDiag.underruns)",
                             valueColor: audioDiag.underruns > 0 ? .orange : .white.opacity(0.82)
                         )
+                        .help("Number of times the audio output buffer ran short of captured frames before the ring buffer re-primed.")
                         metricLabel(
                             title: "Drift Drop",
                             value: "\(audioDiag.driftDrops)",
                             valueColor: .white.opacity(0.82)
                         )
+                        .help("Smooth crossfaded trims applied when the capture clock ran ahead of the audio output clock.")
                         metricLabel(
                             title: "Rewind",
                             value: "\(audioDiag.rewindCount)",
                             valueColor: .white.opacity(0.82)
                         )
+                        .help("Crossfaded 512-frame concealment rewinds applied when the capture clock drifted slightly behind the output clock.")
                     }
                 }
                 .font(.system(.caption2, design: .monospaced))

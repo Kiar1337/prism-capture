@@ -18,22 +18,27 @@ extension CaptureEngine {
     public func takeScreenshot() {
         guard isRunning else { return }
         let targetDir = recordingConfig.effectiveDirectory
-        do {
-            try FileManager.default.createDirectory(at: targetDir, withIntermediateDirectories: true)
-        } catch {
-            postNotice("Screenshot failed: \(error.localizedDescription)", source: .recording, severity: .error)
-            return
-        }
-        guard FileManager.default.isWritableFile(atPath: targetDir.path) else {
-            postNotice("Screenshot failed: Save folder is not writable (\(targetDir.lastPathComponent)).", source: .recording, severity: .error)
-            return
-        }
-
         let format = recordingConfig.screenshotFormat
         let includeEffects = recordingConfig.includeEffectsInScreenshots
         let writeCountLock = self.inFlightScreenshotWrites
         let writeGroup = self.screenshotWriteGroup
-        videoDelegate.requestSnapshot(includeEffects: includeEffects) { [weak self] cgImage in
+        let snapshotDelivery: (@escaping @Sendable (CGImage?) -> Void) -> Void = { [weak self] completion in
+            #if PRISM_DEMO
+            if DemoModeConfig.active != nil, let self {
+                guard let buffer = self.lastDemoPixelBuffer else {
+                    completion(nil)
+                    return
+                }
+                let img = includeEffects
+                    ? self.renderer?.renderSnapshotCGImage(pixelBuffer: buffer)
+                    : DemoFrameGenerator.makeCGImage(from: buffer)
+                completion(img)
+                return
+            }
+            #endif
+            self?.videoDelegate.requestSnapshot(includeEffects: includeEffects, completion)
+        }
+        snapshotDelivery { [weak self] cgImage in
             guard let cgImage else {
                 Task { @MainActor [weak self] in
                     guard let self, self.isRunning else { return }
@@ -47,6 +52,22 @@ extension CaptureEngine {
                 defer {
                     writeCountLock.withLock { $0 = max(0, $0 - 1) }
                     writeGroup.leave()
+                }
+                do {
+                    try FileManager.default.createDirectory(at: targetDir, withIntermediateDirectories: true)
+                } catch {
+                    let message = error.localizedDescription
+                    Task { @MainActor [weak self] in
+                        self?.postNotice("Screenshot failed: \(message)", source: .recording, severity: .error)
+                    }
+                    return
+                }
+                guard FileManager.default.isWritableFile(atPath: targetDir.path) else {
+                    let folderName = targetDir.lastPathComponent
+                    Task { @MainActor [weak self] in
+                        self?.postNotice("Screenshot failed: Save folder is not writable (\(folderName)).", source: .recording, severity: .error)
+                    }
+                    return
                 }
                 // Allocate filename inside the serial queue so sub-second bursts never collide.
                 let targetURL = RecordingManager.makeCaptureURL(
@@ -70,7 +91,23 @@ extension CaptureEngine {
     public func copyScreenshotToClipboard() {
         guard isRunning else { return }
         let includeEffects = recordingConfig.includeEffectsInScreenshots
-        videoDelegate.requestSnapshot(includeEffects: includeEffects) { [weak self] cgImage in
+        let snapshotDelivery: (@escaping @Sendable (CGImage?) -> Void) -> Void = { [weak self] completion in
+            #if PRISM_DEMO
+            if DemoModeConfig.active != nil, let self {
+                guard let buffer = self.lastDemoPixelBuffer else {
+                    completion(nil)
+                    return
+                }
+                let img = includeEffects
+                    ? self.renderer?.renderSnapshotCGImage(pixelBuffer: buffer)
+                    : DemoFrameGenerator.makeCGImage(from: buffer)
+                completion(img)
+                return
+            }
+            #endif
+            self?.videoDelegate.requestSnapshot(includeEffects: includeEffects, completion)
+        }
+        snapshotDelivery { [weak self] cgImage in
             guard let cgImage else {
                 Task { @MainActor [weak self] in
                     guard let self, self.isRunning else { return }
@@ -138,7 +175,8 @@ extension CaptureEngine {
     public nonisolated static func writeScreenshot(
         cgImage: CGImage,
         format: ScreenshotFormat,
-        to url: URL
+        to url: URL,
+        forceLegacyHDRJPEG: Bool = false
     ) -> Bool {
         let isHDR = isHDRImage(cgImage)
 
@@ -169,7 +207,8 @@ extension CaptureEngine {
             case .jpeg:
                 // On macOS 15+, write a Display P3 SDR base paired with an ISO 21496-1 HDR gain map
                 // so SDR viewers see clean tone-mapped highlights while HDR displays render full EDR.
-                if #available(macOS 15.0, *),
+                if !forceLegacyHDRJPEG,
+                   #available(macOS 15.0, *),
                    let displayP3 = CGColorSpace(name: CGColorSpace.displayP3) {
                     let hdrCI = CIImage(cgImage: cgImage)
                     let sdrBase = hdrCI.applyingFilter(
@@ -259,7 +298,8 @@ extension CaptureEngine {
             hasAudio: hasAudio,
             config: recordingConfig,
             hdrSignalDetected: isHDRSignalDetected,
-            detectedHDRMode: renderer?.activeHDRMode
+            detectedHDRMode: renderer?.activeHDRMode,
+            displayP3SignalDetected: isDisplayP3SignalDetected
         ) { [weak self] result in
             Task { @MainActor [weak self] in
                 guard let self else { return }
@@ -434,6 +474,9 @@ extension CaptureEngine {
         let rawHeight = liveDims?.height ?? Int(selectedFmt?.height ?? 1080)
         let outSize = (recordingConfig.includeEffectsInRecordings ? renderer?.processedOutputSize(videoWidth: rawWidth, videoHeight: rawHeight) : nil)
             ?? (width: rawWidth, height: rawHeight)
+        if recordingConfig.includeEffectsInRecordings {
+            renderer?.resetReplayTemporalState()
+        }
         let hasAudio = selectedAudioDeviceID != nil
         replayStartedWithAudio = hasAudio
         isReplayBufferActive = true
@@ -444,7 +487,8 @@ extension CaptureEngine {
             durationSeconds: replayBufferSeconds,
             config: recordingConfig,
             hdrSignalDetected: isHDRSignalDetected,
-            detectedHDRMode: renderer?.activeHDRMode
+            detectedHDRMode: renderer?.activeHDRMode,
+            displayP3SignalDetected: isDisplayP3SignalDetected
         )
     }
 

@@ -136,18 +136,6 @@ extension MetalRenderer {
               let commandBuffer = pathState.queue.makeCommandBufferWithUnretainedReferences() else {
             return nil
         }
-        if isPreviewPath {
-            let label: String = if plan.useMetalFX {
-                "MetalFX 2×"
-            } else if plan.useDirectYUV {
-                "Direct YUV"
-            } else if plan.needsSourcePrepass {
-                "2-Stage RGB"
-            } else {
-                "Direct RGB"
-            }
-            presentStateLock.withLock { $0.pathLabel = label }
-        }
         let lut = config.lutTexture ?? dummyLUTTexture
         let chromaOffset: SIMD2<Float>
         if isPreviewPath, let cached = pathState.colorCache.lastObservedChromaOffset,
@@ -178,8 +166,23 @@ extension MetalRenderer {
                                                      pathState: &pathState, slot: slot, frame: &frame) else {
             return nil
         }
-        let stageSource = encodeMetalFXStage(source: rawStageSource, plan: plan,
-                                             slot: slot, passState: &pathState.passState, frame: &frame)
+        let (stageSource, didUseMetalFX) = encodeMetalFXStage(source: rawStageSource, plan: plan,
+                                                              slot: slot, passState: &pathState.passState, frame: &frame)
+        if isPreviewPath {
+            let label: String = if didUseMetalFX {
+                "MetalFX 2×"
+            } else if plan.useDirectYUV {
+                "Direct YUV"
+            } else if plan.needsSourcePrepass {
+                "2-Stage RGB"
+            } else {
+                "Direct RGB"
+            }
+            presentStateLock.withLock {
+                $0.pathLabel = label
+                $0.metalFXActive = didUseMetalFX
+            }
+        }
         let halation = encodeHalationStage(source: source, plan: plan, sourceTexture: stageSource.texture,
                                            pathState: &pathState, slot: slot, frame: &frame)
 
@@ -592,9 +595,9 @@ extension MetalRenderer {
         slot: Int,
         passState: inout PassState,
         frame: inout FrameEncoding
-    ) -> StageSource {
+    ) -> (source: StageSource, didUseMetalFX: Bool) {
         guard plan.useMetalFX, source.chroma == nil else {
-            return source
+            return (source, false)
         }
         let inTex = source.texture
         let outW = plan.metalFXOutputWidth
@@ -607,7 +610,7 @@ extension MetalRenderer {
             pixelFormat: format,
             usage: [.renderTarget, .shaderRead, .shaderWrite]
         ) else {
-            return source
+            return (source, false)
         }
 
         let isFloatHDR = (format == .rgba16Float)
@@ -632,7 +635,7 @@ extension MetalRenderer {
             desc.outputTextureFormat = format
             desc.colorProcessingMode = isFloatHDR ? .hdr : .perceptual
             guard let created = desc.makeSpatialScaler(device: device) else {
-                return source
+                return (source, false)
             }
             passState.spatialScaler = created
             passState.spatialScalerKey = key
@@ -644,6 +647,6 @@ extension MetalRenderer {
         scaler.encode(commandBuffer: frame.commandBuffer)
         frame.pinnedObjects.append(scaler)
         frame.pinnedObjects.append(outAlloc.texture)
-        return StageSource(texture: outAlloc.texture, chroma: nil)
+        return (StageSource(texture: outAlloc.texture, chroma: nil), true)
     }
 }

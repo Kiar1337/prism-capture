@@ -2002,4 +2002,104 @@ extension PrismTests {
         #expect(horizVariation > 30, "Expected scanline modulation across X in 90° TATE mode, got \(horizVariation)")
         #expect(vertVariation < 10, "Expected uniform brightness along Y in 90° TATE mode, got \(vertVariation)")
     }
+
+    @Test("Recording and Instant Replay keep independent LCD ghosting history and scratch dimensions")
+    func recordingAndReplayOffscreenPathsAreIsolated() throws {
+        let renderer = try #require(MetalRenderer())
+        var fx = EffectSettings()
+        fx.lcdGhostingEnabled = true
+        fx.ghostingIntensity = 1.0 // decay = 0.90
+        renderer.setEffectSettings(fx)
+        renderer.resetRecordingTemporalState()
+        renderer.resetReplayTemporalState()
+
+        let attrs: [CFString: Any] = [
+            kCVPixelBufferMetalCompatibilityKey: true,
+            kCVPixelBufferIOSurfacePropertiesKey: [:] as CFDictionary
+        ]
+        func makeBGRA(_ w: Int, _ h: Int, fill: UInt8? = nil) throws -> CVPixelBuffer {
+            var pb: CVPixelBuffer?
+            #expect(CVPixelBufferCreate(kCFAllocatorDefault, w, h, kCVPixelFormatType_32BGRA, attrs as CFDictionary, &pb) == kCVReturnSuccess)
+            let buffer = try #require(pb)
+            if let fill {
+                CVPixelBufferLockBaseAddress(buffer, [])
+                memset(CVPixelBufferGetBaseAddress(buffer), Int32(fill), CVPixelBufferGetBytesPerRow(buffer) * h)
+                CVPixelBufferUnlockBaseAddress(buffer, [])
+            }
+            return buffer
+        }
+        func readCenterGreen(_ pb: CVPixelBuffer) throws -> UInt8 {
+            let w = CVPixelBufferGetWidth(pb)
+            let h = CVPixelBufferGetHeight(pb)
+            CVPixelBufferLockBaseAddress(pb, .readOnly)
+            defer { CVPixelBufferUnlockBaseAddress(pb, .readOnly) }
+            let base = try #require(CVPixelBufferGetBaseAddress(pb)).assumingMemoryBound(to: UInt8.self)
+            return base[(h / 2) * CVPixelBufferGetBytesPerRow(pb) + (w / 2) * 4 + 1]
+        }
+
+        let white = try makeBGRA(64, 64, fill: 255)
+        let black = try makeBGRA(64, 64, fill: 0)
+        let recDst1 = try makeBGRA(64, 64)
+        let recDst2 = try makeBGRA(64, 64)
+        let replayDst1 = try makeBGRA(64, 64)
+        let replayDst2 = try makeBGRA(96, 48)
+
+        #expect(renderer.renderOffscreenPixelBuffer(source: white, destination: recDst1, outputKind: .recording))
+        #expect(renderer.renderOffscreenPixelBuffer(source: white, destination: replayDst1, outputKind: .replay))
+
+        // Replay renders at a different resolution (96x48), resetting ONLY replay's history.
+        #expect(renderer.renderOffscreenPixelBuffer(source: black, destination: replayDst2, outputKind: .replay))
+        // Recording must still retain its single-step ghosting trail (~0.90 * 255 ≈ 230, not 0 or double-decayed).
+        #expect(renderer.renderOffscreenPixelBuffer(source: black, destination: recDst2, outputKind: .recording))
+
+        let recG = try readCenterGreen(recDst2)
+        let replayG = try readCenterGreen(replayDst2)
+        #expect(recG >= 215 && recG <= 245, "Expected single-step ghosting (~230) on recording path, got \(recG)")
+        #expect(replayG <= 5, "Expected replay path reset on dimension change (~0), got \(replayG)")
+    }
+
+    @Test("Processed HDR10 PQ preserves pure BT.2020 green without P3 gamut clipping")
+    func processedHDR10PreservesBT2020Gamut() throws {
+        let renderer = try #require(MetalRenderer())
+        renderer.apply(DisplaySettings(colorSpaceMode: .hdr10PQ), edrHeadroom: 1.0)
+
+        let attrs: [CFString: Any] = [
+            kCVPixelBufferIOSurfacePropertiesKey: [:] as CFDictionary,
+            kCVPixelBufferMetalCompatibilityKey: true
+        ]
+        var srcBuf: CVPixelBuffer?
+        var dstBuf: CVPixelBuffer?
+        #expect(CVPixelBufferCreate(kCFAllocatorDefault, 16, 16, kCVPixelFormatType_64RGBAHalf, attrs as CFDictionary, &srcBuf) == kCVReturnSuccess)
+        #expect(CVPixelBufferCreate(kCFAllocatorDefault, 16, 16, kCVPixelFormatType_64RGBAHalf, attrs as CFDictionary, &dstBuf) == kCVReturnSuccess)
+        let src = try #require(srcBuf)
+        let dst = try #require(dstBuf)
+
+        CVPixelBufferLockBaseAddress(src, [])
+        let sBase = try #require(CVPixelBufferGetBaseAddress(src))
+        let sStride = CVPixelBufferGetBytesPerRow(src)
+        for y in 0..<16 {
+            let row = sBase.advanced(by: y * sStride).assumingMemoryBound(to: Float16.self)
+            for x in 0..<16 {
+                row[x * 4 + 0] = Float16(0.0)
+                row[x * 4 + 1] = Float16(0.5806) // ~203-nit pure BT.2020 green (outside Display P3)
+                row[x * 4 + 2] = Float16(0.0)
+                row[x * 4 + 3] = Float16(1.0)
+            }
+        }
+        CVPixelBufferUnlockBaseAddress(src, [])
+
+        #expect(renderer.renderOffscreenPixelBuffer(source: src, destination: dst))
+
+        CVPixelBufferLockBaseAddress(dst, .readOnly)
+        defer { CVPixelBufferUnlockBaseAddress(dst, .readOnly) }
+        let row = try #require(CVPixelBufferGetBaseAddress(dst))
+            .advanced(by: 8 * CVPixelBufferGetBytesPerRow(dst))
+            .assumingMemoryBound(to: Float16.self)
+        let outR = Float(row[8 * 4 + 0])
+        let outG = Float(row[8 * 4 + 1])
+        let outB = Float(row[8 * 4 + 2])
+        #expect(abs(outG - 0.5806) < 0.015, "Expected BT.2020 green ~0.5806, got \(outG)")
+        #expect(outR < 0.01, "Expected pure BT.2020 green R < 0.01 (no P3 clip leak), got \(outR)")
+        #expect(outB < 0.01, "Expected pure BT.2020 green B < 0.01 (no P3 clip leak), got \(outB)")
+    }
 }

@@ -34,7 +34,7 @@ struct RenderUniforms {
     uint32_t colorPrimariesMode;// 0 = Rec.709/sRGB, 1 = Display P3, 2 = Rec.2020
     uint32_t transferMode;      // 0 = SDR, 1 = HDR10 (PQ ST.2084), 2 = HLG (Rec.2100)
     uint32_t outputMode;        // 0 = SDR sRGB, 1 = SDR Display P3, 2 = Extended Linear Display P3 (HDR),
-                                // 3 = BT.2020 PQ code values (HDR10 recordings; linear P3 internally)
+                                // 3 = BT.2020 PQ code values (HDR10 recordings; linear BT.2020 internally)
     float edrHeadroom;          // Display EDR headroom (>= 1.0)
     float scanlineIntensity;
     float scanlineWeight;
@@ -223,6 +223,22 @@ inline float3 convertGamut(float3 linearRGB, uint32_t srcPrimaries, uint32_t dst
             );
         }
         return linearRGB;
+    } else if (dstTarget == 3u) {
+        // Linear BT.2020 target for HDR10 PQ recordings/snapshots (avoids P3 round-trip clipping).
+        if (srcPrimaries == 0u) {
+            return float3(
+                0.627404 * linearRGB.r + 0.329283 * linearRGB.g + 0.043313 * linearRGB.b,
+                0.069097 * linearRGB.r + 0.919540 * linearRGB.g + 0.011362 * linearRGB.b,
+                0.016391 * linearRGB.r + 0.088013 * linearRGB.g + 0.895595 * linearRGB.b
+            );
+        } else if (srcPrimaries == 1u) {
+            return float3(
+                0.753833 * linearRGB.r + 0.198597 * linearRGB.g + 0.047570 * linearRGB.b,
+                0.045744 * linearRGB.r + 0.941777 * linearRGB.g + 0.012479 * linearRGB.b,
+                -0.001210 * linearRGB.r + 0.017601 * linearRGB.g + 0.983609 * linearRGB.b
+            );
+        }
+        return linearRGB;
     } else {
         if (srcPrimaries == 0u) {
             return float3(
@@ -279,23 +295,18 @@ inline half3 finalizeColorSpaceHalf(half3 signalRGB, constant RenderUniforms &u)
 }
 
 // Final output encoding, applied after effects and CRT optics. Modes 0-2 are already encoded;
-// mode 3 converts the extended-linear Display P3 result (1.0 = 203-nit SDR white) to BT.2020 PQ.
+// mode 3 encodes the extended-linear BT.2020 result (1.0 = 203-nit SDR white) directly to ST.2084 PQ.
 inline half3 encodeOutputHalf(half3 color, constant RenderUniforms &u) {
     if (u.outputMode != 3u) {
         return color;
     }
-    float3 p3 = max(float3(color), 0.0);
-    float3 bt2020 = float3(
-        0.753833 * p3.r + 0.198597 * p3.g + 0.047570 * p3.b,
-        0.045744 * p3.r + 0.941777 * p3.g + 0.012479 * p3.b,
-        -0.001210 * p3.r + 0.017601 * p3.g + 0.983609 * p3.b
-    );
+    float3 bt2020 = max(float3(color), 0.0);
     const float m1 = 0.1593017578125;
     const float m2 = 78.84375;
     const float c1 = 0.8359375;
     const float c2 = 18.8515625;
     const float c3 = 18.6875;
-    float3 y = pow(clamp(max(bt2020, 0.0) * (203.0 / 10000.0), 0.0, 1.0), m1);
+    float3 y = pow(clamp(bt2020 * (203.0 / 10000.0), 0.0, 1.0), m1);
     float3 pq = pow((c1 + c2 * y) / (1.0 + c3 * y), m2);
     return half3(clamp(pq, 0.0, 1.0));
 }
@@ -645,7 +656,7 @@ inline half3 sampleRGBBicubicHalf(texture2d<half, access::sample> tex,
              + tex.sample(linearS, float2(u12, v3 )).rgb * wx12
              + tex.sample(linearS, float2(u3,  v3 )).rgb * wx.w;
 
-    return clamp(r0 * wy.x + r1 * wy12 + r2 * wy.w, half(0.0), half(1.0));
+    return max(r0 * wy.x + r1 * wy12 + r2 * wy.w, half(0.0));
 }
 
 inline half2 sampleChromaBicubicHalf(texture2d<half, access::sample> tex,

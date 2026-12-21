@@ -46,12 +46,42 @@ extension ReplayBufferManager {
             return
         }
 
+        // Pre-flight free disk space before copying segments into temporary export scratch.
+        let totalSegmentBytes: Int64 = chosen.reduce(0) { sum, seg in
+            let size = (try? seg.url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+            return sum + Int64(max(0, size))
+        }
+        let tempRequired = max(RecordingManager.criticalLowDiskSpaceBytes, totalSegmentBytes)
+        let outputRequired = max(RecordingManager.criticalLowDiskSpaceBytes, totalSegmentBytes)
+        let hasTempSpace = RecordingManager.hasSufficientDiskSpace(
+            at: FileManager.default.temporaryDirectory,
+            minimumBytes: tempRequired
+        )
+        let hasOutputSpace = RecordingManager.hasSufficientDiskSpace(
+            at: outputDirectory,
+            minimumBytes: outputRequired
+        )
+        guard hasTempSpace && hasOutputSpace else {
+            state.isSavingReplay = false
+            let err = NSError(
+                domain: "Prism.ReplayBuffer",
+                code: 3,
+                userInfo: [NSLocalizedDescriptionKey: "Not enough free disk space to save Instant Replay."]
+            )
+            completion(.failure(err))
+            return
+        }
+
         // Copy segment files to a private snapshot folder so rolling pruning can't delete them during export.
         let exportScratch = FileManager.default.temporaryDirectory
             .appendingPathComponent("PrismReplayExport-\(UUID().uuidString)", isDirectory: true)
         var copiedURLs: [URL] = []
         do {
-            try FileManager.default.createDirectory(at: exportScratch, withIntermediateDirectories: true)
+            try FileManager.default.createDirectory(
+                at: exportScratch,
+                withIntermediateDirectories: true,
+                attributes: [.posixPermissions: 0o700]
+            )
             for (idx, seg) in chosen.enumerated() {
                 let dst = exportScratch.appendingPathComponent("part-\(idx).mp4")
                 try FileManager.default.copyItem(at: seg.url, to: dst)

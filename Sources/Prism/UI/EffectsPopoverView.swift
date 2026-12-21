@@ -12,6 +12,10 @@ struct EffectsPopoverView: View {
     @Environment(\.prismAccent) private var prismAccent
     @State private var selectedEffectKind: EffectKind = .crtScanlines
     @State private var customAssetError: String?
+    @State private var lutLoadGeneration: UInt64 = 0
+    @State private var shaderLoadGeneration: UInt64 = 0
+    @State private var lutLoadTask: Task<Void, Never>?
+    @State private var shaderLoadTask: Task<Void, Never>?
 
     var body: some View {
         AdaptiveScrollContainer(
@@ -43,6 +47,14 @@ struct EffectsPopoverView: View {
                     )
                 if !effectSettings.activeKinds.isEmpty {
                     Button("Clear") {
+                        lutLoadGeneration &+= 1
+                        lutLoadTask?.cancel()
+                        lutLoadTask = nil
+                        shaderLoadGeneration &+= 1
+                        shaderLoadTask?.cancel()
+                        shaderLoadTask = nil
+                        renderer?.clearCubeLUT()
+                        renderer?.clearCustomMetalShader()
                         effectSettings.clearAll()
                         customAssetError = nil
                     }
@@ -235,6 +247,9 @@ struct EffectsPopoverView: View {
                 fileExtension: "cube",
                 onChoose: loadCustomCubeLUT,
                 onClear: {
+                    lutLoadGeneration &+= 1
+                    lutLoadTask?.cancel()
+                    lutLoadTask = nil
                     renderer?.clearCubeLUT()
                     effectSettings.customCubeLUTPath = nil
                     effectSettings.customCubeLUTBookmark = nil
@@ -251,6 +266,9 @@ struct EffectsPopoverView: View {
                 fileExtension: "metal",
                 onChoose: loadCustomMetalShader,
                 onClear: {
+                    shaderLoadGeneration &+= 1
+                    shaderLoadTask?.cancel()
+                    shaderLoadTask = nil
                     renderer?.clearCustomMetalShader()
                     effectSettings.customMetalShaderPath = nil
                     effectSettings.customMetalShaderBookmark = nil
@@ -330,19 +348,28 @@ struct EffectsPopoverView: View {
 
     private func loadCustomCubeLUT(from url: URL) {
         let targetRenderer = renderer
+        lutLoadGeneration &+= 1
+        let expectedGen = lutLoadGeneration
+        lutLoadTask?.cancel()
         customAssetError = nil
-        Task { @MainActor in
-            let outcome: Result<Data?, Error> = await Task.detached(priority: .userInitiated) {
+        lutLoadTask = Task { @MainActor in
+            let outcome: Result<(MetalRenderer.PreparedCubeLUT?, Data?), Error> = await Task.detached(priority: .userInitiated) {
                 do {
-                    try targetRenderer?.loadCubeLUT(url: url)
+                    let prepared = try targetRenderer?.prepareCubeLUT(url: url)
                     let bookmark = SecurityBookmark.create(for: url)
-                    return .success(bookmark)
+                    return .success((prepared, bookmark))
                 } catch {
                     return .failure(error)
                 }
             }.value
+            guard !Task.isCancelled, lutLoadGeneration == expectedGen else {
+                return
+            }
             switch outcome {
-            case .success(let bookmark):
+            case .success(let (prepared, bookmark)):
+                if let prepared {
+                    targetRenderer?.installCubeLUT(prepared)
+                }
                 effectSettings.customCubeLUTPath = url.path
                 effectSettings.customCubeLUTBookmark = bookmark
                 effectSettings.customCubeEnabled = true
@@ -355,19 +382,28 @@ struct EffectsPopoverView: View {
 
     private func loadCustomMetalShader(from url: URL) {
         let targetRenderer = renderer
+        shaderLoadGeneration &+= 1
+        let expectedGen = shaderLoadGeneration
+        shaderLoadTask?.cancel()
         customAssetError = nil
-        Task { @MainActor in
-            let outcome: Result<Data?, Error> = await Task.detached(priority: .userInitiated) {
+        shaderLoadTask = Task { @MainActor in
+            let outcome: Result<(MetalRenderer.PreparedCustomMetalShader?, Data?), Error> = await Task.detached(priority: .userInitiated) {
                 do {
-                    try targetRenderer?.loadCustomMetalShader(url: url)
+                    let prepared = try targetRenderer?.prepareCustomMetalShader(url: url)
                     let bookmark = SecurityBookmark.create(for: url)
-                    return .success(bookmark)
+                    return .success((prepared, bookmark))
                 } catch {
                     return .failure(error)
                 }
             }.value
+            guard !Task.isCancelled, shaderLoadGeneration == expectedGen else {
+                return
+            }
             switch outcome {
-            case .success(let bookmark):
+            case .success(let (prepared, bookmark)):
+                if let prepared {
+                    targetRenderer?.installCustomMetalShader(prepared)
+                }
                 effectSettings.customMetalShaderPath = url.path
                 effectSettings.customMetalShaderBookmark = bookmark
                 effectSettings.customMetalEnabled = true
@@ -402,6 +438,7 @@ struct EffectsPopoverView: View {
                 Text(formatted(value.wrappedValue))
                     .font(.caption.monospacedDigit())
                     .foregroundStyle(DesignSurfaceTokens.secondaryText(for: colorScheme))
+                    .frame(minWidth: 42, alignment: .trailing)
             }
             Slider(value: value, in: range)
                 .frame(maxWidth: .infinity)

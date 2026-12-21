@@ -6,6 +6,7 @@
 
 # SwiftPM & Xcode
 .build/
+.build-demo/
 build/
 .swiftpm/
 *.xcuserstate
@@ -21,3 +22,6 @@ __pycache__/
 # Audit & handoff notes
 AUDIT_*.md
 HANDOFF_*.md
+
+# Local demo video assets (optional for --demo builds)
+demo-assets/

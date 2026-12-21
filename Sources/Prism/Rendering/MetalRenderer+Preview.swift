@@ -23,13 +23,14 @@ extension MetalRenderer {
             st.vsyncSkips = 0
             st.renderSkips = 0
             st.pathLabel = "—"
+            st.metalFXActive = false
         }
         let weakLayer = WeakBox(metalLayer)
         configState.withLock { $0.metalLayer = weakLayer }
     }
 
-    public func rendererDiagnostics() -> (vsyncSkips: Int, renderSkips: Int, pathLabel: String) {
-        presentStateLock.withLock { ($0.vsyncSkips, $0.renderSkips, $0.pathLabel) }
+    public func rendererDiagnostics() -> (vsyncSkips: Int, renderSkips: Int, pathLabel: String, metalFXActive: Bool) {
+        presentStateLock.withLock { ($0.vsyncSkips, $0.renderSkips, $0.pathLabel, $0.metalFXActive) }
     }
 
     /// Resets the VSync Trim and Render Skips counters (called when a capture session starts).

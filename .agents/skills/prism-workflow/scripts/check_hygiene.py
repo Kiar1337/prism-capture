@@ -5,14 +5,15 @@ Checks tracked/staged repository files and built `.app` bundles for:
   - Machine-specific paths (/Users/..., /home/..., C:\\Users\\...)
   - Local username / $HOME / workspace folder strings
   - Email addresses, private keys, API tokens, and hardcoded signing identities
-  - PNG metadata chunks (eXIf, tEXt, iTXt, zTXt, tIME) and JPEG EXIF/XMP/COM segments
+  - PNG metadata chunks (eXIf, tEXt, iTXt, zTXt, tIME), JPEG EXIF/XMP/COM segments, and JPEG XL ISOBMFF metadata boxes (Exif, xml , jumb, brob)
   - SVG <metadata> blocks and local URIs
   - Swift PrismLog calls that mark file paths/device names/errors as `privacy: .public`
   - .DS_Store files, Mach-O debug-map path symbols, and Finder/capture xattrs
 
 Also provides `--scrub-assets <path...>` to safely strip EXIF/XMP/text chunks from
-PNG images (preserving ICC color profiles and Retina pHYs DPI) and remove Finder,
-quarantine, and screen-capture extended attributes.
+PNG images (preserving ICC color profiles and Retina pHYs DPI), strip EXIF/XMP/JUMBF
+boxes from JPEG XL ISOBMFF containers, and remove Finder, quarantine, and
+screen-capture extended attributes.
 """
 
 from __future__ import annotations
@@ -31,6 +32,8 @@ import sys
 ROOT = pathlib.Path(__file__).resolve().parents[4]
 
 FORBIDDEN_PNG_CHUNKS = {b"eXIf", b"tEXt", b"iTXt", b"zTXt", b"tIME"}
+JXL_CONTAINER_SIG = b"\x00\x00\x00\x0cJXL \r\n\x87\n"
+FORBIDDEN_JXL_BOXES = {b"Exif", b"xml ", b"jumb"}
 FORBIDDEN_XATTR_PREFIXES = (
     "com.apple.quarantine",
     "com.apple.FinderInfo",
@@ -183,6 +186,74 @@ def inspect_jpeg_segments(data: bytes) -> list[str]:
             issues.append(f"COM ({seg_len}B)")
         pos += seg_len
     return issues
+
+
+def _iter_isobmff_boxes(data: bytes):
+    """Yield (start, end, hdr_len, box_type) for top-level ISOBMFF boxes."""
+    pos = 0
+    total = len(data)
+    while pos + 8 <= total:
+        size, btype = struct.unpack(">I4s", data[pos:pos + 8])
+        hdr = 8
+        if size == 1:
+            if pos + 16 > total:
+                break
+            size = struct.unpack(">Q", data[pos + 8:pos + 16])[0]
+            hdr = 16
+        elif size == 0:
+            size = total - pos
+        if size < hdr or pos + size > total:
+            break
+        yield pos, pos + size, hdr, btype
+        pos += size
+
+
+def _jxl_forbidden_box_label(data: bytes, start: int, end: int, hdr: int, btype: bytes) -> str | None:
+    size = end - start
+    if btype in FORBIDDEN_JXL_BOXES:
+        return f"{btype.decode('ascii')} ({size}B)"
+    if btype == b"brob" and size >= hdr + 4:
+        inner = data[start + hdr:start + hdr + 4]
+        if inner in FORBIDDEN_JXL_BOXES:
+            return f"brob/{inner.decode('ascii')} ({size}B)"
+    return None
+
+
+def inspect_jxl_boxes(data: bytes) -> list[str]:
+    """Check JPEG XL ISOBMFF container bytes for EXIF, XMP (`xml `), JUMBF, or `brob`-wrapped metadata boxes."""
+    if not data.startswith(JXL_CONTAINER_SIG):
+        return []
+    issues: list[str] = []
+    for start, end, hdr, btype in _iter_isobmff_boxes(data):
+        label = _jxl_forbidden_box_label(data, start, end, hdr, btype)
+        if label is not None:
+            issues.append(label)
+    return issues
+
+
+def scrub_jxl_file(path: pathlib.Path) -> tuple[bool, list[str]]:
+    """Strip forbidden EXIF/XMP/JUMBF (including brob-wrapped) boxes from a JPEG XL container in-place."""
+    data = path.read_bytes()
+    if not data.startswith(JXL_CONTAINER_SIG):
+        return False, []
+    out = bytearray()
+    removed: list[str] = []
+    last_end = 0
+    for start, end, hdr, btype in _iter_isobmff_boxes(data):
+        if start > last_end:
+            out.extend(data[last_end:start])
+        label = _jxl_forbidden_box_label(data, start, end, hdr, btype)
+        if label is not None:
+            removed.append(label)
+        else:
+            out.extend(data[start:end])
+        last_end = end
+    if last_end < len(data):
+        out.extend(data[last_end:])
+    if removed:
+        path.write_bytes(bytes(out))
+        return True, removed
+    return False, []
 
 
 _DARWIN_LIBC = None
@@ -373,6 +444,13 @@ def scan_repo(root: pathlib.Path, staged_only: bool) -> list[str]:
             bad_segs = inspect_jpeg_segments(data)
             if bad_segs:
                 errors.append(f"{rel}: JPEG metadata segments present ({', '.join(bad_segs)})")
+        elif suffix == ".jxl":
+            bad_boxes = inspect_jxl_boxes(data)
+            if bad_boxes:
+                errors.append(
+                    f"{rel}: JPEG XL metadata boxes present ({', '.join(bad_boxes)}). "
+                    f"Run: python3 {SELF_REL} --scrub-assets {rel}"
+                )
         elif suffix == ".svg":
             txt = data.decode("utf-8", errors="ignore")
             if "<metadata" in txt.lower():
@@ -441,6 +519,10 @@ def scan_bundle(root: pathlib.Path, bundle_path: pathlib.Path) -> list[str]:
                 bad_segs = inspect_jpeg_segments(data)
                 if bad_segs:
                     errors.append(f"{label}: JPEG metadata segments present ({', '.join(bad_segs)})")
+            elif suffix == ".jxl":
+                bad_boxes = inspect_jxl_boxes(data)
+                if bad_boxes:
+                    errors.append(f"{label}: JPEG XL metadata boxes present ({', '.join(bad_boxes)})")
 
     # Verify Mach-O binary contains no residual N_OSO / local-path debug symbols
     main_bin = bundle_path / "Contents/MacOS/Prism"
@@ -459,15 +541,22 @@ def scan_bundle(root: pathlib.Path, bundle_path: pathlib.Path) -> list[str]:
 
 def scrub_assets(targets: list[pathlib.Path]) -> int:
     scrubbed_pngs = 0
+    scrubbed_jxls = 0
     scrubbed_xattrs = 0
 
     def process_file(p: pathlib.Path) -> None:
-        nonlocal scrubbed_pngs, scrubbed_xattrs
-        if p.suffix.lower() == ".png":
+        nonlocal scrubbed_pngs, scrubbed_jxls, scrubbed_xattrs
+        suffix = p.suffix.lower()
+        if suffix == ".png":
             changed, chunks = scrub_png_file(p)
             if changed:
                 scrubbed_pngs += 1
                 print(f"Stripped PNG chunks {chunks} from {p}")
+        elif suffix == ".jxl":
+            changed, boxes = scrub_jxl_file(p)
+            if changed:
+                scrubbed_jxls += 1
+                print(f"Stripped JPEG XL boxes {boxes} from {p}")
         removed = clear_sensitive_xattrs(p)
         if removed:
             scrubbed_xattrs += len(removed)
@@ -496,7 +585,10 @@ def scrub_assets(targets: list[pathlib.Path]) -> int:
         else:
             process_file(target)
 
-    print(f"Scrub complete: {scrubbed_pngs} PNG(s) cleaned, {scrubbed_xattrs} sensitive xattr(s) removed.")
+    print(
+        f"Scrub complete: {scrubbed_pngs} PNG(s) cleaned, "
+        f"{scrubbed_jxls} JXL(s) cleaned, {scrubbed_xattrs} sensitive xattr(s) removed."
+    )
     return 0
 
 
@@ -505,7 +597,7 @@ def main() -> int:
     parser.add_argument("--staged", action="store_true", help="Scan only git-staged files (for pre-commit hooks)")
     parser.add_argument("--bundle", type=pathlib.Path, help="Scan a built .app bundle (in addition to or without repo)")
     parser.add_argument("--bundle-only", action="store_true", help="Only scan --bundle, skip repo scan")
-    parser.add_argument("--scrub-assets", nargs="+", type=pathlib.Path, help="Strip PNG metadata & sensitive xattrs from paths")
+    parser.add_argument("--scrub-assets", nargs="+", type=pathlib.Path, help="Strip PNG/JXL metadata & sensitive xattrs from paths")
     args = parser.parse_args()
 
     if args.scrub_assets:

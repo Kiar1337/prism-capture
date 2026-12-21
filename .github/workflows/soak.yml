@@ -15,6 +15,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
   soak:
     name: Repeat Test Suite (Xcode 27)
@@ -24,22 +28,60 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v5
 
+      - name: Record toolchain key
+        id: toolchain
+        run: |
+          xcodebuild -version
+          swift --version
+          key="$(xcodebuild -version | tr '\n ' '--')"
+          echo "key=$key" >> "$GITHUB_OUTPUT"
+
+      - name: Cache SwiftPM debug build
+        uses: actions/cache@v4
+        with:
+          path: .build
+          key: ${{ runner.os }}-debug-${{ steps.toolchain.outputs.key }}-${{ hashFiles('Package.swift', 'Sources/**', 'Tests/**') }}
+          restore-keys: |
+            ${{ runner.os }}-debug-${{ steps.toolchain.outputs.key }}-${{ hashFiles('Package.swift') }}-
+            ${{ runner.os }}-debug-${{ steps.toolchain.outputs.key }}-
+
       - name: Build test target
         run: swift build --build-tests
 
-      - name: Run repeated test iterations
+      - name: Run repeated soak iterations
         env:
           SOAK_RUNS: ${{ inputs.runs || '20' }}
+          PRISM_SOAK: "1"
         run: |
           pass=0
           fail=0
+          summary_file="soak-summary.md"
+          {
+            echo "### Soak Summary (\`PRISM_SOAK=1\`)"
+            echo "| Run | Status | Duration |"
+            echo "| :---: | :---: | ---: |"
+          } > "$summary_file"
+
           for i in $(seq 1 "$SOAK_RUNS"); do
             echo "=== Soak run $i / $SOAK_RUNS ==="
-            if swift test --skip-build; then
+            iter_log="soak-run-${i}.log"
+            iter_start=$SECONDS
+            if swift test --skip-build >"$iter_log" 2>&1; then
+              elapsed=$((SECONDS - iter_start))
               pass=$((pass + 1))
+              echo "PASS (${elapsed}s)"
+              echo "| $i | PASS | ${elapsed}s |" >> "$summary_file"
             else
+              elapsed=$((SECONDS - iter_start))
               fail=$((fail + 1))
+              echo "FAIL (${elapsed}s) — failing lines:"
+              grep -E "✘|Expectation failed|error:" "$iter_log" || tail -n 30 "$iter_log"
+              echo "| $i | FAIL | ${elapsed}s |" >> "$summary_file"
             fi
           done
+
+          echo "" >> "$summary_file"
+          echo "**Result:** $pass / $SOAK_RUNS passed, $fail failed." >> "$summary_file"
+          cat "$summary_file" >> "$GITHUB_STEP_SUMMARY"
           echo "Soak summary: $pass/$SOAK_RUNS passed, $fail failed"
           [ "$fail" -eq 0 ]

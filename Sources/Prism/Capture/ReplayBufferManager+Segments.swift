@@ -96,6 +96,7 @@ extension ReplayBufferManager {
         pts: CMTime,
         duration: CMTime,
         renderer: MetalRenderer,
+        ingressGeneration: UInt64,
         state: WriterState
     ) -> Bool {
         dispatchPrecondition(condition: .onQueue(writerQueue))
@@ -116,7 +117,7 @@ extension ReplayBufferManager {
             }
             return false
         }
-        guard startSessionIfNeededLocked(seg, at: pts, state: state) else { return false }
+        guard ensureWriterStartedLocked(seg, state: state) else { return false }
 
         let latestPTS = seg.lastSubmittedPTS.isValid ? seg.lastSubmittedPTS : seg.lastVideoPTS
         if latestPTS.isValid, pts <= latestPTS {
@@ -135,7 +136,8 @@ extension ReplayBufferManager {
         let submitted = renderer.encodeOffscreenPixelBuffer(
             source: source,
             destination: dstPixelBuffer,
-            presentationTime: pts
+            presentationTime: pts,
+            outputKind: .replay
         ) { [weak self] success in
             guard let self else { return }
             self.writerState.async { [weak self] state in
@@ -143,7 +145,9 @@ extension ReplayBufferManager {
                 let targetSegment = boxedSegment.value
                 defer {
                     self.fastState.withLock { fast in
-                        fast.pendingVideoFrames = max(0, fast.pendingVideoFrames - 1)
+                        if fast.ingressGeneration == ingressGeneration {
+                            fast.pendingVideoFrames = max(0, fast.pendingVideoFrames - 1)
+                        }
                     }
                     targetSegment.inFlightGPUFrames = max(0, targetSegment.inFlightGPUFrames - 1)
                     if targetSegment.inFlightGPUFrames == 0,
@@ -198,6 +202,12 @@ extension ReplayBufferManager {
             }
         }
         if submitted {
+            if !seg.startPTS.isValid {
+                seg.writer.startSession(atSourceTime: pts)
+                seg.startPTS = pts
+                seg.lastVideoPTS = .invalid
+                seg.lastSubmittedPTS = .invalid
+            }
             seg.inFlightGPUFrames += 1
             seg.lastSubmittedPTS = pts
             if duration.isValid, duration.isNumeric, duration > .zero {
@@ -210,17 +220,10 @@ extension ReplayBufferManager {
         return submitted
     }
 
-    /// Starts the active segment's session on its first frame. A segment opened on this queue is
-    /// started here; a prepared spare is already writing. Returns false if the frame must be dropped.
-    private func startSessionIfNeededLocked(_ seg: ActiveSegment, at pts: CMTime, state: WriterState) -> Bool {
+    /// Ensures the segment's underlying `AVAssetWriter` is in `.writing` state (populating pools)
+    /// without opening the media session until a frame is actually ready to submit.
+    private func ensureWriterStartedLocked(_ seg: ActiveSegment, state: WriterState) -> Bool {
         dispatchPrecondition(condition: .onQueue(writerQueue))
-        if seg.startPTS.isValid {
-            guard seg.writer.status == .writing else {
-                cancelSegmentLocked(seg, state: state)
-                return false
-            }
-            return true
-        }
         if seg.writer.status == .unknown {
             do {
                 try AssetWriterBridge.start(seg.writer, errorDomain: "Prism.ReplayBuffer")
@@ -234,6 +237,17 @@ extension ReplayBufferManager {
             cancelSegmentLocked(seg, state: state)
             recordSegmentFailureLocked(state: state)
             return false
+        }
+        return true
+    }
+
+    /// Starts the active segment's session on its first frame. A segment opened on this queue is
+    /// started here; a prepared spare is already writing. Returns false if the frame must be dropped.
+    private func startSessionIfNeededLocked(_ seg: ActiveSegment, at pts: CMTime, state: WriterState) -> Bool {
+        dispatchPrecondition(condition: .onQueue(writerQueue))
+        guard ensureWriterStartedLocked(seg, state: state) else { return false }
+        if seg.startPTS.isValid {
+            return true
         }
         seg.writer.startSession(atSourceTime: pts)
         seg.startPTS = pts
@@ -331,7 +345,11 @@ extension ReplayBufferManager {
         dispatchPrecondition(condition: .onQueue(writerQueue))
         guard let sessionDir = state.sessionDir else { return nil }
         if !state.includeEffects && state.sourceFormat == nil { return nil }
-        try? FileManager.default.createDirectory(at: sessionDir, withIntermediateDirectories: true)
+        try? FileManager.default.createDirectory(
+            at: sessionDir,
+            withIntermediateDirectories: true,
+            attributes: [.posixPermissions: 0o700]
+        )
         state.segmentIndex += 1
         let url = sessionDir.appendingPathComponent(String(format: "seg-%05d.mp4", state.segmentIndex))
         try? FileManager.default.removeItem(at: url)
@@ -367,7 +385,8 @@ extension ReplayBufferManager {
                 : RecordingManager.videoColorProperties(
                     for: state.colorSpaceMode,
                     hdrSignalDetected: state.hdrSignalDetected,
-                    detectedHDRMode: state.detectedHDRMode
+                    detectedHDRMode: state.detectedHDRMode,
+                    displayP3SignalDetected: state.displayP3SignalDetected
                 )
         } else if let colorProperties = state.sourceFormat?.colorProperties {
             videoSettings[AVVideoColorPropertiesKey] = colorProperties

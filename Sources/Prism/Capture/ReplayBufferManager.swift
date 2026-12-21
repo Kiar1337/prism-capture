@@ -63,6 +63,7 @@ public final class ReplayBufferManager: Sendable {
         var isArmed = false
         var isSavePending = false
         var pendingVideoFrames = 0
+        var ingressGeneration: UInt64 = 0
         var includeAudio = true
         var includeEffects = false
         var drops = DropCounts()
@@ -169,6 +170,7 @@ public final class ReplayBufferManager: Sendable {
         var colorSpaceMode: ColorSpaceMode = .auto
         var hdrSignalDetected: Bool = false
         var detectedHDRMode: ColorSpaceMode?
+        var displayP3SignalDetected: Bool = false
         var isSavingReplay = false
         var consecutiveSegmentFailures = 0
         var hasSweptStaleDirectories = false
@@ -315,7 +317,8 @@ public final class ReplayBufferManager: Sendable {
         durationSeconds: Int,
         config: RecordingConfig,
         hdrSignalDetected: Bool = false,
-        detectedHDRMode: ColorSpaceMode? = nil
+        detectedHDRMode: ColorSpaceMode? = nil,
+        displayP3SignalDetected: Bool = false
     ) {
         let clampedDuration = Self.supportedDurations.contains(durationSeconds) ? durationSeconds : 30
         let selectedCodec: RecordingCodec = (config.codec == .proRes422) ? .hevc : config.codec
@@ -328,6 +331,7 @@ public final class ReplayBufferManager: Sendable {
         fastState.withLock { state in
             state.isArmed = true
             state.isSavePending = false
+            state.ingressGeneration &+= 1
             state.pendingVideoFrames = 0
             state.includeAudio = includeAudio
             state.includeEffects = useProcessed
@@ -346,7 +350,11 @@ public final class ReplayBufferManager: Sendable {
                 .appendingPathComponent("PrismReplay", isDirectory: true)
                 .appendingPathComponent(UUID().uuidString, isDirectory: true)
             do {
-                try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+                try FileManager.default.createDirectory(
+                    at: dir,
+                    withIntermediateDirectories: true,
+                    attributes: [.posixPermissions: 0o700]
+                )
                 let pidURL = dir.appendingPathComponent("owner.pid")
                 try? "\(ProcessInfo.processInfo.processIdentifier)".write(to: pidURL, atomically: true, encoding: .utf8)
             } catch {
@@ -367,6 +375,7 @@ public final class ReplayBufferManager: Sendable {
             state.colorSpaceMode = config.colorSpaceMode
             state.hdrSignalDetected = hdrSignalDetected
             state.detectedHDRMode = detectedHDRMode
+            state.displayP3SignalDetected = displayP3SignalDetected
             state.targetDurationSeconds = clampedDuration
             state.bitrateMbps = selectedBitrate
             state.codec = selectedCodec
@@ -395,6 +404,7 @@ public final class ReplayBufferManager: Sendable {
         fastState.withLock { state in
             state.isArmed = false
             state.isSavePending = false
+            state.ingressGeneration &+= 1
             state.pendingVideoFrames = 0
         }
         writerState.async { [weak self] state in
@@ -408,26 +418,28 @@ public final class ReplayBufferManager: Sendable {
 
     /// Non-blocking video frame ingress from `videoQueue` (bounded backlog; drops excess frames).
     public func appendVideoSampleBuffer(_ sampleBuffer: CMSampleBuffer) {
-        let admitted = fastState.withLock { state -> Bool in
-            guard state.isArmed else { return false }
+        let admittedGen = fastState.withLock { state -> UInt64? in
+            guard state.isArmed else { return nil }
             guard state.pendingVideoFrames < Self.maxPendingVideoFrames else {
                 state.drops.backlogCap += 1
-                return false
+                return nil
             }
             state.pendingVideoFrames += 1
-            return true
+            return state.ingressGeneration
         }
-        guard admitted else { return }
+        guard let admittedGen else { return }
 
         let boxedSample = UncheckedSendableBox(sampleBuffer)
         writerState.async { [weak self] state in
             guard let self else { return }
             defer {
                 self.fastState.withLock { state in
-                    state.pendingVideoFrames = max(0, state.pendingVideoFrames - 1)
+                    if state.ingressGeneration == admittedGen {
+                        state.pendingVideoFrames = max(0, state.pendingVideoFrames - 1)
+                    }
                 }
             }
-            guard self.fastState.withLock({ $0.isArmed }) else { return }
+            guard self.fastState.withLock({ $0.isArmed && $0.ingressGeneration == admittedGen }) else { return }
             self.handleVideoSampleLocked(boxedSample.value, state: state)
         }
     }
@@ -444,16 +456,16 @@ public final class ReplayBufferManager: Sendable {
         let duration = CMSampleBufferGetDuration(sampleBuffer)
         guard pts.isValid, pts.isNumeric else { return }
 
-        let admitted = fastState.withLock { state -> Bool in
-            guard state.isArmed, state.includeEffects else { return false }
+        let admittedGen = fastState.withLock { state -> UInt64? in
+            guard state.isArmed, state.includeEffects else { return nil }
             guard state.pendingVideoFrames < Self.maxPendingProcessedFrames else {
                 state.drops.backlogCap += 1
-                return false
+                return nil
             }
             state.pendingVideoFrames += 1
-            return true
+            return state.ingressGeneration
         }
-        guard admitted else { return }
+        guard let admittedGen else { return }
 
         let boxedSource = UncheckedSendableBox(srcPixelBuffer)
         writerState.async { [weak self] state in
@@ -462,16 +474,19 @@ public final class ReplayBufferManager: Sendable {
             defer {
                 if !handedToGPU {
                     self.fastState.withLock { state in
-                        state.pendingVideoFrames = max(0, state.pendingVideoFrames - 1)
+                        if state.ingressGeneration == admittedGen {
+                            state.pendingVideoFrames = max(0, state.pendingVideoFrames - 1)
+                        }
                     }
                 }
             }
-            guard self.fastState.withLock({ $0.isArmed && $0.includeEffects }) else { return }
+            guard self.fastState.withLock({ $0.isArmed && $0.includeEffects && $0.ingressGeneration == admittedGen }) else { return }
             handedToGPU = self.handleProcessedVideoSampleLocked(
                 source: boxedSource.value,
                 pts: pts,
                 duration: duration,
                 renderer: renderer,
+                ingressGeneration: admittedGen,
                 state: state
             )
         }

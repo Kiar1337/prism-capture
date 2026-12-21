@@ -21,6 +21,7 @@ public struct LatencySnapshot: Sendable, Equatable {
     public var activeResolution: String = "—"
     public var activePixelFormat: String = "—"
     public var renderPathLabel: String = "—"
+    public var isMetalFXActive: Bool = false
 
     /// Percentage of captured frames trimmed by the VSync anti-buildup guard.
     public var vsyncSkipPercent: Double {
@@ -45,7 +46,8 @@ public struct LatencySnapshot: Sendable, Equatable {
         totalFrames: Int = 0,
         activeResolution: String = "—",
         activePixelFormat: String = "—",
-        renderPathLabel: String = "—"
+        renderPathLabel: String = "—",
+        isMetalFXActive: Bool = false
     ) {
         self.fps = fps
         self.targetFPS = targetFPS
@@ -64,6 +66,7 @@ public struct LatencySnapshot: Sendable, Equatable {
         self.activeResolution = activeResolution
         self.activePixelFormat = activePixelFormat
         self.renderPathLabel = renderPathLabel
+        self.isMetalFXActive = isMetalFXActive
     }
 }
 
@@ -93,6 +96,7 @@ public final class LatencyTracker: Sendable {
         var resolution: String = "—"
         var pixelFormat: String = "—"
         var renderPathLabel: String = "—"
+        var isMetalFXActive: Bool = false
     }
 
     private let lock = OSAllocatedUnfairLock(initialState: State())
@@ -212,11 +216,12 @@ public final class LatencyTracker: Sendable {
         }
     }
 
-    public func updateRendererDiagnostics(vsyncSkips: Int, renderSkips: Int, pathLabel: String) {
+    public func updateRendererDiagnostics(vsyncSkips: Int, renderSkips: Int, pathLabel: String, metalFXActive: Bool = false) {
         lock.withLock { state in
             state.vsyncSkippedFrames = vsyncSkips
             state.renderSkippedFrames = renderSkips
             state.renderPathLabel = pathLabel
+            state.isMetalFXActive = metalFXActive
         }
     }
 
@@ -255,7 +260,8 @@ public final class LatencyTracker: Sendable {
                 totalFrames: state.totalFrames,
                 activeResolution: state.resolution,
                 activePixelFormat: state.pixelFormat,
-                renderPathLabel: state.renderPathLabel
+                renderPathLabel: state.renderPathLabel,
+                isMetalFXActive: state.isMetalFXActive
             )
         }
     }

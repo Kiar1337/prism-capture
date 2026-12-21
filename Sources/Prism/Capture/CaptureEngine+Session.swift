@@ -13,6 +13,14 @@ extension CaptureEngine {
 
     func stopSession(preserveActiveReplayExport: Bool) {
         sessionGeneration &+= 1
+        #if PRISM_DEMO
+        demoFrameTask?.cancel()
+        demoFrameTask = nil
+        demoVideoPlayer?.stop()
+        demoVideoPlayer = nil
+        lastDemoPixelBuffer = nil
+        demoVideoFadeOpacity = 1.0
+        #endif
         cancelPendingHDRSplitRestart = true
         if isRecording {
             stopRecording()
@@ -27,7 +35,7 @@ extension CaptureEngine {
         latencyTracker.reset()
         renderer?.resetVSyncSkipCount()
         renderer?.resetColorDetection()
-        audioEngine.stop()
+        audioEngine.stopAsync()
         isHDRSignalDetected = false
         isDisplayP3SignalDetected = false
         bottleneckStatusMessage = nil
@@ -89,6 +97,12 @@ extension CaptureEngine {
         formatIndex: Int?,
         audioDeviceID: String?
     ) {
+        #if PRISM_DEMO
+        if DemoModeConfig.active != nil {
+            startDemoPlaybackForCurrentSelection()
+            return
+        }
+        #endif
         guard let videoDevice = rawVideoDevices[videoDeviceID], videoDevice.isConnected else {
             if rawVideoDevices[videoDeviceID] != nil {
                 postNotice("Capture setup failed: Video device was disconnected.", source: .capture, severity: .error)
@@ -102,6 +116,9 @@ extension CaptureEngine {
         clearNotices(for: .capture)
         latencyTracker.reset()
         renderer?.resetVSyncSkipCount()
+        renderer?.resetColorDetection()
+        isHDRSignalDetected = false
+        isDisplayP3SignalDetected = false
         videoDelegate.armStartupBlankFilter()
 
         updateCaptureActivity(isCapturing: true)

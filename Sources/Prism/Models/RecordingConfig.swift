@@ -103,7 +103,19 @@ public struct RecordingConfig: Equatable, Codable, Sendable {
     public var includeEffectsInScreenshots: Bool = true
     public var includeEffectsInRecordings: Bool = true
     public var autoSplitRecordingOnHDRSwitch: Bool = false
-    public var customDirectory: URL?
+    public var customDirectory: URL? {
+        didSet {
+            let validated = Self.validatedDirectory(customDirectory)
+            if customDirectory != validated {
+                customDirectory = validated
+            }
+        }
+    }
+
+    private static func validatedDirectory(_ url: URL?) -> URL? {
+        guard let url, url.isFileURL else { return nil }
+        return url
+    }
 
     public init(
         codec: RecordingCodec = .h264,
@@ -126,7 +138,7 @@ public struct RecordingConfig: Equatable, Codable, Sendable {
         self.includeEffectsInScreenshots = includeEffectsInScreenshots
         self.includeEffectsInRecordings = includeEffectsInRecordings
         self.autoSplitRecordingOnHDRSwitch = autoSplitRecordingOnHDRSwitch
-        self.customDirectory = customDirectory
+        self.customDirectory = Self.validatedDirectory(customDirectory)
     }
 
     public init(from decoder: Decoder) throws {
@@ -141,7 +153,7 @@ public struct RecordingConfig: Equatable, Codable, Sendable {
         includeEffectsInScreenshots = (try? container.decodeIfPresent(Bool.self, forKey: .includeEffectsInScreenshots)) ?? true
         includeEffectsInRecordings = (try? container.decodeIfPresent(Bool.self, forKey: .includeEffectsInRecordings)) ?? true
         autoSplitRecordingOnHDRSwitch = (try? container.decodeIfPresent(Bool.self, forKey: .autoSplitRecordingOnHDRSwitch)) ?? false
-        customDirectory = (try? container.decodeIfPresent(URL.self, forKey: .customDirectory))
+        customDirectory = Self.validatedDirectory(try? container.decodeIfPresent(URL.self, forKey: .customDirectory))
     }
 
     public static func clampBitrateMbps(_ value: Int) -> Int {
@@ -157,6 +169,6 @@ public struct RecordingConfig: Equatable, Codable, Sendable {
     }
 
     public var effectiveDirectory: URL {
-        customDirectory ?? RecordingManager.defaultCaptureDirectory
+        Self.validatedDirectory(customDirectory) ?? RecordingManager.defaultCaptureDirectory
     }
 }

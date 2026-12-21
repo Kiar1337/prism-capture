@@ -1,0 +1,78 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 700 288" width="700" height="288" role="img" aria-label="Preset workflow and automatic USB port matching">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#0d1117"/>
+      <stop offset="100%" stop-color="#131926"/>
+    </linearGradient>
+    <marker id="arr" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#38bdf8"/>
+    </marker>
+    <marker id="arrGreen" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#4ade80"/>
+    </marker>
+    <style>
+      text { font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", Helvetica, Arial, sans-serif; }
+      .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+      .title { font-size: 13px; font-weight: 700; fill: #f8fafc; }
+      .step { font-size: 10px; font-weight: 700; fill: #38bdf8; }
+      .lbl { font-size: 11px; font-weight: 600; fill: #f8fafc; }
+      .sub { font-size: 10px; fill: #94a3b8; }
+    </style>
+  </defs>
+
+  <rect width="700" height="288" rx="12" fill="url(#bg)" stroke="#263042" stroke-width="1.5"/>
+
+  <text x="20" y="28" class="title">Preset Workflow &amp; Automatic USB Port Matching</text>
+  <text x="680" y="28" text-anchor="end" class="sub">Saved atomically in profiles.json</text>
+
+  <!-- Row 1: 3-step workflow -->
+  <rect x="20" y="48" width="196" height="98" rx="9" fill="#161e2e" stroke="#2c3950" stroke-width="1.2"/>
+  <text x="34" y="68" class="step">STEP 1 · CONFIGURE</text>
+  <text x="34" y="88" class="lbl">Dial in your setup live</text>
+  <text x="34" y="106" class="sub">• Format &amp; HDR mode</text>
+  <text x="34" y="120" class="sub">• Audio routing, gain &amp; delay</text>
+  <text x="34" y="134" class="sub">• Filters, LUTs &amp; .metal shader</text>
+
+  <line x1="220" y1="97" x2="246" y2="97" stroke="#38bdf8" stroke-width="1.6" marker-end="url(#arr)"/>
+
+  <rect x="252" y="48" width="196" height="98" rx="9" fill="#161e2e" stroke="#38bdf8" stroke-opacity="0.55" stroke-width="1.2"/>
+  <text x="266" y="68" class="step">STEP 2 · SAVE</text>
+  <text x="266" y="88" font-size="10.5" font-weight="600" fill="#f8fafc">Display → Save Configuration…</text>
+  <rect x="266" y="99" width="168" height="22" rx="5" fill="#0d1421" stroke="#334155"/>
+  <text x="276" y="114" class="mono" font-size="10" fill="#e2e8f0">Retro 480i CRT</text>
+  <text x="266" y="136" class="sub">Press Return or click Save</text>
+
+  <line x1="452" y1="97" x2="478" y2="97" stroke="#38bdf8" stroke-width="1.6" marker-end="url(#arr)"/>
+
+  <rect x="484" y="48" width="196" height="98" rx="9" fill="#161e2e" stroke="#4ade80" stroke-opacity="0.55" stroke-width="1.2"/>
+  <text x="498" y="68" font-size="10" font-weight="700" fill="#4ade80">STEP 3 · LAUNCH</text>
+  <text x="498" y="88" class="lbl">Home → Presets tab</text>
+  <rect x="498" y="99" width="52" height="19" rx="9.5" fill="#1e293b" stroke="#475569"/>
+  <text x="524" y="112" text-anchor="middle" font-size="9.5" fill="#cbd5e1">All</text>
+  <rect x="556" y="99" width="60" height="19" rx="9.5" fill="#123022" stroke="#4ade80"/>
+  <text x="586" y="112" text-anchor="middle" font-size="9.5" font-weight="600" fill="#4ade80">Ready</text>
+  <text x="498" y="136" class="sub">Search, launch, rename or delete</text>
+
+  <!-- Row 2: Automatic USB Port Matching (taller card for clean padding) -->
+  <rect x="20" y="164" width="660" height="106" rx="10" fill="#141c2b" stroke="#2c3950" stroke-width="1.2"/>
+  <text x="36" y="185" font-size="10.5" font-weight="700" fill="#c084fc">AUTOMATIC USB PORT REMATCHING</text>
+  <text x="664" y="185" text-anchor="end" class="sub">Works even if you move the card to another port</text>
+
+  <!-- Port A -->
+  <rect x="36" y="204" width="150" height="46" rx="7" fill="#1b2436" stroke="#475569"/>
+  <text x="111" y="223" text-anchor="middle" class="lbl" fill="#cbd5e1">USB-C Port A</text>
+  <text x="111" y="239" text-anchor="middle" class="sub">Saved card unplugged</text>
+
+  <!-- Matcher box -->
+  <line x1="190" y1="227" x2="226" y2="227" stroke="#4ade80" stroke-width="1.6" stroke-dasharray="4 3" marker-end="url(#arrGreen)"/>
+  <rect x="232" y="197" width="236" height="60" rx="8" fill="#11241c" stroke="#4ade80" stroke-opacity="0.6"/>
+  <text x="350" y="216" text-anchor="middle" font-size="10.5" font-weight="700" fill="#4ade80">Matched Automatically By</text>
+  <text x="350" y="233" text-anchor="middle" class="sub" fill="#cbd5e1">Device Name  ·  USB VID / PID  ·  USB Branch</text>
+  <text x="350" y="248" text-anchor="middle" font-size="9" fill="#94a3b8">Audio falls back to matched card input</text>
+  <line x1="472" y1="227" x2="508" y2="227" stroke="#4ade80" stroke-width="1.6" marker-end="url(#arrGreen)"/>
+
+  <!-- Port B -->
+  <rect x="514" y="204" width="150" height="46" rx="7" fill="#123022" stroke="#4ade80"/>
+  <text x="589" y="223" text-anchor="middle" class="lbl" fill="#86efac">USB-C Port B</text>
+  <text x="589" y="239" text-anchor="middle" class="sub" fill="#bbf7d0">Preset shows Ready</text>
+</svg>

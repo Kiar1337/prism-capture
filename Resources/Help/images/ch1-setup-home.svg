@@ -1,0 +1,102 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 700 328" width="700" height="328" role="img" aria-label="Home launcher layout, USB link speed badges, and 10-second reconnect">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#0d1117"/>
+      <stop offset="100%" stop-color="#131926"/>
+    </linearGradient>
+    <style>
+      text { font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", Helvetica, Arial, sans-serif; }
+      .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+      .title { font-size: 13px; font-weight: 700; fill: #f8fafc; }
+      .sec { font-size: 10px; font-weight: 700; letter-spacing: 0.05em; }
+      .lbl { font-size: 11px; font-weight: 600; fill: #f8fafc; }
+      .sub { font-size: 10px; fill: #94a3b8; }
+    </style>
+  </defs>
+
+  <rect width="700" height="328" rx="12" fill="url(#bg)" stroke="#263042" stroke-width="1.5"/>
+
+  <text x="20" y="28" class="title">Home Launcher &amp; USB Link Speed Check</text>
+  <text x="680" y="28" text-anchor="end" class="sub">Cameras stay off until you click preview or launch</text>
+
+  <!-- Left Panel: Two-Column Home Launcher -->
+  <rect x="20" y="44" width="424" height="220" rx="10" fill="#161e2e" stroke="#2c3950" stroke-width="1.2"/>
+  <text x="34" y="64" class="sec" fill="#38bdf8">SOURCES (AUTO-RANKED)</text>
+  <text x="430" y="64" text-anchor="end" class="sec" fill="#94a3b8">CLICK-TO-PREVIEW</text>
+
+  <!-- Source Row 1: Wired Capture Card (Selected) -->
+  <rect x="32" y="74" width="184" height="46" rx="7" fill="#1e2d44" stroke="#38bdf8" stroke-width="1.2"/>
+  <text x="42" y="92" class="lbl">1. USB Capture Card</text>
+  <rect x="42" y="98" width="116" height="16" rx="8" fill="#123022" stroke="#4ade80" stroke-opacity="0.7"/>
+  <text x="100" y="109" text-anchor="middle" class="mono" font-size="8.5" font-weight="600" fill="#4ade80">USB 3.0 · 5 Gbps</text>
+  <text x="206" y="109" text-anchor="end" font-size="9" fill="#38bdf8">Wired</text>
+
+  <!-- Source Row 2: Built-in Camera -->
+  <rect x="32" y="127" width="184" height="36" rx="7" fill="#131b29" stroke="#263042"/>
+  <text x="42" y="144" class="lbl" fill="#cbd5e1">2. Built-in Camera</text>
+  <text x="42" y="156" class="sub" font-size="9">Local macOS device</text>
+
+  <!-- Source Row 3: Virtual Camera -->
+  <rect x="32" y="170" width="184" height="36" rx="7" fill="#131b29" stroke="#263042"/>
+  <text x="42" y="187" class="lbl" fill="#cbd5e1">3. Virtual Camera</text>
+  <text x="42" y="199" class="sub" font-size="9">Software video feed</text>
+
+  <!-- Source Row 4: Continuity Camera -->
+  <rect x="32" y="213" width="184" height="36" rx="7" fill="#131b29" stroke="#263042"/>
+  <text x="42" y="230" class="lbl" fill="#94a3b8">4. Continuity iPhone</text>
+  <text x="42" y="242" class="sub" font-size="9">Ranked last (wireless)</text>
+
+  <!-- Right half of Home: Click-to-Preview Stage -->
+  <rect x="230" y="74" width="200" height="124" rx="8" fill="#0d1421" stroke="#334155" stroke-dasharray="4 3"/>
+  <!-- Eye button in corner -->
+  <rect x="396" y="82" width="26" height="20" rx="6" fill="#1e293b" stroke="#475569"/>
+  <circle cx="409" cy="92" r="4" fill="none" stroke="#cbd5e1" stroke-width="1.2"/>
+  <circle cx="409" cy="92" r="1.5" fill="#cbd5e1"/>
+
+  <text x="330" y="129" text-anchor="middle" font-size="11" font-weight="600" fill="#e2e8f0">Muted Preview Stage</text>
+  <text x="330" y="145" text-anchor="middle" font-size="9.5" fill="#94a3b8">Single-click: preview</text>
+  <text x="330" y="159" text-anchor="middle" font-size="9.5" fill="#94a3b8">Eye icon: stop preview</text>
+  <text x="330" y="173" text-anchor="middle" font-size="9.5" fill="#38bdf8">Double-click: launch</text>
+
+  <!-- Format pill + Prism Orange Launch button -->
+  <rect x="230" y="208" width="90" height="26" rx="13" fill="#1e293b" stroke="#475569"/>
+  <text x="275" y="224.5" text-anchor="middle" font-size="10" font-weight="600" fill="#e2e8f0">Format: Auto</text>
+
+  <rect x="328" y="208" width="102" height="26" rx="13" fill="#ea580c"/>
+  <text x="379" y="224.5" text-anchor="middle" font-size="10" font-weight="700" fill="#f8fafc">Launch Capture</text>
+  <text x="330" y="251" text-anchor="middle" font-size="9" fill="#94a3b8">Pauses automatically when window is hidden</text>
+
+  <!-- Right Panel: USB Badges & Watch-Outs -->
+  <rect x="460" y="44" width="220" height="220" rx="10" fill="#161e2e" stroke="#2c3950" stroke-width="1.2"/>
+  <text x="476" y="64" class="sec" fill="#fb923c">USB LINK BADGES</text>
+
+  <!-- Good badge card (widened pill for generous padding) -->
+  <rect x="474" y="76" width="192" height="72" rx="7" fill="#0f241c" stroke="#4ade80" stroke-opacity="0.45"/>
+  <rect x="484" y="86" width="168" height="18" rx="9" fill="#143d29" stroke="#4ade80"/>
+  <text x="568" y="98.5" text-anchor="middle" class="mono" font-size="9" font-weight="700" fill="#4ade80">USB 3.0–USB4 · 5–40 Gbps</text>
+  <text x="484" y="121" font-size="10" font-weight="600" fill="#e2e8f0">Full capture bandwidth</text>
+  <text x="484" y="136" font-size="9.5" fill="#94a3b8">Uncompressed 1080p60–4K60</text>
+
+  <!-- Warning badge card (widened pill for generous padding) -->
+  <rect x="474" y="158" width="192" height="92" rx="7" fill="#291c12" stroke="#fb923c" stroke-opacity="0.6"/>
+  <rect x="484" y="168" width="136" height="18" rx="9" fill="#3b2310" stroke="#fb923c"/>
+  <text x="552" y="180.5" text-anchor="middle" class="mono" font-size="9" font-weight="700" fill="#fb923c">USB 2.0 · 480 Mbps</text>
+  <text x="484" y="203" font-size="10" font-weight="600" fill="#fed7aa">Watch out: Cable or Hub</text>
+  <text x="484" y="217" font-size="9.5" fill="#cbd5e1">Swap charging-only cables</text>
+  <text x="484" y="230" font-size="9.5" fill="#cbd5e1">for a 5 Gbps+ data cable</text>
+  <text x="484" y="243" font-size="9" fill="#94a3b8">Plug directly into your Mac</text>
+
+  <!-- Bottom Strip: 10-second Auto-Reconnect Timeline -->
+  <rect x="20" y="278" width="660" height="36" rx="8" fill="#161e2e" stroke="#2c3950"/>
+  <text x="34" y="300" font-size="10.5" font-weight="700" fill="#38bdf8">Brief Wired Disconnect:</text>
+  <rect x="176" y="287" width="104" height="18" rx="9" fill="#2a1c1c" stroke="#f87171" stroke-opacity="0.6"/>
+  <text x="228" y="299" text-anchor="middle" font-size="9.5" fill="#fca5a5">Card unplugged</text>
+  <line x1="283" y1="296" x2="305" y2="296" stroke="#64748b" stroke-width="1.4"/>
+  <polygon points="305,292.5 312,296 305,299.5" fill="#64748b"/>
+  <rect x="315" y="287" width="136" height="18" rx="9" fill="#1e2d44" stroke="#38bdf8" stroke-opacity="0.7"/>
+  <text x="383" y="299" text-anchor="middle" font-size="9.5" fill="#bae6fd">10 s reconnect window</text>
+  <line x1="454" y1="296" x2="476" y2="296" stroke="#64748b" stroke-width="1.4"/>
+  <polygon points="476,292.5 483,296 476,299.5" fill="#64748b"/>
+  <rect x="486" y="287" width="180" height="18" rx="9" fill="#0f241c" stroke="#4ade80" stroke-opacity="0.6"/>
+  <text x="576" y="299" text-anchor="middle" font-size="9.5" fill="#86efac">Resumes with settings intact</text>
+</svg>

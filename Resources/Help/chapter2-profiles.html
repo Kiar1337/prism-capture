@@ -6,7 +6,7 @@
     <meta name="description" content="Save, search, rename, and launch per-device capture presets from the Home screen." />
     <meta name="robots" content="anchors" />
     <title>Chapter 2: Saved Configurations (Presets)</title>
-    <link rel="stylesheet" href="style.css?v=2" />
+    <link rel="stylesheet" href="style.css?v=3" />
 </head>
 <body>
     <a name="chapter-2"></a>
@@ -17,33 +17,42 @@
     </div>
 
     <h1>Chapter 2: Saved Configurations (Presets)</h1>
-    <p>Presets let you switch instantly between completely different capture setups &mdash; for example, a modern 4K HDR console feed and a 480i retro CRT setup &mdash; with one click from the Home screen.</p>
+    <p>Save complete capture setups &mdash; such as a 4K HDR console or a 480i retro feed &mdash; and launch them with one click from Home.</p>
 
-    <h2>Saving a Configuration</h2>
+    <figure class="visual-aid">
+        <img src="images/shot-home-presets.jxl" width="1400" height="787" alt="Prism Capture Home screen Presets tab listing saved configurations with search and All or Ready filters" />
+        <figcaption>The Presets tab lets you search saved configurations, filter Ready devices, and launch with one click.</figcaption>
+    </figure>
+
+    <h2>Saving a Preset</h2>
     <ol>
-        <li>Launch a capture feed and dial in your format, audio, display, color, and GPU filter settings.</li>
-        <li>Open <strong>Display</strong> in the floating control bar and click <strong>Save Configuration&hellip;</strong>.</li>
-        <li>Enter a descriptive name (such as <em>Console 1080p60</em> or <em>Retro 480i</em>) and press <kbd>Return</kbd> or click <strong>Save</strong>.</li>
+        <li>Dial in your format, audio, display, color, and effect settings during capture.</li>
+        <li>Open <strong>Display</strong> in the control bar and click <strong>Save Configuration&hellip;</strong>.</li>
+        <li>Enter a name (e.g. <em>Console 1080p60</em>) and click <strong>Save</strong>.</li>
     </ol>
 
-    <h2>Everything Included in a Preset</h2>
+    <h2>What Is Saved</h2>
     <ul>
-        <li><strong>Capture Source &amp; Format:</strong> Video device, resolution, frame rate, and pixel format.</li>
-        <li><strong>Audio Routing:</strong> Input device, output speaker/DAC device, mute state, monitoring gain, and Audio Sync Delay (ms).</li>
-        <li><strong>Display &amp; Color:</strong> Aspect ratio, Anamorphic mode, X/Y Overscan Trim, scaling mode, scaling filter, Sharpness, Composite Sharpness, color range, color space/HDR, deinterlacing mode, and VSync state.</li>
-        <li><strong>GPU Effects:</strong> All active filter toggles, per-filter sliders, Rotate/Flip orientation, and file references to custom <code>.cube</code> LUTs and <code>.metal</code> shaders.</li>
+        <li><strong>Capture:</strong> Video device, resolution, frame rate, and pixel format.</li>
+        <li><strong>Audio:</strong> Input/output devices, mute state, gain, and Audio Sync Delay.</li>
+        <li><strong>Display:</strong> Aspect ratio, Anamorphic mode, Overscan Trim, scaling mode/filter, sharpness, color range, color space/HDR, deinterlacing, and VSync.</li>
+        <li><strong>Effects:</strong> Active GPU filters, slider values, Rotate/Flip, and custom <code>.cube</code> LUT / <code>.metal</code> shader paths.</li>
     </ul>
 
     <h2>Managing &amp; Launching Presets</h2>
+    <figure class="visual-aid">
+        <img src="images/ch2-presets-flow.svg" width="700" height="288" alt="Three-step preset workflow and automatic USB port rematching diagram" />
+        <figcaption>Configure live, save under Display, and launch from Presets. Cards moved to another USB-C port rematch automatically.</figcaption>
+    </figure>
     <ul>
-        <li><strong>Search &amp; Filter:</strong> Open the <strong>Presets</strong> tab on the Home screen to search by name, device, format, or effect tags, and toggle between <em>All</em> presets and <em>Ready</em> (currently connected) presets.</li>
-        <li><strong>Actions:</strong> Click a ready preset to launch it immediately, or use its menu to rename or delete it.</li>
-        <li><strong>Automatic USB Port Matching:</strong> If you plug your capture card into a different USB-C port on your Mac, Prism matches it automatically by device name, USB vendor/product ID, and nearest USB port branch &mdash; even when multiple identical capture cards are connected.</li>
+        <li><strong>Search &amp; Filter:</strong> Open <strong>Presets</strong> on Home to search by name, device, format, or effect tags, and filter between <em>All</em> and <em>Ready</em>.</li>
+        <li><strong>Actions:</strong> Click a ready preset to launch it, or use its menu to rename or delete.</li>
+        <li><strong>USB Port Matching:</strong> Moving a card to another USB-C port automatically rematches it by name, vendor/product ID, and nearest USB branch.</li>
     </ul>
 
     <div class="callout">
         <div class="callout-title">Safe Storage</div>
-        <p>Presets are saved atomically to <code>~/Library/Application Support/Prism Capture/profiles.json</code>. Each setting decodes independently, and unreadable entries are preserved rather than discarded so upgrades never wipe your library.</p>
+        <p>Presets are stored atomically in <code>~/Library/Application Support/Prism Capture/profiles.json</code>. Unreadable entries are preserved so upgrades never wipe your library.</p>
     </div>
     <script src="sidebar.js"></script>
 </body>

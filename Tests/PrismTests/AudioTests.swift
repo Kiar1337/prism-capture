@@ -385,6 +385,7 @@ extension PrismTests {
                 #expect(ok)
             }
         }
+        #expect(stressRing.diagnostics.trylockMisses == 0)
     }
 }
 
@@ -417,7 +418,6 @@ struct AudioSimulationTests {
         let sampleRate = 48_000.0
         let writeFrames = 1024
         let readFrames = 512
-        let durationSeconds = 30.0 * 60.0
         let periodFrames = 2400
         let omega1 = 2.0 * Double.pi * 440.0 / sampleRate
         let omega2 = 2.0 * Double.pi * 2500.0 / sampleRate
@@ -429,7 +429,15 @@ struct AudioSimulationTests {
             toneTable[i * 2 + 1] = s
         }
 
-        for ppm in [-100.0, -300.0] {
+        // Run a fast representative window by default (~10 min at -100 ppm / ~5 min at -300 ppm)
+        // and the full 30-minute marathon for both rates under PRISM_SOAK=1.
+        let isSoak = ProcessInfo.processInfo.environment["PRISM_SOAK"] != nil
+        let scenarios: [(ppm: Double, durationSeconds: Double)] = [
+            (-100.0, isSoak ? 1800.0 : 600.0),
+            (-300.0, isSoak ? 1800.0 : 300.0)
+        ]
+
+        for (ppm, durationSeconds) in scenarios {
             let ring = AudioRingBuffer()
             let readerInterval = Double(readFrames) / sampleRate
             let writerInterval = (Double(writeFrames) / sampleRate) / (1.0 + ppm * 1e-6)
@@ -679,5 +687,183 @@ extension PrismTests {
         )
         let shureUSB = AudioDeviceOption(id: "shure-mv7", localizedName: "Shure MV7 USB", manufacturer: "Shure")
         #expect(CaptureEngine.matchAudioDevice(for: genericCard, in: [shureUSB]) == nil)
+    }
+
+    @Test("Battle: AudioRingBuffer crossfade & rewind wrap cleanly across storageCapacity boundary")
+    func audioRingBufferWrapAroundCrossfadeAndRewind() {
+        // capacityFrames=1024 -> minStorage = max(2048, 1024 + 1024 + 4096) = 6144 -> storageCapacity = 8192
+        let ring = AudioRingBuffer(capacityFrames: 1024, prebufferFrames: 128, maxBufferedFrames: 768, targetClampFrames: 512)
+        let chunkFrames = 256
+        var writeBuf = [Float](repeating: 0, count: chunkFrames * 2)
+        var left = [Float](repeating: 0, count: chunkFrames)
+        var right = [Float](repeating: 0, count: chunkFrames)
+
+        // Advance smoothly across the 8192 storageCapacity boundary with a continuous sine wave.
+        var phase = 0
+        let omega = 2.0 * Double.pi * 440.0 / 48_000.0
+        func fillChunk(_ frames: Int, target: inout [Float]) {
+            for i in 0..<frames {
+                let s = Float(0.4 * sin(omega * Double(phase + i)))
+                target[i * 2] = s
+                target[i * 2 + 1] = -s
+            }
+            phase += frames
+        }
+
+        // Reach just before slot 8192 (31 * 256 = 7936 frames read/written).
+        for _ in 0..<31 {
+            fillChunk(chunkFrames, target: &writeBuf)
+            writeBuf.withUnsafeBufferPointer { ptr in
+                ring.writeInterleavedStereo(from: ptr.baseAddress!, frameCount: chunkFrames)
+            }
+            _ = ring.readNonInterleaved(left: &left, right: &right, frameCount: chunkFrames, gain: 1.0)
+        }
+
+        // Trigger a drift clamp right across the 8192 wrap boundary by writing 900 frames (> maxBuffered 768).
+        var burst = [Float](repeating: 0, count: 900 * 2)
+        fillChunk(900, target: &burst)
+        burst.withUnsafeBufferPointer { ptr in
+            ring.writeInterleavedStereo(from: ptr.baseAddress!, frameCount: 900)
+        }
+        #expect(ring.diagnostics.driftDrops >= 1)
+
+        // Read across the wrap boundary with drift crossfade active.
+        let driftPeak = ring.readNonInterleaved(left: &left, right: &right, frameCount: chunkFrames, gain: 1.0)
+        #expect(driftPeak.isFinite && driftPeak > 0.05 && driftPeak <= 1.0)
+        for i in 0..<chunkFrames {
+            #expect(left[i].isFinite && right[i].isFinite)
+            #expect(abs(left[i] + right[i]) < 1e-5)
+        }
+
+        // Drain to force a slow-clock rewind right across the wrap boundary.
+        for _ in 0..<4 {
+            let p = ring.readNonInterleaved(left: &left, right: &right, frameCount: chunkFrames, gain: 1.0)
+            #expect(p.isFinite && p <= 1.0)
+            for i in 0..<chunkFrames {
+                #expect(left[i].isFinite && right[i].isFinite)
+            }
+        }
+        #expect(ring.diagnostics.rewindCount >= 1)
+    }
+
+    @Test("Battle: AudioRingBuffer sustained write-without-read wraps cleanly without wedging")
+    func audioRingBufferSustainedWriteWithoutRead() {
+        let ring = AudioRingBuffer(capacityFrames: 4096, prebufferFrames: 256, maxBufferedFrames: 1024, targetClampFrames: 512)
+        let chunkFrames = 512
+        var buf = [Float](repeating: 0, count: chunkFrames * 2)
+
+        // Write > 3x storageCapacity (16384 * 3 = 49152 frames; write 65536 frames) with zero reads.
+        for iter in 0..<128 {
+            let val = Float(0.1 + 0.005 * Double(iter % 50))
+            for i in 0..<chunkFrames {
+                buf[i * 2] = val
+                buf[i * 2 + 1] = -val
+            }
+            buf.withUnsafeBufferPointer { ptr in
+                ring.writeInterleavedStereo(from: ptr.baseAddress!, frameCount: chunkFrames)
+            }
+        }
+
+        // Writer must not wedge; bufferedFrames stays bounded near targetClamp..maxBuffered.
+        #expect(ring.bufferedFrames >= 512 && ring.bufferedFrames <= 1024)
+        #expect(ring.diagnostics.driftDrops > 0)
+
+        // Consumer primes immediately with finite latest audio.
+        var left = [Float](repeating: 0, count: 256)
+        var right = [Float](repeating: 0, count: 256)
+        let peak = ring.readNonInterleaved(left: &left, right: &right, frameCount: 256, gain: 1.0)
+        #expect(peak.isFinite && peak > 0.05 && peak <= 1.0)
+        for i in 0..<256 {
+            #expect(left[i].isFinite && right[i].isFinite)
+        }
+    }
+
+    @Test("Battle: AudioRingBuffer high-rate concurrent producer/consumer/delay/clear torture test")
+    func audioRingBufferConcurrentTorture() async {
+        let ring = AudioRingBuffer(capacityFrames: 8192, prebufferFrames: 128, maxBufferedFrames: 1024, targetClampFrames: 512)
+        await withTaskGroup(of: Bool.self) { group in
+            group.addTask {
+                var src = [Float](repeating: 0, count: 512 * 2)
+                for iter in 0..<1000 {
+                    let s = Float(0.35 * sin(Double(iter) * 0.1))
+                    for i in 0..<512 {
+                        src[i * 2] = s
+                        src[i * 2 + 1] = -s
+                    }
+                    src.withUnsafeBufferPointer { ptr in
+                        ring.writeInterleavedStereo(from: ptr.baseAddress!, frameCount: 512)
+                    }
+                }
+                return true
+            }
+            group.addTask {
+                var l = [Float](repeating: 0, count: 256)
+                var r = [Float](repeating: 0, count: 256)
+                for i in 0..<1500 {
+                    let gain: Float = (i % 11 == 0) ? 0.0 : ((i % 3 == 0) ? 1.8 : 1.0)
+                    let p = ring.readNonInterleaved(left: &l, right: &r, frameCount: 256, gain: gain)
+                    if !p.isFinite || p > 1.0 || p < 0 { return false }
+                    for idx in 0..<256 {
+                        if !l[idx].isFinite || !r[idx].isFinite { return false }
+                    }
+                }
+                return true
+            }
+            group.addTask {
+                for i in 0..<300 {
+                    ring.setDelayFrames((i % 7) * 512)
+                    if i % 40 == 0 {
+                        ring.clear()
+                    }
+                }
+                return true
+            }
+            for await ok in group {
+                #expect(ok)
+            }
+        }
+        #expect(ring.diagnostics.trylockMisses == 0)
+    }
+
+    @Test("Battle: AudioRingBuffer diagnostics never underflow under concurrent clear() and RT traffic")
+    func audioRingBufferDiagnosticsNeverUnderflow() async {
+        let ring = AudioRingBuffer(capacityFrames: 4096, prebufferFrames: 64, maxBufferedFrames: 1024, targetClampFrames: 512)
+        await withTaskGroup(of: Bool.self) { group in
+            group.addTask {
+                let buf = [Float](repeating: 0.2, count: 1024 * 2)
+                for _ in 0..<800 {
+                    buf.withUnsafeBufferPointer { ptr in
+                        ring.writeInterleavedStereo(from: ptr.baseAddress!, frameCount: 1024)
+                    }
+                }
+                return true
+            }
+            group.addTask {
+                var l = [Float](repeating: 0, count: 256)
+                var r = [Float](repeating: 0, count: 256)
+                for _ in 0..<1200 {
+                    _ = ring.readNonInterleaved(left: &l, right: &r, frameCount: 256, gain: 1.0)
+                }
+                return true
+            }
+            group.addTask {
+                for _ in 0..<600 {
+                    ring.clear()
+                }
+                return true
+            }
+            group.addTask {
+                for _ in 0..<2000 {
+                    let d = ring.diagnostics
+                    if d.underruns > 1_000_000 || d.driftDrops > 1_000_000 || d.rewindCount > 1_000_000 {
+                        return false
+                    }
+                }
+                return true
+            }
+            for await ok in group {
+                #expect(ok)
+            }
+        }
     }
 }

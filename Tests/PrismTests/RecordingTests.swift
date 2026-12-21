@@ -69,6 +69,13 @@ extension PrismTests {
 
         let autoSDR = RecordingManager.videoColorProperties(for: .auto, hdrSignalDetected: false)
         #expect(autoSDR[AVVideoColorPrimariesKey] as? String == AVVideoColorPrimaries_ITU_R_709_2)
+
+        let autoDisplayP3 = RecordingManager.videoColorProperties(
+            for: .auto,
+            hdrSignalDetected: false,
+            displayP3SignalDetected: true
+        )
+        #expect(autoDisplayP3[AVVideoColorPrimariesKey] as? String == AVVideoColorPrimaries_P3_D65)
         config.colorSpaceMode = .auto
         #expect(config.colorSpaceMode == .auto)
     }
@@ -1187,9 +1194,13 @@ extension PrismVideoEncoderTests {
                 sampleTiming: &timing,
                 sampleBufferOut: &sb
             ) == noErr)
-            manager.appendVideoSampleBuffer(try #require(sb))
-            await manager.drainWriteQueue()
-            try await Task.sleep(for: .milliseconds(16))
+            let sample = UncheckedSendableBox(try #require(sb))
+            #expect(await waitUntil(timeout: .seconds(5), pollInterval: .milliseconds(5)) {
+                let dropsBefore = manager.droppedVideoFrameCount
+                manager.appendVideoSampleBuffer(sample.value)
+                await manager.drainWriteQueue()
+                return manager.droppedVideoFrameCount == dropsBefore
+            })
         }
 
         let savedURL = await withCheckedContinuation { (cont: CheckedContinuation<URL?, Never>) in
@@ -1441,7 +1452,7 @@ extension PrismVideoEncoderTests {
         )
         manager.appendAudioSampleBuffer(badPCM)
         await manager.drainWriteQueue()
-        try await Task.sleep(for: .seconds(1))
+        try await Task.sleep(for: .milliseconds(350))
 
         let stoppedURL = await withCheckedContinuation { (cont: CheckedContinuation<URL?, Never>) in
             manager.stopRecording { url in cont.resume(returning: url) }
@@ -1463,5 +1474,147 @@ extension PrismVideoEncoderTests {
             decodedFrames += 1
         }
         #expect(decodedFrames >= 45)
+    }
+}
+
+@Suite("macOS 14–15 Legacy Fallback Tests")
+struct LegacyFallbackTests {
+    @Test("LegacySampleBufferSink writes playable MP4 via forceLegacy")
+    func legacySampleBufferSinkWritesPlayableMP4() async throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("prism-legacy-sb-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let url = tempDir.appendingPathComponent("legacy-sb.mp4")
+        let writer = try AVAssetWriter(outputURL: url, fileType: .mp4)
+        let input = AVAssetWriterInput(mediaType: .video, outputSettings: [
+            AVVideoCodecKey: AVVideoCodecType.h264,
+            AVVideoWidthKey: 64,
+            AVVideoHeightKey: 64
+        ])
+        let sink = try #require(AssetWriterBridge.makeSampleBufferSink(
+            writer: writer, input: input, expectsRealTime: true, forceLegacy: true
+        ))
+        try AssetWriterBridge.start(writer, errorDomain: "com.prism.test", forceLegacy: true)
+        writer.startSession(atSourceTime: .zero)
+
+        let attrs: [String: Any] = [kCVPixelBufferIOSurfacePropertiesKey as String: [:]]
+        for i in 0..<6 {
+            var pb: CVPixelBuffer?
+            #expect(CVPixelBufferCreate(kCFAllocatorDefault, 64, 64, kCVPixelFormatType_32BGRA, attrs as CFDictionary, &pb) == kCVReturnSuccess)
+            let pixelBuffer = try #require(pb)
+            var fmtDesc: CMVideoFormatDescription?
+            #expect(CMVideoFormatDescriptionCreateForImageBuffer(allocator: kCFAllocatorDefault, imageBuffer: pixelBuffer, formatDescriptionOut: &fmtDesc) == noErr)
+            var timing = CMSampleTimingInfo(
+                duration: CMTime(value: 1, timescale: 30),
+                presentationTimeStamp: CMTime(value: CMTimeValue(i), timescale: 30),
+                decodeTimeStamp: .invalid
+            )
+            var sb: CMSampleBuffer?
+            #expect(CMSampleBufferCreateReadyWithImageBuffer(
+                allocator: kCFAllocatorDefault,
+                imageBuffer: pixelBuffer,
+                formatDescription: try #require(fmtDesc),
+                sampleTiming: &timing,
+                sampleBufferOut: &sb
+            ) == noErr)
+            if i == 0 {
+                _ = try sink.appendImmediately(try #require(sb))
+            } else {
+                try await sink.appendAsync(try #require(sb), writer: writer)
+            }
+        }
+        sink.finish()
+        await writer.finishWriting()
+        #expect(writer.status == .completed)
+
+        let asset = AVURLAsset(url: url)
+        let tracks = try await asset.loadTracks(withMediaType: .video)
+        #expect(tracks.count == 1)
+    }
+
+    @Test("LegacyPixelBufferSink writes playable MP4 via forceLegacy")
+    func legacyPixelBufferSinkWritesPlayableMP4() async throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("prism-legacy-pb-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let url = tempDir.appendingPathComponent("legacy-pb.mp4")
+        let writer = try AVAssetWriter(outputURL: url, fileType: .mp4)
+        let input = AVAssetWriterInput(mediaType: .video, outputSettings: [
+            AVVideoCodecKey: AVVideoCodecType.h264,
+            AVVideoWidthKey: 64,
+            AVVideoHeightKey: 64
+        ])
+        let sink = try #require(AssetWriterBridge.makePixelBufferSink(
+            writer: writer,
+            input: input,
+            pixelFormat: kCVPixelFormatType_32BGRA,
+            width: 64,
+            height: 64,
+            forceLegacy: true
+        ))
+        try AssetWriterBridge.start(writer, errorDomain: "com.prism.test", forceLegacy: true)
+        writer.startSession(atSourceTime: .zero)
+
+        var appended = 0
+        for i in 0..<6 {
+            guard sink.isReadyForImmediateAppend, let pb = sink.makePixelBuffer() else { continue }
+            if try sink.appendImmediately(pb, with: CMTime(value: CMTimeValue(i), timescale: 30)) {
+                appended += 1
+            }
+        }
+        #expect(appended >= 1)
+        sink.finish()
+        await writer.finishWriting()
+        #expect(writer.status == .completed)
+
+        let asset = AVURLAsset(url: url)
+        let tracks = try await asset.loadTracks(withMediaType: .video)
+        #expect(tracks.count == 1)
+    }
+
+    @Test("AudioEngine.connectAudioGraph legacy path connects AVAudioSourceNode cleanly")
+    func legacyAudioGraphConnectsCleanly() throws {
+        let engine = AVAudioEngine()
+        let format = try #require(AVAudioFormat(standardFormatWithSampleRate: 48_000, channels: 2))
+        let node = AVAudioSourceNode(format: format) { _, _, _, _ in noErr }
+        engine.attach(node)
+        try AudioEngine.connectAudioGraph(engine, source: node, format: format, forceLegacy: true)
+        #expect(engine.outputConnectionPoints(for: node, outputBus: 0).count == 1)
+    }
+
+    @Test("HDR JPEG screenshot macOS 14 fallback writes valid JPEG file")
+    func legacyHDRJPEGScreenshotFallback() throws {
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("prism-legacy-jpg-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let cs = try #require(CGColorSpace(name: CGColorSpace.itur_2100_PQ))
+        let width = 16
+        let height = 16
+        let bytesPerRow = width * 8
+        let pixels = [UInt16](repeating: 32768, count: width * height * 4)
+        let provider = try #require(CGDataProvider(data: Data(bytes: pixels, count: pixels.count * 2) as CFData))
+        let hdrImage = try #require(CGImage(
+            width: width,
+            height: height,
+            bitsPerComponent: 16,
+            bitsPerPixel: 64,
+            bytesPerRow: bytesPerRow,
+            space: cs,
+            bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder16Little.rawValue),
+            provider: provider,
+            decode: nil,
+            shouldInterpolate: false,
+            intent: .defaultIntent
+        ))
+        let outURL = tempDir.appendingPathComponent("legacy-hdr.jpg")
+        #expect(CaptureEngine.writeScreenshot(cgImage: hdrImage, format: .jpeg, to: outURL, forceLegacyHDRJPEG: true))
+        let data = try Data(contentsOf: outURL)
+        #expect(data.starts(with: [0xFF, 0xD8, 0xFF]))
     }
 }

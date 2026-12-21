@@ -220,10 +220,13 @@ public final class RecordingManager: Sendable {
     public static func videoColorProperties(
         for mode: ColorSpaceMode,
         hdrSignalDetected: Bool = false,
-        detectedHDRMode: ColorSpaceMode? = nil
+        detectedHDRMode: ColorSpaceMode? = nil,
+        displayP3SignalDetected: Bool = false
     ) -> [String: Any] {
         let detected: ColorSpaceMode = detectedHDRMode.flatMap { $0.isHDR ? $0 : nil } ?? .hdr10PQ
-        let resolved: ColorSpaceMode = (mode == .auto) ? (hdrSignalDetected ? detected : .rec709) : mode
+        let resolved: ColorSpaceMode = (mode == .auto)
+            ? (hdrSignalDetected ? detected : (displayP3SignalDetected ? .displayP3 : .rec709))
+            : mode
         switch resolved {
         case .hdr10PQ:
             return [
@@ -271,6 +274,7 @@ public final class RecordingManager: Sendable {
         config: RecordingConfig = RecordingConfig(),
         hdrSignalDetected: Bool = false,
         detectedHDRMode: ColorSpaceMode? = nil,
+        displayP3SignalDetected: Bool = false,
         completion: @escaping @Sendable (Result<URL, Error>) -> Void
     ) {
         let w = max(width, 2)
@@ -336,7 +340,8 @@ public final class RecordingManager: Sendable {
                         : Self.videoColorProperties(
                             for: config.colorSpaceMode,
                             hdrSignalDetected: hdrSignalDetected,
-                            detectedHDRMode: detectedHDRMode
+                            detectedHDRMode: detectedHDRMode,
+                            displayP3SignalDetected: displayP3SignalDetected
                         )
                 ]
 
@@ -530,11 +535,6 @@ public final class RecordingManager: Sendable {
                 return
             }
 
-            if !state.sessionStarted {
-                writer.startSession(atSourceTime: pts)
-                state.sessionStarted = true
-            }
-
             guard pSink.isReadyForImmediateAppend,
                   let dstPixelBuffer = pSink.makePixelBuffer() else {
                 self.noteDroppedVideoFrame()
@@ -559,7 +559,12 @@ public final class RecordingManager: Sendable {
                     self.appendRenderedFrameLocked(boxedRendered.value, at: pts, writer: boxedWriter.value, state: &state)
                 }
             }
-            if !handedToGPU {
+            if handedToGPU {
+                if !state.sessionStarted {
+                    writer.startSession(atSourceTime: pts)
+                    state.sessionStarted = true
+                }
+            } else {
                 self.noteDroppedVideoFrame()
             }
         }

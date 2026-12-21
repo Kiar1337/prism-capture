@@ -1,6 +1,6 @@
 # Prism Capture — Architecture & Project Map
 
-A visual overview of how Prism Capture is organized and how video, audio, GPU effects, and recordings move through the app without adding preview latency.
+Overview of how Prism Capture moves video, audio, GPU effects, and recordings through the app with minimal preview latency.
 
 ![Prism Capture System Architecture & Project Map](docs/architecture-map.svg)
 
@@ -8,7 +8,7 @@ A visual overview of how Prism Capture is organized and how video, audio, GPU ef
 
 ## 1. Runtime Data-Flow & Pipeline
 
-Video and audio run in **separate `AVCaptureSession` instances** so USB audio crystal drift never stalls video frame pacing. Live preview, hardware recording, Instant Replay, and snapshots each use their own queue and CoreVideo texture cache so encoding never blocks gameplay.
+Video and audio run in separate `AVCaptureSession` instances so USB audio drift never stalls video pacing. Preview, recording, Instant Replay, and snapshots use isolated queues and CoreVideo texture caches.
 
 ```mermaid
 flowchart LR
@@ -22,12 +22,12 @@ flowchart LR
         CE["CaptureEngine (@MainActor)"]
         FP["FormatPolicy + USBLinkInspector"]
         VSD["VideoSampleDelegate (1-slot latest-frame mailbox)"]
-        AE["AudioEngine + AudioRingBuffer (non-blocking real-time)"]
+        AE["AudioEngine + AudioRingBuffer (wait-free C11 SPSC)"]
         LT["LatencyTracker"]
     end
 
     subgraph GPU["Zero-Copy Metal GPU Layer"]
-        MR["MetalRenderer (3 isolated RenderPaths)"]
+        MR["MetalRenderer (4 isolated RenderPaths)"]
         STG["Shaders.metal (Stage A Unpack / MetalFX / Stage B Effects & HDR / Stage C Ghosting)"]
         LUT["CubeLUTParser (.cube 3D LUTs & .metal shaders)"]
     end
@@ -79,22 +79,23 @@ flowchart LR
 
 ## 2. Project File Map
 
-Every visible source, resource, test, and build file in the repository:
-
 ```mermaid
 flowchart TD
     ROOT["prism-capture"]
 
+    ROOT --> ATOM["Sources/PrismAtomics (C11 atomics)"]
     ROOT --> SRC["Sources/Prism"]
     ROOT --> RES["Resources"]
     ROOT --> TESTS["Tests/PrismTests"]
-    ROOT --> META["Build & Docs"]
+    ROOT --> META["Build, CI & Docs"]
+
+    ATOM --> A1["include/PrismAtomics.h / PrismAtomics.c"]
 
     SRC --> ENTRY["PrismApp.swift (App entry, menus, Help & Quit lifecycle)"]
-    SRC --> CAPD["Capture/"]
-    SRC --> REND["Rendering/"]
-    SRC --> MODD["Models/"]
-    SRC --> UID["UI/"]
+    SRC --> CAPD["Capture/ (20)"]
+    SRC --> REND["Rendering/ (9)"]
+    SRC --> MODD["Models/ (12)"]
+    SRC --> UID["UI/ (21)"]
 
     CAPD --> C1["CaptureEngine*.swift (Core, Session, Media & Monitoring)"]
     CAPD --> C2["CaptureDeviceDiscovery.swift / BandwidthMonitor.swift / LauncherPreviewController.swift"]
@@ -102,6 +103,7 @@ flowchart TD
     CAPD --> C4["VideoSampleDelegate.swift (Hot-path ingest & 1-slot mailbox)"]
     CAPD --> C5["AudioEngine*.swift / AudioRingBuffer.swift (CoreAudio, PCM & ring buffer)"]
     CAPD --> C6["RecordingManager.swift / ReplayBufferManager*.swift / AssetWriterBridge.swift"]
+    CAPD --> C7["DemoMode.swift (#if PRISM_DEMO looping video & mock telemetry)"]
 
     REND --> R1["MetalRenderer*.swift (Core, Preview, FrameEncoding, PassHelpers, Offscreen & Assets)"]
     REND --> R2["Shaders.metal (YUV unpack, CRT/LCD/Picture, HDR/EDR, Ghosting)"]
@@ -116,38 +118,41 @@ flowchart TD
     MODD --> M6["ConcurrencyPrimitives.swift (MutexBox & QueueIsolated wrappers)"]
     MODD --> M7["SecurityBookmark.swift / Log.swift / QuitRequestPolicy.swift"]
 
-    UID --> U1["ContentView*.swift / LatencyHUDView.swift / WindowChromeAccessor.swift"]
-    UID --> U2["HomeLauncherView.swift / LauncherPreviewView.swift / PrismAuroraBackgroundView.swift"]
+    UID --> U1["ContentView*.swift / LatencyHUDView.swift (hover tooltips) / WindowChromeAccessor.swift"]
+    UID --> U2["HomeLauncherView/PreviewPanel/Panels.swift / LauncherPreviewView.swift / PrismAuroraBackgroundView.swift"]
     UID --> U3["ControlBarView.swift (Floating bar & source/format pills)"]
-    UID --> U4["*PopoverView.swift (Audio, Display, Effects, Recording popovers)"]
-    UID --> U5["PrismSettingsView.swift (General, Permissions & Recording tabs)"]
+    UID --> U4["Audio/Display/Effects/RecordingPopoverView.swift + RecordingStepperControls.swift"]
+    UID --> U5["PrismSettingsView.swift + PrismSettingsTabs.swift (General, Sources & Recording)"]
     UID --> U6["GlassUIHelpers.swift / GlassControls.swift / AdaptiveScrollContainer.swift / FormatSelectorViews.swift"]
 
-    RES --> RES1["prismcapture.icon/ (Liquid Glass icon.json + artwork)"]
-    RES --> RES2["Help/ (Apple Help Book HTML, CSS & sidebar script)"]
+    RES --> RES1["prismcapture.icon/ (Liquid Glass icon.json + artwork) + prismcapture-giticon.png"]
+    RES --> RES2["Help/ (Apple Help Book HTML, CSS, JXL screenshots, SVGs & sidebar script)"]
 
-    TESTS --> T1["Tests/PrismTests/*.swift (Subsystem unit, GPU & battle test suites)"]
+    TESTS --> T1["11 Test Files (124+ tests across 5 suites, 4 PRISM_DEMO tests, PRISM_SOAK=1)"]
 
-    META --> B1["Package.swift (Swift 6 manifest, zero dependencies)"]
+    META --> B1["Package.swift (Swift 6 manifest, zero third-party dependencies)"]
     META --> B2["build_app.sh (Release build, actool, metallib, hiutil, codesign)"]
-    META --> B3["Info.plist (Bundle metadata, permissions & Help Book)"]
-    META --> B4["README.md / USER_GUIDE.md / ARCHITECTURE.md / LICENSE"]
+    META --> B3[".github/workflows/ (ci.yml 3-job parallel + soak.yml weekly; runs-on: xcode-27 self-hosted)"]
+    META --> B4["Info.plist / README.md / USER_GUIDE.md / ARCHITECTURE.md / scripts/ / LICENSE"]
 ```
 
 ---
 
 ## 3. Threading & Latency Boundaries
 
-All capture, audio, recording, replay, and Metal rendering types conform to compiler-checked Swift 6 `Sendable` (or `@MainActor`), isolating mutable state behind `OSAllocatedUnfairLock`, `MutexBox`, or `QueueIsolated` (`Sources/Prism/Models/ConcurrencyPrimitives.swift`). The only `@unchecked Sendable` runtime class is `AudioRingBuffer`, which uses a non-blocking C `os_unfair_lock_trylock` over a raw audio buffer on the CoreAudio render thread.
+Core types conform to Swift 6 `Sendable` or `@MainActor`, using `OSAllocatedUnfairLock`, `MutexBox`, or `QueueIsolated` (`Sources/Prism/Models/ConcurrencyPrimitives.swift`). `AudioRingBuffer` is `@unchecked Sendable` and uses wait-free C11 acquire/release and sequentially consistent atomics from `Sources/PrismAtomics/` — zero locks, zero spinning, and zero heap allocations on CoreAudio's real-time render thread, with a wait-free Dekker guard protecting wrap-around reads.
+
+- **4 Isolated GPU `RenderPath`s:** `previewPath`, `snapshotPath`, `recordingPath`, and `replayPath` each own independent intermediate textures and temporal state (such as LCD Ghosting history), preventing cross-talk between live preview, stills, recordings, and Instant Replay.
+- **HDR10 & MetalFX Accuracy:** `convertGamut` writes linear BT.2020 directly (`dstTarget == 3u`) without a P3 round-trip, `sampleRGBBicubicHalf` preserves extended-range highlights (`max(..., half(0.0))`), and `metalFXActive` is updated post-encoding so the UI/HUD report `MetalFX` only when 2× upscaling actually runs (otherwise `MetalFX (1:1)`).
 
 | Queue / Thread | Owner | Responsibility | Latency Guarantee |
 | :--- | :--- | :--- | :--- |
-| `@MainActor` | `CaptureEngine`, `LauncherPreviewController`, SwiftUI Views | UI state, device discovery, Home live preview & occlusion pause, 10 Hz HUD polling, Automatic Latency Compensator | Never blocks on capture I/O, GPU rendering, or disk writes |
-| `com.prism.launcher.preview` (`.userInitiated`) | `LauncherPreviewController` | Dedicated muted `AVCaptureSession` for the Home launcher preview card; torn down cleanly before live capture hand-off | Completely stopped when window is occluded or capture starts |
-| `com.prism.capture.video` (`.userInteractive`) | `VideoSampleDelegate` | Receives `CMSampleBuffer`, pushes newest frame to 1-slot mailbox, dispatches recording/replay | Never waits on Metal or `nextDrawable()` |
-| `com.prism.metal.render` (`.userInteractive`) | `VideoSampleDelegate` → `MetalRenderer` | Drains latest mailbox frame, encodes preview GPU command buffer (max 2 in flight) | Drops stale frames immediately; zero queue buildup |
-| `com.prism.capture.audio` (`.userInteractive`) | `AudioEngine` | Retimes PCM to video clock for recording/replay and writes stereo ring buffer | Decoupled `AVCaptureSession` isolates audio clock from video |
-| CoreAudio Real-Time Render Thread | `AudioRingBuffer` | Reads stereo frames with `os_unfair_lock_trylock`, applies de-zipped gain & soft-knee limiter | Strictly non-blocking; outputs silence on rare lock contention |
-| `com.prism.recording` (`.userInitiated`) | `RecordingManager` | Bounded raw/offscreen-GPU encoding to 2 s fragmented H.264, HEVC (10-bit HDR), or ProRes 422 | Dedicated `CVMetalTextureCache` & offscreen `MTLCommandQueue` |
-| `com.prism.replay.writer` & `com.prism.replay.segment-prep` (`.userInitiated`) | `ReplayBufferManager` | Pre-warmed rolling 5 s MP4 video segments + per-segment GPU drain + PCM history; passthrough export on save | Independent from live preview and main recording |
-| `com.prism.capture.snapshot-convert` & `com.prism.screenshot` (`.utility`) | `VideoSampleDelegate` / `RecordingManager` | Offscreen GPU snapshots, clipboard PNG encoding, overscan edge scan | Dedicated `CVMetalTextureCache`; zero live-frame contention |
+| `@MainActor` | `CaptureEngine`, `LauncherPreviewController`, Views | UI state, discovery, Home preview, 10 Hz HUD polling, Latency Compensator; teardown uses `AudioEngine.stopAsync()` | Never blocks on I/O, GPU, disk, or audio stop |
+| `com.prism.launcher.preview` (`.userInitiated`) | `LauncherPreviewController` | Muted `AVCaptureSession` for Home preview card | Stopped on occlusion or capture launch |
+| `com.prism.capture.video` (`.userInteractive`) | `VideoSampleDelegate` | Ingests `CMSampleBuffer`, updates 1-slot mailbox, dispatches recording/replay | Never waits on Metal or `nextDrawable()` |
+| `com.prism.metal.render` (`.userInteractive`) | `VideoSampleDelegate` → `MetalRenderer` | Encodes latest mailbox frame (max 2 in flight) | Drops stale frames immediately |
+| `com.prism.capture.audio` (`.userInteractive`) | `AudioEngine` | Retimes PCM to video clock and fills stereo ring buffer | Isolated from video session |
+| CoreAudio Render Thread | `AudioRingBuffer` | Reads stereo PCM via wait-free C11 atomics, contiguous-run loop, gain & limiter | Zero locks, zero spinning, zero allocations |
+| `com.prism.recording` (`.userInitiated`) | `RecordingManager` | Bounded raw/GPU encoding to 2 s fragmented MP4/MOV | Dedicated texture cache & command queue |
+| `com.prism.replay.writer` & `com.prism.replay.segment-prep` (`.userInitiated`) | `ReplayBufferManager` | Rolling 5 s MP4 segments, GPU drain, PCM history, passthrough save | Isolated from preview and recording |
+| `com.prism.capture.snapshot-convert` & `com.prism.screenshot` (`.utility`) | `VideoSampleDelegate` / `RecordingManager` | Offscreen snapshots, clipboard PNGs, overscan scan | Dedicated texture cache; zero preview contention |

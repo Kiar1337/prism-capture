@@ -34,6 +34,20 @@ struct ControlBarView: View {
         .onChange(of: anyPopoverPresented) { _, open in
             isPopoverOpen = open
         }
+        .onAppear {
+            #if PRISM_DEMO
+            guard let target = DemoModeConfig.active?.scene.popoverToOpen else { return }
+            Task { @MainActor in
+                try? await Task.sleep(for: .milliseconds(500))
+                switch target {
+                case .audio: showAudioPopover = true
+                case .display: showVideoPopover = true
+                case .effects: showEffectsPopover = true
+                case .recording: showRecordingPopover = true
+                }
+            }
+            #endif
+        }
     }
 
     private func pillContent(compact: Bool) -> some View {
@@ -85,6 +99,7 @@ struct ControlBarView: View {
                         .contentTransition(.symbolEffect(.replace))
                 }
                 .buttonStyle(ToolbarPillButtonStyle())
+                .accessibilityLabel(engine.isMuted ? "Unmute live audio monitoring" : "Mute live audio monitoring")
                 .help(engine.isMuted ? "Unmute live audio monitoring (⌘⇧M)" : "Mute live audio monitoring without affecting recordings (⌘⇧M)")
 
                 Button {
@@ -100,6 +115,7 @@ struct ControlBarView: View {
                     .fixedSize(horizontal: true, vertical: false)
                 }
                 .buttonStyle(ToolbarPillButtonStyle(isActive: showAudioPopover))
+                .accessibilityLabel("Audio routing and monitoring")
                 .help("Choose audio input source, output speaker/headphones, and adjust monitoring gain")
                 .popover(isPresented: $showAudioPopover, arrowEdge: .top) {
                     AudioPopoverView(engine: engine)
@@ -125,6 +141,7 @@ struct ControlBarView: View {
                 .fixedSize(horizontal: true, vertical: false)
             }
             .buttonStyle(ToolbarPillButtonStyle(isActive: showVideoPopover))
+            .accessibilityLabel("Display and latency settings")
             .help("Configure aspect ratio, scaling, color space / HDR, deinterlacing, VSync, and Automatic Latency Compensator")
             .popover(isPresented: $showVideoPopover, arrowEdge: .top) {
                 DisplayPopoverView(
@@ -151,6 +168,7 @@ struct ControlBarView: View {
                 .fixedSize(horizontal: true, vertical: false)
             }
             .buttonStyle(ToolbarPillButtonStyle(isActive: showEffectsPopover))
+            .accessibilityLabel("Filter effects")
             .help("Apply GPU CRT/LCD filters (0 added frames unless LCD Ghosting is on), custom .cube 3D LUTs, or .metal shaders")
             .popover(isPresented: $showEffectsPopover, arrowEdge: .top) {
                 EffectsPopoverView(renderer: engine.renderer, effectSettings: $display.effects)
@@ -166,6 +184,7 @@ struct ControlBarView: View {
                 }
                 .buttonStyle(ToolbarPillButtonStyle())
                 .disabled(!engine.isRunning)
+                .accessibilityLabel("Save screenshot")
                 .help("Save a \(engine.recordingConfig.screenshotFormat.label) screenshot of the current frame to your Save Folder (⌘S)")
 
                 if engine.isReplayBufferActive {
@@ -186,6 +205,7 @@ struct ControlBarView: View {
                     }
                     .buttonStyle(ToolbarPillButtonStyle(isActive: engine.isSavingReplay))
                     .disabled(!engine.isRunning || engine.isSavingReplay)
+                    .accessibilityLabel("Save \(engine.replayBufferSeconds)-second Instant Replay")
                     .help("Save Instant Replay of the last \(engine.replayBufferSeconds) seconds (⌘⇧L)")
                 }
 
@@ -206,6 +226,7 @@ struct ControlBarView: View {
                     .buttonStyle(ToolbarPillButtonStyle(isActive: engine.isRecording || engine.isSplittingRecordingForHDR))
                     // Stopping must stay possible even if capture stopped mid-recording or an HDR split is pending.
                     .disabled((!engine.isRunning && !engine.isRecording && !engine.isSplittingRecordingForHDR) || (engine.isFinalizingRecording && !engine.isSplittingRecordingForHDR))
+                    .accessibilityLabel(engine.isRecording ? "Stop recording" : (engine.isSplittingRecordingForHDR ? "Cancel HDR recording split" : "Start recording"))
                     .help(engine.isRecording ? "Stop video recording and finalize file (⌘⇧R)" : (engine.isSplittingRecordingForHDR ? "Cancel pending HDR recording restart (⌘⇧R)" : "Start hardware-accelerated video recording (⌘⇧R)"))
 
                     Button {
@@ -216,6 +237,7 @@ struct ControlBarView: View {
                             .foregroundStyle(DesignSurfaceTokens.secondaryText(for: colorScheme))
                     }
                     .buttonStyle(ToolbarPillButtonStyle(isActive: showRecordingPopover))
+                    .accessibilityLabel("Capture and recording options")
                     .help("Configure screenshot format (PNG, JPEG, HEIC), recording codec, bitrate, Instant Replay, and Save Folder")
                     .popover(isPresented: $showRecordingPopover, arrowEdge: .top) {
                         RecordingPopoverView(
@@ -239,6 +261,7 @@ struct ControlBarView: View {
                     .contentTransition(.symbolEffect(.replace))
             }
             .buttonStyle(ToolbarPillButtonStyle(isActive: showHUD))
+            .accessibilityLabel(showHUD ? "Hide telemetry HUD" : "Show telemetry HUD")
             .help("Toggle the live FPS, bandwidth, GPU render time, and drop counter HUD (⌘I)")
 
             // 6. Always on Top
@@ -250,6 +273,7 @@ struct ControlBarView: View {
                     .contentTransition(.symbolEffect(.replace))
             }
             .buttonStyle(ToolbarPillButtonStyle(isActive: alwaysOnTop))
+            .accessibilityLabel(alwaysOnTop ? "Disable float on top" : "Enable float on top")
             .help("Keep Prism Capture floating above all other windows while playing or multitasking (⌘T)")
         }
     }
@@ -500,6 +524,11 @@ private struct AudioLevelMeterView: View {
                 .fill(level > 0.85 ? Color.red : (level > 0.6 ? Color.yellow : Color.green))
                 .frame(width: max(3, 28 * level), height: 5)
         }
+        .accessibilityValue(
+            engine.selectedAudioDeviceID == nil
+                ? "No input"
+                : (engine.isMuted ? "Muted" : "Input level \(Int(level * 100)) percent")
+        )
         .help("Live Audio Input Level")
     }
 }

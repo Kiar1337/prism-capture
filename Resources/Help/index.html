@@ -4,53 +4,63 @@
     <meta charset="utf-8" />
     <meta name="AppleTitle" content="Prism Capture Help" />
     <meta name="AppleIcon" content="icon.png" />
-    <meta name="description" content="Complete user guide for Prism Capture — zero-copy low-latency USB-C capture on macOS." />
+    <meta name="description" content="User guide for Prism Capture — low-latency USB-C capture on macOS." />
     <meta name="robots" content="anchors" />
     <title>Prism Capture Help</title>
-    <link rel="stylesheet" href="style.css?v=2" />
+    <link rel="stylesheet" href="style.css?v=3" />
 </head>
 <body>
     <a name="overview"></a>
     <h1>Prism Capture Help</h1>
-    <div class="subtitle">Version 0.6.1 &bull; Native macOS 14+ Zero-Copy Metal &amp; CoreAudio Capture</div>
-    <p>Prism Capture is a native macOS USB-C / UVC video and audio capture viewer and recorder designed for low-latency gameplay capture (wrapping capture buffers as Metal textures without a CPU copy), 10-bit HDR/EDR color, composable GPU filters, and hardware recording.</p>
+    <div class="subtitle">Version 0.6.2 &bull; Native macOS 14+ Zero-Copy Metal &amp; CoreAudio Capture</div>
+    <p>A native macOS USB-C / UVC video and audio capture viewer and recorder with low-latency GPU rendering, 10-bit HDR/EDR, composable filters, and hardware recording.</p>
 
     <div class="callout">
         <div class="callout-title">Quick Start</div>
-        <p>Plug your capture card into a USB 3.0+ (5 Gbps or faster) port, pick it under <strong>Sources</strong>, and click <strong>Launch Capture</strong>. Press <kbd>&#8984;I</kbd> for live telemetry, <kbd>&#8984;S</kbd> for screenshots, <kbd>&#8679;&#8984;R</kbd> to record, or <kbd>&#8984;,</kbd> for Settings.</p>
+        <p>Plug a capture card into a USB 3.0+ (5 Gbps+) port, select it under <strong>Sources</strong>, and click <strong>Launch Capture</strong>. Press <kbd>&#8984;I</kbd> for telemetry, <kbd>&#8984;S</kbd> for screenshots, <kbd>&#8679;&#8984;R</kbd> to record, or <kbd>&#8984;,</kbd> for Settings.</p>
     </div>
+
+    <figure class="visual-aid">
+        <img src="images/shot-overview.jxl" width="1400" height="787" alt="Prism Capture live capture window showing the Telemetry HUD, HDR demo feed, and floating control bar" />
+        <figcaption>Live capture view with the Telemetry HUD (<kbd>&#8984;I</kbd>) and floating control bar (shown with Demo Mode test feed).</figcaption>
+    </figure>
 
     <h2>Chapters</h2>
     <ul class="chapter-list">
         <li class="chapter-card">
             <a href="chapter1-setup.html">Chapter 1: Getting Started &amp; Hardware Setup</a>
-            <p>USB 3.0+ link inspection, Camera &amp; Microphone permissions, Sources launcher, format goals, and live feed switching.</p>
+            <p>USB 3.0+ link check, permissions, Sources launcher, format selection, and live switching.</p>
         </li>
         <li class="chapter-card">
             <a href="chapter2-profiles.html">Chapter 2: Saved Configurations (Presets)</a>
-            <p>Save complete per-device presets, search and filter in the Presets tab, and automatically match cards across USB ports.</p>
+            <p>Save per-device presets, search and filter, and auto-match cards across USB ports.</p>
         </li>
         <li class="chapter-card">
             <a href="chapter3-display.html">Chapter 3: Display, Color &amp; Latency</a>
-            <p>Aspect ratio, Anamorphic 4:3 &rarr; 16:9 &amp; Overscan Trim, Fit/Fill/Integer scaling, Bicubic/Smooth/Pixel/MetalFX filters, Composite Sharpness, Color Space/HDR, Deinterlacing, VSync, and Automatic Latency Compensator.</p>
+            <p>Aspect ratio, Anamorphic &amp; Overscan Trim, scaling, sharpness, HDR, deinterlacing, VSync, and Auto Comp.</p>
         </li>
         <li class="chapter-card">
             <a href="chapter4-effects.html">Chapter 4: Filter Effects &amp; Frame Latency</a>
-            <p>Composable linear-light CRT optics, Picture adjustments, Rotate/Flip, LCD Grid, Monochrome, Vivid, custom .cube LUTs, custom .metal shaders (with starter template), and LCD Ghosting.</p>
+            <p>CRT, LCD Grid, Picture, Rotate/Flip, .cube LUTs, custom .metal shaders, and LCD Ghosting.</p>
         </li>
         <li class="chapter-card">
             <a href="chapter5-audio.html">Chapter 5: Low-Latency Audio Routing</a>
-            <p>Quick mute (<kbd>&#8679;&#8984;M</kbd>), automatic USB audio pairing, speaker/DAC output routing, Monitoring Gain (0%&ndash;200% with soft-knee limiting), and Audio Sync Delay (0&ndash;250 ms).</p>
+            <p>Quick mute (<kbd>&#8679;&#8984;M</kbd>), auto USB pairing, output routing, gain (0%&ndash;200%), and Audio Sync Delay (0&ndash;250 ms).</p>
         </li>
         <li class="chapter-card">
             <a href="chapter6-recording.html">Chapter 6: Screenshots, Recording &amp; Instant Replay</a>
-            <p>PNG/JPEG/HEIC stills (<kbd>&#8984;S</kbd>), Copy Frame (<kbd>&#8679;&#8984;C</kbd>), H.264/HEVC/ProRes 422 recordings (<kbd>&#8679;&#8984;R</kbd>), Instant Replay (<kbd>&#8679;&#8984;L</kbd>), processed vs. raw capture, and disk-space safety.</p>
+            <p>Stills (<kbd>&#8984;S</kbd>), Copy Frame (<kbd>&#8679;&#8984;C</kbd>), recording (<kbd>&#8679;&#8984;R</kbd>), Instant Replay (<kbd>&#8679;&#8984;L</kbd>), and disk safety.</p>
         </li>
         <li class="chapter-card">
             <a href="chapter7-hud-troubleshooting.html">Chapter 7: Telemetry HUD, Settings &amp; Troubleshooting</a>
-            <p>Live &amp; Debug Telemetry HUD (<kbd>&#8984;I</kbd>), Settings (<kbd>&#8984;,</kbd>), Keep Display Awake (<kbd>&#8997;&#8984;K</kbd>), full keyboard shortcut reference, and troubleshooting solutions.</p>
+            <p>HUD (<kbd>&#8984;I</kbd>), Settings (<kbd>&#8984;,</kbd>), Keep Display Awake (<kbd>&#8997;&#8984;K</kbd>), shortcuts, and troubleshooting.</p>
         </li>
     </ul>
+
+    <figure class="visual-aid">
+        <img src="images/overview-workspace.svg" width="700" height="330" alt="Annotated live capture window diagram explaining HUD, canvas gestures, and control bar pills" />
+        <figcaption>Quick-reference map of the window controls and gestures. Idle cursor, traffic lights, and bar fade automatically.</figcaption>
+    </figure>
     <script src="sidebar.js"></script>
 </body>
 </html>

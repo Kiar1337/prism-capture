@@ -10,6 +10,17 @@ CONTENTS_DIR="$APP_BUNDLE/Contents"
 MACOS_DIR="$CONTENTS_DIR/MacOS"
 RESOURCES_DIR="$CONTENTS_DIR/Resources"
 
+DEMO_BUILD=0
+for arg in "$@"; do
+    case "$arg" in
+        --demo) DEMO_BUILD=1 ;;
+        *)
+            echo "Unknown option: $arg (expected --demo)" >&2
+            exit 2
+            ;;
+    esac
+done
+
 # SwiftPM with `.macOS(.v14)` stamps `LC_BUILD_VERSION` with `sdk 14.0`, which causes macOS 26+
 # to run the app in legacy pre-Liquid Glass compatibility mode (blocky controls). Detect the active
 # Xcode macOS SDK version dynamically so every Xcode 26+/27+ build gets native Liquid Glass while
@@ -24,7 +35,12 @@ BUILD_FLAGS=(
     -Xlinker -platform_version -Xlinker macos -Xlinker 14.0 -Xlinker "$SDK_VERSION"
 )
 
-echo "Building $APP_NAME (release, macOS 14.0+, SDK $SDK_VERSION)..."
+if [ "$DEMO_BUILD" -eq 1 ]; then
+    BUILD_FLAGS+=(-Xswiftc -DPRISM_DEMO)
+    echo "Building $APP_NAME (release, macOS 14.0+, SDK $SDK_VERSION, PRISM_DEMO enabled)..."
+else
+    echo "Building $APP_NAME (release, macOS 14.0+, SDK $SDK_VERSION)..."
+fi
 swift build -c release --package-path "$ROOT_DIR" "${BUILD_FLAGS[@]}"
 
 BIN_PATH="$(swift build -c release --show-bin-path --package-path "$ROOT_DIR")"
@@ -185,6 +201,12 @@ fi
 # Copy SwiftPM resource bundle (contains compiled Shaders.metal / default.metallib)
 if [ -d "$BIN_PATH/${PRODUCT_NAME}_${PRODUCT_NAME}.bundle" ]; then
     cp -R "$BIN_PATH/${PRODUCT_NAME}_${PRODUCT_NAME}.bundle" "$RESOURCES_DIR/"
+fi
+
+# Bundle demo video only for intentional --demo builds (never shipped in normal release bundles).
+if [ "$DEMO_BUILD" -eq 1 ] && [ -f "$ROOT_DIR/demo-assets/demo-gen-example.mp4" ]; then
+    echo "Bundling demo-assets/demo-gen-example.mp4 for PRISM_DEMO build..."
+    cp "$ROOT_DIR/demo-assets/demo-gen-example.mp4" "$RESOURCES_DIR/demo-gen-example.mp4"
 fi
 
 # Strip any .DS_Store files, PNG EXIF/XMP metadata (e.g. from sips), and macOS metadata xattrs before signing.

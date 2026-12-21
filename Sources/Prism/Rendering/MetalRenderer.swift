@@ -16,10 +16,14 @@ import QuartzCore
 ///   and deduplicated pipeline failure logs.
 /// - `presentStateLock` (`OSAllocatedUnfairLock`): guards pending-present count, last commit time,
 ///   VSync skip count, render skip count, and active render path label.
-/// - `previewPath`, `snapshotPath`, `recordingPath` (`RenderPath`, each backed by `MutexBox`):
+/// - `previewPath`, `snapshotPath`, `recordingPath`, `replayPath` (`RenderPath`, each backed by `MutexBox`):
 ///   isolate per-output command queues, `CVMetalTextureCache`, render pass descriptors, scratch/history
 ///   textures, snapshot target, and preview color-attachment cache.
 public final class MetalRenderer: Sendable {
+    public enum OffscreenOutputKind: Sendable {
+        case recording
+        case replay
+    }
     struct RenderUniforms {
         var scale: SIMD2<Float>
         var uvOrigin: SIMD2<Float>
@@ -249,13 +253,14 @@ public final class MetalRenderer: Sendable {
     /// Serializes cold-start pipeline compilation on cache misses so background pre-warm and live
     /// rendering never compile the same specialization key concurrently. Cache hits stay fast.
     private let pipelineCompileLock = UncheckedSendableBox(NSLock())
-    /// One context per output: the live preview, processed snapshots, and processed recording frames.
+    /// One context per output: live preview, processed snapshots, processed recordings, and Instant Replay.
     let previewPath: RenderPath
     let snapshotPath: RenderPath
     let recordingPath: RenderPath
+    let replayPath: RenderPath
     let previewInFlightSemaphore = DispatchSemaphore(value: 2)
     let presentStateLock = OSAllocatedUnfairLock(
-        initialState: (pending: 0, lastCommit: 0.0, vsyncSkips: 0, renderSkips: 0, pathLabel: "—")
+        initialState: (pending: 0, lastCommit: 0.0, vsyncSkips: 0, renderSkips: 0, pathLabel: "—", metalFXActive: false)
     )
     let renderStartTime = CFAbsoluteTimeGetCurrent()
     let configState = OSAllocatedUnfairLock(initialState: ConfigState())
@@ -280,7 +285,8 @@ public final class MetalRenderer: Sendable {
         }
         guard let previewCache = makeTextureCache(),
               let snapshotCache = makeTextureCache(),
-              let recordingCache = makeTextureCache() else {
+              let recordingCache = makeTextureCache(),
+              let replayCache = makeTextureCache() else {
             return nil
         }
 
@@ -351,6 +357,7 @@ public final class MetalRenderer: Sendable {
         self.previewPath = RenderPath(queue: commandQueue, textureCache: previewCache)
         self.snapshotPath = RenderPath(queue: offscreenCommandQueue, textureCache: snapshotCache)
         self.recordingPath = RenderPath(queue: offscreenCommandQueue, textureCache: recordingCache)
+        self.replayPath = RenderPath(queue: offscreenCommandQueue, textureCache: replayCache)
 
         // Pre-warm common SDR/HDR pipelines off the main thread so startup stays snappy
         // and first-use transitions (Sharpness, P3/HDR color conversion, Smooth/Pixel NV12)

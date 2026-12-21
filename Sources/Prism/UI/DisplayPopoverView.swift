@@ -274,14 +274,25 @@ struct DisplayPopoverView: View {
                 )
                 .help("Fit keeps the full image visible; Fill zooms to cover the window; Integer locks crisp 1×/2×/3× pixel multiples")
 
+                let metalFXSupported = engine.renderer?.isMetalFXSupported ?? false
+                let availableFilters = ScalingFilter.allCases.filter { $0 != .metalFX || metalFXSupported }
+                let filterTitle = (display.scalingFilter == .metalFX && !metalFXSupported)
+                    ? "Bicubic (MetalFX Unavailable)"
+                    : display.scalingFilter.label
                 PopoverDropdownRow(
                     label: "Filter",
-                    title: display.scalingFilter.label,
-                    options: ScalingFilter.allCases.map { DropdownMenuOption(value: $0, title: $0.label) },
+                    title: filterTitle,
+                    options: availableFilters.map { DropdownMenuOption(value: $0, title: $0.label) },
                     selection: $display.scalingFilter,
                     menuWidth: 158
                 )
                 .help("Bicubic sharpens HD menus, Smooth softens scaled video, Pixel preserves crisp pixel art, and MetalFX uses Apple GPU spatial upscaling (up to 2×) for cleaner edges at higher GPU cost")
+
+                if display.scalingFilter == .metalFX && !metalFXSupported {
+                    Text("MetalFX is unavailable on this GPU; falling back to Bicubic.")
+                        .font(.caption2)
+                        .foregroundStyle(DesignSurfaceTokens.subtleText(for: colorScheme))
+                }
 
                 let isPixelFilter = display.scalingFilter == .pixel
                 VStack(alignment: .leading, spacing: 2) {
@@ -425,6 +436,7 @@ struct DisplayPopoverView: View {
                         }
                         .buttonStyle(.plain)
                         .foregroundStyle(.secondary)
+                        .accessibilityLabel("Cancel saving configuration")
                         .help("Cancel")
                     }
                 }

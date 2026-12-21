@@ -3,10 +3,10 @@
 <head>
     <meta charset="utf-8" />
     <meta name="AppleTitle" content="Telemetry HUD, Settings &amp; Troubleshooting" />
-    <meta name="description" content="Inspect live performance telemetry, Settings (⌘,), Keep Display Awake, keyboard shortcuts, and troubleshooting." />
+    <meta name="description" content="Inspect live telemetry, Settings (⌘,), Keep Display Awake, keyboard shortcuts, and troubleshooting." />
     <meta name="robots" content="anchors" />
     <title>Chapter 7: Telemetry HUD, Settings &amp; Troubleshooting</title>
-    <link rel="stylesheet" href="style.css?v=2" />
+    <link rel="stylesheet" href="style.css?v=3" />
 </head>
 <body>
     <a name="chapter-7"></a>
@@ -19,19 +19,28 @@
     <h1>Chapter 7: Telemetry HUD, Settings &amp; Troubleshooting</h1>
 
     <h2>Telemetry HUD (<kbd>&#8984;I</kbd>) &amp; Debug Telemetry</h2>
-    <p>Press <kbd>&#8984;I</kbd> to toggle the compact overlay showing live capture health:</p>
+
+    <figure class="visual-aid">
+        <img src="images/shot-hud-debug.jxl" width="1400" height="787" alt="Prism Capture live window with full Debug Telemetry HUD expanded showing frame delta, peak GPU time, render path, and audio diagnostics" />
+        <figcaption>Expanded Debug Telemetry HUD (<kbd>&#8984;I</kbd> + <em>View &rarr; Show Debug Telemetry</em>) showing frame deltas, render path, and audio counters.</figcaption>
+    </figure>
+
     <ul>
-        <li><strong>Standard Metrics:</strong> Live FPS vs. target FPS, active resolution and FourCC pixel format, estimated USB wire bandwidth, USB link tier, HDR badge, GPU render time, capture delivery latency, dropped frames, <code>Rec Drops</code> (when recording), and status pills for <code>VSync</code>, <code>MetalFX</code>, <code>Replay</code>, and <code>Auto Comp</code>.</li>
-        <li><strong>Debug Telemetry:</strong> Enable <em>View &rarr; Show Debug Telemetry</em> (or in Settings <kbd>&#8984;,</kbd>) to add frame interval deltas, 3-second peak latency/render readings, active GPU render path (<em>Direct YUV</em>, <em>Direct RGB</em>, <em>2-Stage RGB</em>, or <em>MetalFX 2&times;</em>), mailbox superseded frames, VSync trim, and <code>Render Skips</code> counts.</li>
+        <li><strong>Standard Metrics:</strong> Hover any metric for an explanatory tooltip. Shows FPS vs. target, resolution/FourCC, bandwidth, USB link tier, HDR badge, GPU render time, delivery latency, drops, <code>Rec Drops</code>, and status pills (<code>VSync</code>, <code>MetalFX</code> when upscaling or <code>MetalFX (1:1)</code> when idle, <code>Replay</code>, <code>Auto Comp</code>).</li>
+        <li><strong>Debug Telemetry:</strong> Enable in <em>View &rarr; Show Debug Telemetry</em> or Settings for frame interval deltas, 3-second peaks, active GPU render path, mailbox skips, VSync trim, and <code>Render Skips</code>.</li>
     </ul>
 
+    <figure class="visual-aid">
+        <img src="images/ch7-hud-anatomy.svg" width="700" height="310" alt="Annotated Telemetry HUD mockup labeling FPS, USB tier, HDR badge, resolution, drops, status pills, and Debug Telemetry row" />
+        <figcaption>Watch for an orange <code>USB 2.0</code> badge or rising <code>Rec Drops</code> during live capture.</figcaption>
+    </figure>
+
     <h2>Settings (<kbd>&#8984;,</kbd>)</h2>
-    <p>Open Settings via <em>Prism Capture &rarr; Settings&hellip;</em>, <kbd>&#8984;,</kbd>, or the gear icon on the Home screen to configure:</p>
     <ul>
-        <li><strong>Appearance:</strong> <em>Auto</em> (follows macOS), <em>Dark</em>, or <em>Light</em> theme, plus <strong>Accent Color</strong> (<em>System</em> or Prism optical presets).</li>
-        <li><strong>Capture Behavior:</strong> <strong>Keep Display Awake</strong> (<kbd>&#8997;&#8984;K</kbd>, enabled by default so macOS never dims or sleeps during controller play), <strong>Automatic Latency Compensator</strong>, HUD/Debug defaults, and <strong>Float on Top</strong>.</li>
-        <li><strong>Sources:</strong> Show or hide individual video sources from the Home screen and control bar source menu without affecting saved presets or an active capture session.</li>
-        <li><strong>Recording, Screenshots &amp; Instant Replay:</strong> Default codec, bitrate, screenshot format, <em>Apply Filters &amp; Color</em> toggles, Replay buffer duration, and default Save Folder.</li>
+        <li><strong>Appearance:</strong> <em>Auto / Dark / Light</em> theme, <strong>Accent Color</strong>, and <strong>Animated Home Backdrop</strong>.</li>
+        <li><strong>Behavior:</strong> <strong>Keep Display Awake</strong> (<kbd>&#8997;&#8984;K</kbd>), <strong>Automatic Latency Compensator</strong>, HUD/Debug defaults, and <strong>Float on Top</strong>.</li>
+        <li><strong>Sources:</strong> Show or hide video sources from Home and the control bar without affecting presets or active capture.</li>
+        <li><strong>Capture Defaults:</strong> Codec, bitrate, screenshot format, <em>Apply Filters &amp; Color</em> toggles, Replay duration, and Save Folder.</li>
     </ul>
 
     <h2>Keyboard Shortcuts</h2>
@@ -62,12 +71,12 @@
 
     <h2>Troubleshooting</h2>
     <ul>
-        <li><strong>Capture card does not appear:</strong> Confirm Camera permission is granted in <em>System Settings &rarr; Privacy &amp; Security &rarr; Camera</em>, reconnect the USB cable, and press <kbd>&#8984;R</kbd> to refresh devices.</li>
-        <li><strong>Orange <code>USB 2.0</code> badge or lower FPS than expected:</strong> Your cable or hub negotiated USB 2.0 (480 Mbps). Plug directly into a USB-C / Thunderbolt port on your Mac using a 5 Gbps+ data cable.</li>
-        <li><strong>Washed-out grays or crushed blacks:</strong> In <strong>Display</strong>, switch <strong>Color Range</strong> between <em>Limited (16&ndash;235)</em> and <em>Full (0&ndash;255)</em> to match your console or PC HDMI output.</li>
-        <li><strong>Audio slightly ahead of video:</strong> Open the <strong>Audio</strong> popover and increase <strong>Audio Sync Delay</strong> (<code>0&ndash;250 ms</code>) to compensate for external scaler or display latency.</li>
-        <li><strong>No audio from capture card:</strong> Check Microphone permission in <em>System Settings</em>, verify the Audio popover's <strong>Input Device</strong> is not set to <em>None</em>, and make sure monitoring is unmuted (<kbd>&#8679;&#8984;M</kbd>).</li>
-        <li><strong>Custom <code>.metal</code> shader not visible in HDR:</strong> Custom <code>.metal</code> shaders are automatically bypassed when an HDR10 or HLG signal is active. Switch Color Space to an SDR mode (such as <em>Rec. 709</em> or <em>Display P3</em>) to preview custom <code>.metal</code> shaders.</li>
+        <li><strong>Card not listed:</strong> Check <em>System Settings &rarr; Privacy &amp; Security &rarr; Camera</em>, reconnect USB, and press <kbd>&#8984;R</kbd>.</li>
+        <li><strong>Orange <code>USB 2.0</code> badge or low FPS:</strong> Plug directly into a USB-C / Thunderbolt port with a 5 Gbps+ data cable.</li>
+        <li><strong>Washed-out grays or crushed blacks:</strong> Switch <strong>Color Range</strong> between <em>Limited (16&ndash;235)</em> and <em>Full (0&ndash;255)</em> in <strong>Display</strong>.</li>
+        <li><strong>Audio ahead of video:</strong> Increase <strong>Audio Sync Delay</strong> (<code>0&ndash;250 ms</code>) in <strong>Audio</strong>.</li>
+        <li><strong>No audio:</strong> Check Microphone permission, verify <strong>Input Device</strong> isn&rsquo;t <em>None</em>, and unmute (<kbd>&#8679;&#8984;M</kbd>).</li>
+        <li><strong>Custom <code>.metal</code> shader missing in HDR:</strong> Custom shaders are bypassed in HDR10/HLG; switch to an SDR color space (e.g. <em>Rec. 709</em> or <em>Display P3</em>).</li>
     </ul>
     <script src="sidebar.js"></script>
 </body>

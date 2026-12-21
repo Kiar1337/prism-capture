@@ -780,4 +780,19 @@ extension PrismTests {
         #expect(engine.notices.contains { $0.severity == .error && $0.message == "Disk write failed." })
         #expect(engine.activeNotice?.severity == .error)
     }
+
+    @Test("RecordingConfig rejects non-file URLs in customDirectory on assignment and decode")
+    func recordingConfigRejectsNonFileURLs() throws {
+        var config = RecordingConfig(customDirectory: URL(string: "https://example.com/captures"))
+        #expect(config.customDirectory == nil)
+        #expect(config.effectiveDirectory == RecordingManager.defaultCaptureDirectory)
+
+        config.customDirectory = URL(string: "https://example.com/other")
+        #expect(config.customDirectory == nil)
+
+        let json = Data(#"{"customDirectory":"https://example.com/remote"}"#.utf8)
+        let decoded = try JSONDecoder().decode(RecordingConfig.self, from: json)
+        #expect(decoded.customDirectory == nil)
+        #expect(decoded.effectiveDirectory == RecordingManager.defaultCaptureDirectory)
+    }
 }

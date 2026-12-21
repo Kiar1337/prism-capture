@@ -31,8 +31,8 @@ protocol PixelBufferSink: AnyObject {
 }
 
 enum AssetWriterBridge {
-    static func start(_ writer: AVAssetWriter, errorDomain: String) throws {
-        if #available(macOS 26.0, *) {
+    static func start(_ writer: AVAssetWriter, errorDomain: String, forceLegacy: Bool = false) throws {
+        if !forceLegacy, #available(macOS 26.0, *) {
             try writer.start()
         } else {
             guard writer.startWriting() else {
@@ -48,7 +48,8 @@ enum AssetWriterBridge {
     static func makeSampleBufferSink(
         writer: AVAssetWriter,
         input: AVAssetWriterInput,
-        expectsRealTime: Bool
+        expectsRealTime: Bool,
+        forceLegacy: Bool = false
     ) -> (any SampleBufferSink)? {
         guard writer.canAdd(input) else { return nil }
         // Even on macOS 26–27 where `expectsMediaDataInRealTime` is deprecated in favor of
@@ -56,7 +57,7 @@ enum AssetWriterBridge {
         // interleaving backpressure; leaving it false drops >50% of video frames when recording
         // video + audio together.
         input.expectsMediaDataInRealTime = expectsRealTime
-        if #available(macOS 26.0, *) {
+        if !forceLegacy, #available(macOS 26.0, *) {
             let receiver = writer.inputReceiver(for: input)
             return ModernSampleBufferSink(receiver: receiver)
         } else {
@@ -70,13 +71,14 @@ enum AssetWriterBridge {
         input: AVAssetWriterInput,
         pixelFormat: OSType,
         width: Int,
-        height: Int
+        height: Int,
+        forceLegacy: Bool = false
     ) -> (any PixelBufferSink)? {
         guard writer.canAdd(input) else { return nil }
         // Required on macOS 26–27 as well as 14–25 so multi-track video+audio interleaving
         // does not throttle `PixelBufferReceiver.appendImmediately`.
         input.expectsMediaDataInRealTime = true
-        if #available(macOS 26.0, *) {
+        if !forceLegacy, #available(macOS 26.0, *) {
             var attrs = CVPixelBufferCreationAttributes(
                 pixelFormatType: CVPixelFormatType(rawValue: pixelFormat),
                 size: CVImageSize(width: width, height: height),
@@ -84,7 +86,12 @@ enum AssetWriterBridge {
             )
             attrs.backing = .ioSurface
             let receiver = writer.inputPixelBufferReceiver(for: input, pixelBufferAttributes: attrs)
-            return ModernPixelBufferSink(receiver: receiver)
+            return ModernPixelBufferSink(
+                receiver: receiver,
+                pixelFormat: pixelFormat,
+                width: width,
+                height: height
+            )
         } else {
             writer.add(input)
             let attrs: [String: Any] = [
@@ -132,23 +139,36 @@ private final class ModernSampleBufferSink: SampleBufferSink {
 @available(macOS 26.0, *)
 private final class ModernPixelBufferSink: PixelBufferSink {
     private let receiver: AVAssetWriterInput.PixelBufferReceiver
+    private let pool: CVPixelBufferPool?
 
-    init(receiver: AVAssetWriterInput.PixelBufferReceiver) {
+    init(
+        receiver: AVAssetWriterInput.PixelBufferReceiver,
+        pixelFormat: OSType,
+        width: Int,
+        height: Int
+    ) {
         self.receiver = receiver
+        let pixelAttrs: [CFString: Any] = [
+            kCVPixelBufferPixelFormatTypeKey: pixelFormat,
+            kCVPixelBufferWidthKey: width,
+            kCVPixelBufferHeightKey: height,
+            kCVPixelBufferMetalCompatibilityKey: true,
+            kCVPixelBufferIOSurfacePropertiesKey: [:] as CFDictionary
+        ]
+        var createdPool: CVPixelBufferPool?
+        CVPixelBufferPoolCreate(kCFAllocatorDefault, nil, pixelAttrs as CFDictionary, &createdPool)
+        self.pool = createdPool
     }
 
     var isReadyForImmediateAppend: Bool { true }
 
     func makePixelBuffer() -> CVPixelBuffer? {
-        guard let pool = receiver.pixelBufferPool,
-              let mutable = try? pool.makeMutablePixelBuffer() else {
+        guard let pool else { return nil }
+        var pixelBuffer: CVPixelBuffer?
+        guard CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, pool, &pixelBuffer) == kCVReturnSuccess else {
             return nil
         }
-        var extracted: CVPixelBuffer?
-        mutable.withUnsafeBuffer { pixelBuffer in
-            extracted = pixelBuffer
-        }
-        return extracted
+        return pixelBuffer
     }
 
     func appendImmediately(_ pixelBuffer: CVPixelBuffer, with presentationTime: CMTime) throws -> Bool {

@@ -10,8 +10,14 @@ let package = Package(
         .executable(name: "Prism", targets: ["Prism"])
     ],
     targets: [
+        .target(
+            name: "PrismAtomics",
+            path: "Sources/PrismAtomics",
+            publicHeadersPath: "include"
+        ),
         .executableTarget(
             name: "Prism",
+            dependencies: ["PrismAtomics"],
             path: "Sources/Prism",
             resources: [
                 .copy("Rendering/Shaders.metal")
