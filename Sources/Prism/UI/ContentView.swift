@@ -14,7 +14,9 @@ struct ContentView: View {
     @State private var hideCursorTask: Task<Void, Never>?
     @State private var savedToastURL: URL?
     @State private var toastMessage: String?
-    @State private var toastTask: Task<Void, Never>?
+    @State private var hudSize = CGSize.zero
+    @State private var contentWidth: CGFloat = 0
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var selectedLauncherDeviceID: String?
     @State private var pendingFormatID: String?
     @State private var pendingFormatGoal: FormatFilterGoal = .all
@@ -115,10 +117,12 @@ struct ContentView: View {
                     renderer: engine.renderer,
                     display: settings.display,
                     hdrSignalDetected: engine.isHDRSignalDetected,
-                    displayP3SignalDetected: engine.isDisplayP3SignalDetected,
-                    frameSource: engine.previewDisplayLinkSource
+                    displayP3SignalDetected: engine.isDisplayP3SignalDetected
                 )
                 .ignoresSafeArea()
+                if !engine.isRunning, let message = engine.captureFailureMessage {
+                    CaptureFailureView(message: message)
+                }
                 #if PRISM_DEMO
                 if DemoModeConfig.active != nil && engine.demoVideoFadeOpacity < 1.0 {
                     Color.black
@@ -127,76 +131,6 @@ struct ContentView: View {
                         .allowsHitTesting(false)
                 }
                 #endif
-            }
-
-            // Structured subsystem notice banner (preserves notices across subsystems)
-            if let notice = engine.activeNotice, engine.permissionState != .denied {
-                let extraCount = max(0, engine.notices.count - 1)
-                let iconName: String = switch notice.severity {
-                case .error: "exclamationmark.triangle.fill"
-                case .warning: "exclamationmark.circle.fill"
-                case .info: "info.circle.fill"
-                }
-                let iconColor: Color = switch notice.severity {
-                case .error: .red
-                case .warning: .orange
-                case .info: .white
-                }
-                let bannerTint: Color = switch notice.severity {
-                case .error: .red
-                case .warning: .orange
-                case .info: .blue
-                }
-                VStack {
-                    HStack(spacing: 8) {
-                        Image(systemName: iconName)
-                            .foregroundStyle(iconColor)
-                            .symbolRenderingMode(.hierarchical)
-                        Text(notice.message)
-                            .font(.callout.weight(.medium))
-                            .foregroundStyle(.white)
-                            .lineLimit(2)
-                        if let revealURL = notice.revealURL {
-                            Button("Show") {
-                                NSWorkspace.shared.activateFileViewerSelecting([revealURL])
-                                engine.dismissNotice(id: notice.id)
-                            }
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(.white)
-                            .padding(.horizontal, 9)
-                            .padding(.vertical, 3)
-                            .background(.white.opacity(0.22), in: Capsule())
-                            .buttonStyle(.plain)
-                            .help("Reveal saved file in Finder")
-                        }
-                        if extraCount > 0 {
-                            Text("+\(extraCount)")
-                                .font(.caption2.weight(.bold).monospacedDigit())
-                                .foregroundStyle(.white)
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 2)
-                                .background(.black.opacity(0.28), in: Capsule())
-                        }
-                        if notice.isDismissible {
-                            Button {
-                                engine.dismissNotice(id: notice.id)
-                            } label: {
-                                Image(systemName: "xmark.circle.fill")
-                                    .foregroundStyle(.white.opacity(0.8))
-                            }
-                            .buttonStyle(.plain)
-                            .accessibilityLabel("Dismiss notice")
-                            .help("Dismiss notice")
-                        }
-                    }
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 8)
-                    .modifier(LiquidGlassNoticeBannerModifier(tint: bannerTint))
-                    .environment(\.colorScheme, .dark)
-                    .padding(.top, 38)
-                    .padding(.horizontal, 20)
-                    Spacer()
-                }
             }
 
             // Latency Telemetry HUD
@@ -213,6 +147,7 @@ struct ContentView: View {
                             showDebugInfo: settings.showDebugHUD,
                             onOpenDiagnostics: { settings.showDiagnosticsSheet = true }
                         )
+                        .onGeometryChange(for: CGSize.self) { $0.size } action: { hudSize = $0 }
                         Spacer()
                     }
                     Spacer()
@@ -273,57 +208,15 @@ struct ContentView: View {
                 }
             }
 
-            // Saved Media / Clipboard Toast
-            if savedToastURL != nil || toastMessage != nil {
-                VStack {
-                    HStack {
-                        Spacer()
-                        if let savedURL = savedToastURL {
-                            Button {
-                                NSWorkspace.shared.activateFileViewerSelecting([savedURL])
-                                savedToastURL = nil
-                            } label: {
-                                HStack(spacing: 8) {
-                                    Image(systemName: "checkmark.circle.fill")
-                                        .foregroundStyle(.green)
-                                    Text("Saved \(savedURL.lastPathComponent)")
-                                        .font(.caption.weight(.medium))
-                                    Text("Show")
-                                        .font(.caption.bold())
-                                        .foregroundStyle(prismAccent)
-                                }
-                                .padding(.horizontal, 12)
-                                .padding(.vertical, 8)
-                                .modifier(LiquidGlassHUDModifier())
-                            }
-                            .buttonStyle(.plain)
-                            .help("Reveal saved capture in Finder")
-                        } else if let message = toastMessage {
-                            HStack(spacing: 8) {
-                                Image(systemName: "checkmark.circle.fill")
-                                    .foregroundStyle(.green)
-                                Text(message)
-                                    .font(.caption.weight(.medium))
-                            }
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 8)
-                            .modifier(LiquidGlassHUDModifier())
-                        }
-                    }
-                    Spacer()
-                }
-                .padding(.top, 12)
-                .padding(.trailing, 14)
-                .ignoresSafeArea()
-                .environment(\.colorScheme, engine.selectedVideoDeviceID != nil ? .dark : colorScheme)
-                .transition(.opacity.combined(with: .move(edge: .top)))
-            }
+            notifications
         }
         .background(
             WindowChromeAccessor(
                 alwaysOnTop: settings.alwaysOnTop,
                 showTrafficLights: shouldShowChrome,
                 isCapturing: engine.selectedVideoDeviceID != nil,
+                startInFullScreen: settings.startInFullScreen,
+                isReconnect: engine.didResumeAfterReconnect,
                 onWindowClose: {
                     launcherPreview.stop()
                     engine.selectVideoDevice(id: nil)
@@ -363,27 +256,11 @@ struct ContentView: View {
                 toastMessage = nil
                 savedToastURL = newURL
             }
-            toastTask?.cancel()
-            toastTask = Task {
-                try? await Task.sleep(for: .seconds(4))
-                guard !Task.isCancelled else { return }
-                withAnimation(.easeInOut(duration: 0.2)) {
-                    savedToastURL = nil
-                }
-            }
         }
         .onChange(of: engine.clipboardCopyCount) { _, _ in
             withAnimation(.easeInOut(duration: 0.2)) {
                 savedToastURL = nil
                 toastMessage = "Copied Frame to Clipboard"
-            }
-            toastTask?.cancel()
-            toastTask = Task {
-                try? await Task.sleep(for: .seconds(2.2))
-                guard !Task.isCancelled else { return }
-                withAnimation(.easeInOut(duration: 0.2)) {
-                    toastMessage = nil
-                }
             }
         }
         .onChange(of: isPopoverOpen) { _, open in
@@ -468,13 +345,7 @@ struct ContentView: View {
             #endif
         }
         .onChange(of: settings.showHUD) { _, _ in
-            engine.collectAudioDiagnostics = settings.showHUD && (settings.showDebugHUD || engine.adaptiveAudioLatencyEnabled)
-        }
-        .onChange(of: settings.showDebugHUD) { _, _ in
-            engine.collectAudioDiagnostics = settings.showHUD && (settings.showDebugHUD || engine.adaptiveAudioLatencyEnabled)
-        }
-        .onChange(of: engine.adaptiveAudioLatencyEnabled) { _, _ in
-            engine.collectAudioDiagnostics = settings.showHUD && (settings.showDebugHUD || engine.adaptiveAudioLatencyEnabled)
+            engine.collectAudioDiagnostics = settings.showHUD
         }
         .task {
             #if PRISM_DEMO
@@ -489,7 +360,7 @@ struct ContentView: View {
             profileStore.onPersistenceError = { [weak engineRef] message in
                 engineRef?.postNotice(message, source: .system, severity: .warning)
             }
-            engine.collectAudioDiagnostics = settings.showHUD && (settings.showDebugHUD || engine.adaptiveAudioLatencyEnabled)
+            engine.collectAudioDiagnostics = settings.showHUD
             engine.recordingConfig.colorSpaceMode = settings.display.colorSpaceMode
             reloadCustomEffectAssets()
             await engine.start()
@@ -509,6 +380,80 @@ struct ContentView: View {
             settings.saveNow(currentPreferences)
             #endif
         }
+    }
+
+    // MARK: - Notifications
+
+    /// Everything Prism tells the user appears in this one corner, in the same style as the HUD.
+    private var notifications: some View {
+        VStack(alignment: .trailing, spacing: 8) {
+            if let notice = engine.activeNotice, engine.permissionState != .denied {
+                NoticeCard(
+                    icon: notice.severity.icon,
+                    tint: notice.severity.tint(accent: prismAccent),
+                    message: notice.message,
+                    action: notice.revealURL.map { url in
+                        NoticeCard.Action(title: "Show", help: "Reveal saved file in Finder") {
+                            NSWorkspace.shared.activateFileViewerSelecting([url])
+                            engine.dismissNotice(id: notice.id)
+                        }
+                    },
+                    moreCount: engine.notices.count - 1,
+                    onDismiss: notice.isDismissible ? { engine.dismissNotice(id: notice.id) } : nil,
+                    onIgnored: notice.isDismissible ? { engine.hideIgnoredNotice(id: notice.id) } : nil
+                )
+                .id(notice.id)
+                .transition(noticeTransition)
+            }
+            if let savedToastURL {
+                NoticeCard(
+                    icon: "checkmark.circle.fill",
+                    tint: .green,
+                    message: "Saved \(savedToastURL.lastPathComponent)",
+                    action: NoticeCard.Action(title: "Show", help: "Reveal saved capture in Finder") {
+                        NSWorkspace.shared.activateFileViewerSelecting([savedToastURL])
+                        self.savedToastURL = nil
+                    },
+                    onDismiss: { self.savedToastURL = nil },
+                    onIgnored: { self.savedToastURL = nil }
+                )
+                .id(savedToastURL)
+                .transition(noticeTransition)
+            } else if let toastMessage {
+                NoticeCard(
+                    icon: "checkmark.circle.fill",
+                    tint: .green,
+                    message: toastMessage,
+                    onDismiss: { self.toastMessage = nil },
+                    onIgnored: { self.toastMessage = nil }
+                )
+                .id(engine.clipboardCopyCount)
+                .transition(noticeTransition)
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
+        .padding(.top, noticeTopPadding)
+        .padding(.trailing, 14)
+        .ignoresSafeArea()
+        .environment(\.colorScheme, engine.selectedVideoDeviceID != nil ? .dark : colorScheme)
+        .animation(.easeInOut(duration: 0.25), value: engine.activeNotice)
+        .animation(.easeInOut(duration: 0.25), value: savedToastURL)
+        .animation(.easeInOut(duration: 0.25), value: toastMessage)
+        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { contentWidth = $0 }
+    }
+
+    private var noticeTransition: AnyTransition {
+        reduceMotion ? .opacity : .move(edge: .trailing).combined(with: .opacity)
+    }
+
+    /// In a narrow window notifications go below the HUD instead of over it.
+    private var noticeTopPadding: CGFloat {
+        let hudTop: CGFloat = shouldShowChrome ? 32 : 12
+        let isHUDInTheWay = settings.showHUD && engine.isRunning
+            && contentWidth < hudSize.width + NoticeCard.maxWidth + 42
+        if isHUDInTheWay { return hudTop + hudSize.height + 10 }
+        let isFrozenButtonInTheWay = engine.isRunning && engine.isVideoFrozen && contentWidth < 1000
+        return isFrozenButtonInTheWay ? 52 : 12
     }
 
     private var currentPreferences: AppPreferences {

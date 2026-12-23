@@ -207,7 +207,9 @@ struct SecurityHardeningTests {
             replayEnabled: true,
             replayDurationSeconds: 30,
             replaySuspendedForMemory: false,
-            nonDefaultSettings: ["scalingFilter=MetalFX"]
+            nonDefaultSettings: ["scalingFilter=MetalFX"],
+            isFullScreen: true,
+            vsyncEnabled: false
         )
 
         let pb = NSPasteboard.withUniqueName()
@@ -224,6 +226,7 @@ struct SecurityHardeningTests {
         #expect(maskedReport.contains("## Recent Logs (Last 15 min)"))
         #expect(pb.string(forType: .string) == nil)
 
+        #expect(maskedReport.contains("- Preview: Full screen, VSync off"))
         let namedReport = DiagnosticsReportBuilder.render(snapshot: snapshot, recentLogs: [], includeDeviceNames: true)
         #expect(namedReport.contains("Alex's Personal Cam Link"))
 

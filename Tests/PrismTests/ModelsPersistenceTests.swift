@@ -204,6 +204,24 @@ extension PrismTests {
         #expect(CaptureProfileStore.matchingDevice(for: profile, in: [otherBus])?.id == otherBus.id)
     }
 
+    @Test("Presets remember whether Prism picked the format; older presets count as chosen")
+    func presetFormatChoice() throws {
+        let profile = SavedCaptureProfile(
+            name: "Console", deviceID: "card", deviceName: "Card", formatID: "1080p60",
+            isFormatAutomatic: true, formatSummary: "1080p60", audioDeviceID: nil, volume: 1,
+            display: DisplaySettings()
+        )
+        let data = try JSONEncoder().encode(profile)
+        #expect(try JSONDecoder().decode(SavedCaptureProfile.self, from: data).isFormatAutomatic)
+
+        var older = try #require(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        older["isFormatAutomatic"] = nil
+        let olderData = try JSONSerialization.data(withJSONObject: older)
+        let decoded = try JSONDecoder().decode(SavedCaptureProfile.self, from: olderData)
+        #expect(!decoded.isFormatAutomatic)
+        #expect(decoded.formatID == "1080p60")
+    }
+
     @Test("LatencyTracker preserves smoothed GPU render time when skipped frames pass nil")
     func latencyTrackerIgnoresNilRenderDuration() {
         let tracker = LatencyTracker()
@@ -241,6 +259,7 @@ extension PrismTests {
         var prefs = AppPreferences()
         prefs.showHUD = false
         prefs.alwaysOnTop = true
+        prefs.startInFullScreen = true
         prefs.preventDisplaySleep = false
         prefs.autoBandwidthAdaptation = false
         prefs.volume = 1.5
@@ -275,6 +294,7 @@ extension PrismTests {
         let emptyDecoded = try JSONDecoder().decode(AppPreferences.self, from: Data("{}".utf8))
         #expect(emptyDecoded == AppPreferences())
         #expect(emptyDecoded.preventDisplaySleep == true)
+        #expect(emptyDecoded.startInFullScreen == false)
 
         let awakeOpts = CaptureEngine.activityOptions(preventDisplaySleep: true)
         #expect(awakeOpts.contains(.idleDisplaySleepDisabled))
@@ -708,6 +728,28 @@ extension PrismTests {
         #expect(model.hiddenVideoSources == [HiddenVideoSource(id: "unplugged-2", name: "Old USB Dongle")])
     }
 
+    @Test("Start in full screen applies only to captures the user starts, and survives the settings model")
+    @MainActor
+    func startInFullScreenPolicy() {
+        func enters(_ enabled: Bool, was: Bool, now: Bool, reconnect: Bool = false, full: Bool = false) -> Bool {
+            WindowChromeAccessor.shouldEnterFullScreen(
+                enabled: enabled, wasCapturing: was, isCapturing: now, isReconnect: reconnect, isFullScreen: full
+            )
+        }
+        #expect(enters(true, was: false, now: true))
+        #expect(!enters(false, was: false, now: true))
+        #expect(!enters(true, was: true, now: true))
+        #expect(!enters(true, was: true, now: false))
+        #expect(!enters(true, was: false, now: true, reconnect: true))
+        #expect(!enters(true, was: false, now: true, full: true))
+
+        var prefs = AppPreferences()
+        prefs.startInFullScreen = true
+        let model = SettingsModel(preferences: prefs)
+        #expect(model.startInFullScreen)
+        #expect(model.preferences(with: CaptureEngine()).startInFullScreen)
+    }
+
     @Test("CaptureProfileStore preserves newer schemaVersion files read-only instead of downgrading to v1")
     @MainActor
     func profileStoreDoesNotDowngradeNewerSchemaVersion() throws {
@@ -796,39 +838,18 @@ extension PrismTests {
         #expect(decoded.effectiveDirectory == RecordingManager.defaultCaptureDirectory)
     }
 
-    @Test("P3 regression: useMetalDisplayLink persists flat, defaults false, and obeys VSync gate")
-    func useMetalDisplayLinkPersistenceAndGate() throws {
-        // Legacy JSON missing key
-        let legacy = try JSONDecoder().decode(AppPreferences.self, from: Data("{}".utf8))
-        #expect(!legacy.display.useMetalDisplayLink)
-        #expect(!legacy.display.isMetalDisplayLinkActive)
-
-        // Corrupt type falls back to false
-        let corrupt = try JSONDecoder().decode(
+    @Test("Preferences saved with the removed display-link option still load and drop its key")
+    func removedDisplayLinkKeyIsIgnored() throws {
+        let saved = try JSONDecoder().decode(
             AppPreferences.self,
-            from: Data(#"{"useMetalDisplayLink":"invalid","vsyncEnabled":true}"#.utf8)
+            from: Data(#"{"useMetalDisplayLink":true,"vsyncEnabled":true,"sharpness":0.5}"#.utf8)
         )
-        #expect(!corrupt.display.useMetalDisplayLink)
-        #expect(!corrupt.display.isMetalDisplayLinkActive)
+        #expect(saved.display.vsyncEnabled)
+        #expect(saved.display.sharpness == 0.5)
 
-        // Flat top-level round-trip
-        var prefs = AppPreferences()
-        prefs.display.vsyncEnabled = true
-        prefs.display.useMetalDisplayLink = true
-        let encoded = try JSONEncoder().encode(prefs)
+        let encoded = try JSONEncoder().encode(saved)
         let dict = try #require(JSONSerialization.jsonObject(with: encoded) as? [String: Any])
-        #expect(dict["useMetalDisplayLink"] as? Bool == true)
-        #expect(dict["display"] == nil)
-
-        let roundTripped = try JSONDecoder().decode(AppPreferences.self, from: encoded)
-        #expect(roundTripped.display.useMetalDisplayLink)
-        #expect(roundTripped.display.isMetalDisplayLinkActive)
-
-        // Gate truth table
-        var d = DisplaySettings()
-        d.vsyncEnabled = false; d.useMetalDisplayLink = false; #expect(!d.isMetalDisplayLinkActive)
-        d.vsyncEnabled = false; d.useMetalDisplayLink = true;  #expect(!d.isMetalDisplayLinkActive)
-        d.vsyncEnabled = true;  d.useMetalDisplayLink = false; #expect(!d.isMetalDisplayLinkActive)
-        d.vsyncEnabled = true;  d.useMetalDisplayLink = true;  #expect(d.isMetalDisplayLinkActive)
+        #expect(dict["useMetalDisplayLink"] == nil)
+        #expect(dict["vsyncEnabled"] as? Bool == true)
     }
 }

@@ -18,6 +18,24 @@ public struct OverlayDisplay: Sendable, Equatable {
     }
 }
 
+/// Rules for the cable latency test, where a Mac video output feeds the capture card.
+public enum LatencyCableTest {
+    /// Flashes after which the test gives up if the capture card hasn't shown any of them.
+    static let flashesBeforeGivingUp = 3
+
+    static let notSeenMessage = "Your capture card isn't seeing this display. Check that the cable goes into the card's HDMI input, that this card is the source in Prism, and that you chose the right display."
+
+    /// Displays that could be a capture card: never a built-in screen, and never the only display.
+    public static func eligibleDisplayIndices(isBuiltIn: [Bool]) -> [Int] {
+        guard isBuiltIn.count > 1 else { return [] }
+        return isBuiltIn.indices.filter { !isBuiltIn[$0] }
+    }
+
+    public static func shouldGiveUp(flashes: Int, detected: Int) -> Bool {
+        detected == 0 && flashes >= flashesBeforeGivingUp
+    }
+}
+
 /// Summary statistics (median, linear-interpolated P95, min, max) for a series of latency samples in ms.
 public struct LatencyDistribution: Sendable, Equatable {
     public let sampleCount: Int

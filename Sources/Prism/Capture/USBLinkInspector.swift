@@ -65,12 +65,15 @@ public enum USBLinkInspector {
         public let productID: UInt16
     }
 
-    /// macOS UVC AVCaptureDevice.uniqueID typically encodes `0x<8-hex-locationID><4-hex-vid><4-hex-pid>`.
+    /// macOS UVC AVCaptureDevice.uniqueID encodes `0x<locationID><4-hex-vid><4-hex-pid>`. The number is
+    /// not zero-padded, so a card at location `0x02100000` reports 15 digits instead of 16.
     public static func parseAVCaptureUniqueID(_ uniqueID: String) -> ParsedUniqueID? {
-        let hex = uniqueID.hasPrefix("0x") || uniqueID.hasPrefix("0X")
-            ? String(uniqueID.dropFirst(2))
-            : uniqueID
-        guard hex.count == 16,
+        let hasPrefix = uniqueID.hasPrefix("0x") || uniqueID.hasPrefix("0X")
+        let hex = hasPrefix ? String(uniqueID.dropFirst(2)) : uniqueID
+        // At least one location digit must precede the 8 VID/PID digits. Without the prefix, only the
+        // full width counts, so an unrelated hex-looking name is never taken for a USB ID.
+        guard hasPrefix ? (9...16).contains(hex.count) : hex.count == 16,
+              hex.allSatisfy(\.isHexDigit),
               let value = UInt64(hex, radix: 16) else {
             return nil
         }

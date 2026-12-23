@@ -672,6 +672,8 @@ extension CaptureEngine {
             deliveryLatencyMs: 3.4,
             instantDeliveryLatencyMs: 3.2,
             peakDeliveryLatencyMs: 4.1,
+            screenLatencyMs: 18.9,
+            peakScreenLatencyMs: 21.0,
             droppedFrames: 0,
             mailboxSupersededFrames: 0,
             vsyncSkippedFrames: 0,
@@ -681,6 +683,7 @@ extension CaptureEngine {
             activePixelFormat: "420v",
             renderPathLabel: "Direct YUV"
         )
+        soundLatency = SoundLatency(prismMs: 19.0, outputDeviceMs: 1.4)
 
         guard scene.opensLiveCapture else {
             selectedVideoDeviceID = nil

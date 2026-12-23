@@ -305,6 +305,9 @@ extension CaptureEngine {
                 audioSession.addOutput(audioOutput)
             }
             audioSession.commitConfiguration()
+            if let deviceID = AudioEngine.deviceID(forInputUID: audioDevice.uniqueID) {
+                AudioEngine.requestSmallBuffers(on: deviceID, preferred: AudioEngine.preferredCaptureFrames)
+            }
             audioEngine.beginAcceptingInput()
             if !audioSession.isRunning {
                 audioSession.startRunning()

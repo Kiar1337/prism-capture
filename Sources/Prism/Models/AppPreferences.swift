@@ -21,6 +21,7 @@ public struct AppPreferences: Equatable, Codable, Sendable {
     public var showHUD: Bool = true
     public var showDebugHUD: Bool = false
     public var alwaysOnTop: Bool = false
+    public var startInFullScreen: Bool = false
     public var preventDisplaySleep: Bool = true
     public var autoBandwidthAdaptation: Bool = true
     public var adaptiveAudioLatencyEnabled: Bool = false
@@ -41,6 +42,7 @@ public struct AppPreferences: Equatable, Codable, Sendable {
         case showHUD
         case showDebugHUD
         case alwaysOnTop
+        case startInFullScreen
         case preventDisplaySleep
         case autoBandwidthAdaptation
         case adaptiveAudioLatencyEnabled
@@ -60,6 +62,7 @@ public struct AppPreferences: Equatable, Codable, Sendable {
         showHUD = (try? container.decodeIfPresent(Bool.self, forKey: .showHUD)) ?? true
         showDebugHUD = (try? container.decodeIfPresent(Bool.self, forKey: .showDebugHUD)) ?? false
         alwaysOnTop = (try? container.decodeIfPresent(Bool.self, forKey: .alwaysOnTop)) ?? false
+        startInFullScreen = (try? container.decodeIfPresent(Bool.self, forKey: .startInFullScreen)) ?? false
         preventDisplaySleep = (try? container.decodeIfPresent(Bool.self, forKey: .preventDisplaySleep)) ?? true
         autoBandwidthAdaptation = (try? container.decodeIfPresent(Bool.self, forKey: .autoBandwidthAdaptation)) ?? true
         adaptiveAudioLatencyEnabled = (try? container.decodeIfPresent(Bool.self, forKey: .adaptiveAudioLatencyEnabled)) ?? false
@@ -82,6 +85,7 @@ public struct AppPreferences: Equatable, Codable, Sendable {
         try container.encode(showHUD, forKey: .showHUD)
         try container.encode(showDebugHUD, forKey: .showDebugHUD)
         try container.encode(alwaysOnTop, forKey: .alwaysOnTop)
+        try container.encode(startInFullScreen, forKey: .startInFullScreen)
         try container.encode(preventDisplaySleep, forKey: .preventDisplaySleep)
         try container.encode(autoBandwidthAdaptation, forKey: .autoBandwidthAdaptation)
         try container.encode(adaptiveAudioLatencyEnabled, forKey: .adaptiveAudioLatencyEnabled)

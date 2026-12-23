@@ -374,7 +374,7 @@ struct DisplayPopoverView: View {
                         .controlSize(.small)
                         .labelsHidden()
                 }
-                .help("Syncs frames to your Mac display refresh rate to eliminate screen tearing (adds up to 1 frame of delay)")
+                .help("Prevents image tearing by showing each frame in step with your display. Adds about one frame of delay.")
 
                 HStack(spacing: 8) {
                     Image(systemName: engine.autoBandwidthAdaptation ? "bolt.badge.clock.fill" : "bolt.slash")

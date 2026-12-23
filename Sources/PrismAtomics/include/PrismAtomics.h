@@ -22,13 +22,18 @@ typedef struct {
     PrismAtomicInt64 writeHead;
     PrismAtomicInt64 writeReserveHead;
     PrismAtomicInt64 trimHead;
-    uint8_t _padProducer[104];
+    PrismAtomicInt64 lastWriteFrames;
+    /* Bit pattern of a double: host time (s) at which frame 0 would have been captured. */
+    PrismAtomicUInt64 captureAnchorBits;
+    uint8_t _padProducer[88];
 
     /* Consumer-hot cache line (offset 128) */
     PrismAtomicInt64 readHead;
     PrismAtomicInt64 activeReadFloor;
     PrismAtomicInt64 maxObservedQuantum;
-    uint8_t _padConsumer[104];
+    /* Bit pattern of a double: capture-to-output delay (s) of the latest read. */
+    PrismAtomicUInt64 soundLatencyBits;
+    uint8_t _padConsumer[96];
 
     /* Control & diagnostics cache line (offset 256) */
     PrismAtomicInt64 clearFloor;
@@ -45,7 +50,9 @@ typedef struct {
     PrismAtomicUInt64 overflowBase;
     PrismAtomicInt64 targetClampFrames;
     PrismAtomicInt64 maxClampFrames;
-    uint8_t _padControl[16];
+    /* 1 at 44.1/48 kHz, 2 at 88.2/96 kHz, 4 at 176.4/192 kHz, ... */
+    PrismAtomicInt64 rateScale;
+    uint8_t _padControl[8];
 } PrismRingAtomics;
 
 _Static_assert(sizeof(PrismAtomicInt64) == 8, "PrismAtomicInt64 must be 8 bytes");
@@ -126,6 +133,10 @@ static inline void prism_ring_atomics_init(PrismRingAtomics *s) {
     prism_atomic_i64_init(&s->writeHead, 0);
     prism_atomic_i64_init(&s->writeReserveHead, 0);
     prism_atomic_i64_init(&s->trimHead, 0);
+    prism_atomic_i64_init(&s->lastWriteFrames, 0);
+    prism_atomic_u64_init(&s->captureAnchorBits, 0);
+    prism_atomic_u64_init(&s->soundLatencyBits, 0);
+    prism_atomic_i64_init(&s->rateScale, 1);
     prism_atomic_i64_init(&s->readHead, 0);
     prism_atomic_i64_init(&s->activeReadFloor, INT64_MAX);
     prism_atomic_i64_init(&s->maxObservedQuantum, 0);

@@ -389,7 +389,7 @@ extension HomeLauncherView {
                                 }
                             }
 
-                            Text("\(profile.deviceName) • \(profile.formatSummary)")
+                            Text("\(profile.deviceName) • \(profile.isFormatAutomatic ? "Automatic format" : profile.formatSummary)")
                                 .font(.caption)
                                 .foregroundStyle(DesignSurfaceTokens.secondaryText(for: colorScheme))
                                 .lineLimit(1)

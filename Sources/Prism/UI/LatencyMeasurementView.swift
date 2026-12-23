@@ -21,7 +21,6 @@ struct LatencyMeasurementSheet: View {
     @State private var testTask: Task<Void, Never>?
     @State private var overlayWindow: LatencyOverlayWindow?
     @State private var flashView: LatencyFlashMetalView?
-    @State private var clockWindow: LatencyOverlayWindow?
     @State private var activeProbe: LatencyLoopbackProbe?
     @State private var stopStatusMessage: String?
     @State private var escapeKeyMonitor: Any?
@@ -58,101 +57,47 @@ struct LatencyMeasurementSheet: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Measure End-to-End Latency")
                         .font(.headline)
-                    Text("Measures capture card delay and Prism's presentation time with no camera required.")
+                    Text("See how long the picture takes to reach your screen.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
                 Spacer()
             }
 
-            GroupBox("Target Display") {
-                HStack(spacing: 10) {
-                    Image(systemName: "display")
-                        .foregroundStyle(.secondary)
-                    Picker("Display", selection: $selectedScreenIndex) {
-                        ForEach(screens) { option in
-                            Text(option.label).tag(option.id)
-                        }
-                    }
-                    .labelsHidden()
-                    .disabled(isRunningTest)
-
-                    Button {
-                        refreshScreens()
-                    } label: {
-                        Image(systemName: "arrow.clockwise")
-                    }
-                    .adaptiveGlassButton()
-                    .controlSize(.small)
-                    .disabled(isRunningTest)
-                    .help("Refresh connected displays")
+            GroupBox("Prism's Own Delay (Live)") {
+                HStack(alignment: .firstTextBaseline, spacing: 12) {
+                    Text(liveScreenLatency)
+                        .font(.title3.monospacedDigit().weight(.semibold))
+                        .frame(width: 84, alignment: .leading)
+                    caption("From a frame reaching Prism to it appearing on this screen. Always measured, no setup needed. Doesn't include the capture card.")
+                    Spacer(minLength: 0)
                 }
                 .padding(.vertical, 2)
             }
 
-            if let stopStatusMessage, !isRunningTest {
-                HStack(spacing: 6) {
-                    Image(systemName: "info.circle.fill")
-                        .foregroundStyle(.orange)
-                    Text(stopStatusMessage)
-                        .font(.caption)
-                        .foregroundStyle(.orange)
-                }
-            }
-
-            GroupBox("Automatic Loopback Test (20 Toggles)") {
+            GroupBox("Total Delay with a Cable (Automatic)") {
                 VStack(alignment: .leading, spacing: 8) {
-                    Text("Select the display output cabled back into your capture card, with live capture running. The display alternates black and a white square 20 times to measure hardware and app latency.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-
-                    if !engine.isRunning {
-                        HStack(spacing: 6) {
-                            Image(systemName: "exclamationmark.triangle.fill")
-                                .foregroundStyle(.orange)
-                            Text("Start a live capture session before running the loopback test.")
-                                .font(.caption)
-                                .foregroundStyle(.orange)
+                    if screens.isEmpty {
+                        caption("This test needs a video cable from this Mac to your capture card, so Prism can time its own picture coming back.")
+                        VStack(alignment: .leading, spacing: 4) {
+                            step(1, "Unplug your console from the capture card's HDMI input.")
+                            step(2, "Connect this Mac's video output to that input. Most Macs need a USB-C to HDMI adapter.")
+                            step(3, "The card then appears to your Mac as a second display. In System Settings → Displays, set it to extend, not mirror.")
                         }
+                        Button("Check Again") {
+                            refreshScreens()
+                        }
+                        .adaptiveGlassButton()
+                        .controlSize(.small)
+                    } else {
+                        cableTestControls
                     }
 
-                    HStack(spacing: 10) {
-                        if isRunningTest {
-                            Button {
-                                stopLoopbackTest(finalize: false)
-                            } label: {
-                                Label("Stop", systemImage: "stop.fill")
-                            }
-                            .adaptiveGlassButton()
-
-                            ProgressView(value: Double(progressToggles), total: Double(Self.totalToggles))
-                                .frame(maxWidth: 180)
-
-                            Text("Toggle \(progressToggles)/\(Self.totalToggles) · \(progressDetected) hit · \(progressMissed) missed")
-                                .font(.caption.monospacedDigit())
-                                .foregroundStyle(.secondary)
-                        } else {
-                            Button {
-                                startLoopbackTest()
-                            } label: {
-                                Label("Start Test", systemImage: "play.fill")
-                            }
-                            .adaptiveGlassButton(prominent: true)
-                            .disabled(!engine.isRunning || selectedOption == nil)
-
-                            Text("Press Esc anytime to cancel")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
-                    }
-
-                    HStack(spacing: 6) {
-                        Image(systemName: "bolt.trianglebadge.exclamationmark")
-                            .foregroundStyle(.secondary)
-                        Text("Flashing-light warning: alternates black and white at 2 Hz (~10 s).")
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
+                    if let stopStatusMessage, !isRunningTest {
+                        Label(stopStatusMessage, systemImage: "info.circle.fill")
+                            .font(.caption)
+                            .foregroundStyle(.orange)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
 
                     if let result {
@@ -160,24 +105,19 @@ struct LatencyMeasurementSheet: View {
                         resultsTable(result)
                     }
                 }
+                .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(.vertical, 2)
             }
 
-            GroupBox("Slow-Mo Camera Clock (No Loopback Needed)") {
-                HStack(spacing: 12) {
-                    Image(systemName: "camera")
-                        .foregroundStyle(.secondary)
-                    Text("Opens a full-screen millisecond clock to film alongside your capture preview at 240 fps with a phone camera.")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                    Spacer()
-                    Button("Open Clock…") {
-                        openSlowMoClock()
-                    }
-                    .adaptiveGlassButton()
-                    .disabled(isRunningTest || selectedOption == nil)
+            GroupBox("Total Delay with a Console (Phone Camera)") {
+                VStack(alignment: .leading, spacing: 4) {
+                    caption("For capture cards with an HDMI output (passthrough):")
+                    step(1, "Connect the card's HDMI output to a TV or monitor and place it next to Prism.")
+                    step(2, "Film both screens with your phone's slow-motion mode at 240 fps while you press a button in a game.")
+                    step(3, "Step through the video and count the frames between the action on the TV and in Prism. Each frame is about 4.2 ms.")
+                    caption("The TV's own delay makes the result slightly too low.")
                 }
+                .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(.vertical, 2)
             }
 
@@ -215,7 +155,6 @@ struct LatencyMeasurementSheet: View {
         }
         .onDisappear {
             stopLoopbackTest(finalize: false)
-            closeClockWindow()
             removeEscapeMonitor()
         }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didChangeScreenParametersNotification)) { _ in
@@ -224,23 +163,110 @@ struct LatencyMeasurementSheet: View {
             if let overlayWindow, !overlayWindow.display.isUnchanged(in: displays) {
                 stopLoopbackTest(finalize: false, reason: "Stopped: display configuration changed.")
             }
-            if let clockWindow, !clockWindow.display.isUnchanged(in: displays) {
-                closeClockWindow(reason: "Stopped: display configuration changed.")
-            }
             refreshScreens()
         }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didResignActiveNotification)) { _ in
             if isRunningTest || overlayWindow != nil {
                 stopLoopbackTest(finalize: false, reason: "Stopped: app lost focus.")
             }
-            if clockWindow != nil {
-                closeClockWindow(reason: "Stopped: app lost focus.")
-            }
         }
         .onChange(of: engine.isRunning) { _, running in
             if !running && isRunningTest {
                 stopLoopbackTest(finalize: false, reason: "Stopped: capture session ended.")
             }
+        }
+    }
+
+    private var liveScreenLatency: String {
+        let ms = engine.stats.screenLatencyMs
+        return engine.isRunning && ms > 0 ? String(format: "%.1f ms", ms) : "—"
+    }
+
+    private func caption(_ text: String) -> some View {
+        Text(text)
+            .font(.caption)
+            .foregroundStyle(.secondary)
+            .fixedSize(horizontal: false, vertical: true)
+    }
+
+    private func step(_ number: Int, _ text: String) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 6) {
+            Text("\(number).")
+                .font(.caption.monospacedDigit())
+                .foregroundStyle(.secondary)
+            Text(text)
+                .font(.caption)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    @ViewBuilder
+    private var cableTestControls: some View {
+        caption("Choose the display that is really your capture card, and select that card as the source in Prism. A square flashes on it 20 times while Prism times each flash.")
+
+        HStack(spacing: 10) {
+            Image(systemName: "display")
+                .foregroundStyle(.secondary)
+            Picker("Display", selection: $selectedScreenIndex) {
+                ForEach(screens) { option in
+                    Text(option.label).tag(option.id)
+                }
+            }
+            .labelsHidden()
+            .disabled(isRunningTest)
+
+            Button {
+                refreshScreens()
+            } label: {
+                Image(systemName: "arrow.clockwise")
+            }
+            .adaptiveGlassButton()
+            .controlSize(.small)
+            .disabled(isRunningTest)
+            .help("Refresh connected displays")
+        }
+
+        if !engine.isRunning {
+            Label("Start a live capture first.", systemImage: "exclamationmark.triangle.fill")
+                .font(.caption)
+                .foregroundStyle(.orange)
+        }
+
+        HStack(spacing: 10) {
+            if isRunningTest {
+                Button {
+                    stopLoopbackTest(finalize: false)
+                } label: {
+                    Label("Stop", systemImage: "stop.fill")
+                }
+                .adaptiveGlassButton()
+
+                ProgressView(value: Double(progressToggles), total: Double(Self.totalToggles))
+                    .frame(maxWidth: 180)
+
+                Text("Flash \(progressToggles)/\(Self.totalToggles) · \(progressDetected) seen · \(progressMissed) missed")
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(.secondary)
+            } else {
+                Button {
+                    startLoopbackTest()
+                } label: {
+                    Label("Start Test", systemImage: "play.fill")
+                }
+                .adaptiveGlassButton(prominent: true)
+                .disabled(!engine.isRunning || selectedOption == nil)
+
+                caption("Press Esc anytime to stop")
+            }
+        }
+
+        HStack(spacing: 6) {
+            Image(systemName: "bolt.trianglebadge.exclamationmark")
+                .foregroundStyle(.secondary)
+            Text("Flashing-light warning: a gray square flashes twice a second for about 10 seconds, also in Prism's preview.")
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
         }
     }
 
@@ -285,34 +311,28 @@ struct LatencyMeasurementSheet: View {
 
     private func refreshScreens() {
         let previousID = selectedOption?.screen.overlayDisplay.id
-        let built = NSScreen.screens.enumerated().map { idx, screen -> DisplayOption in
-            let frame = screen.frame
-            let hz: Double? = {
-                if #available(macOS 12.0, *) {
-                    return Double(screen.maximumFramesPerSecond)
-                }
-                return nil
-            }()
-            let hzSuffix = hz.map { String(format: " @ %.0f Hz", $0) } ?? ""
+        let all = NSScreen.screens
+        let eligible = LatencyCableTest.eligibleDisplayIndices(
+            isBuiltIn: all.map { CGDisplayIsBuiltin($0.overlayDisplay.id) != 0 }
+        )
+        let built = eligible.enumerated().map { idx, screenIndex -> DisplayOption in
+            let screen = all[screenIndex]
+            let hz = screen.maximumFramesPerSecond
             let isMain = (screen == NSScreen.main)
-            let name = screen.localizedName
-            let label = "\(name) — \(Int(frame.width))×\(Int(frame.height))\(hzSuffix)\(isMain ? " (Main)" : "")"
-            return DisplayOption(id: idx, screen: screen, label: label, refreshHz: hz)
+            let label = "\(screen.localizedName) — \(Int(screen.frame.width))×\(Int(screen.frame.height)) @ \(hz) Hz\(isMain ? " (Main)" : "")"
+            return DisplayOption(id: idx, screen: screen, label: label, refreshHz: Double(hz))
         }
         screens = built
         if let previousID, let sameIdx = built.firstIndex(where: { $0.screen.overlayDisplay.id == previousID }) {
             selectedScreenIndex = sameIdx
-        } else if let externalIdx = built.firstIndex(where: { $0.screen != NSScreen.main }) {
-            selectedScreenIndex = externalIdx
         } else {
-            selectedScreenIndex = 0
+            selectedScreenIndex = built.firstIndex(where: { $0.screen != NSScreen.main }) ?? 0
         }
     }
 
     private func startLoopbackTest() {
         guard let option = selectedOption, engine.isRunning else { return }
         stopLoopbackTest(finalize: false)
-        closeClockWindow()
 
         result = nil
         copiedConfirmation = false
@@ -336,7 +356,7 @@ struct LatencyMeasurementSheet: View {
             stopLoopbackTest(finalize: false, reason: "Stopped: cancelled with Esc.")
         }
         window.makeKeyAndOrderFront(nil)
-        view.renderFrame(showWhiteSquare: false, onPresented: nil)
+        view.renderFrame(showSquare: false, onPresented: nil)
 
         overlayWindow = window
         flashView = view
@@ -351,7 +371,7 @@ struct LatencyMeasurementSheet: View {
             try? await Task.sleep(for: .milliseconds(400))
             for toggle in 1...Self.totalToggles {
                 guard !Task.isCancelled else { break }
-                flashView?.renderFrame(showWhiteSquare: true) { presentedTime in
+                flashView?.renderFrame(showSquare: true) { presentedTime in
                     probe.armToggle(presentedTime: presentedTime)
                 }
                 progressToggles = toggle
@@ -361,12 +381,16 @@ struct LatencyMeasurementSheet: View {
                 progressDetected = snap.detected
                 progressMissed = snap.missed
 
-                flashView?.renderFrame(showWhiteSquare: false, onPresented: nil)
+                flashView?.renderFrame(showSquare: false, onPresented: nil)
                 try? await Task.sleep(for: .milliseconds(250))
                 guard !Task.isCancelled else { break }
                 let afterBlack = probe.progressSnapshot()
                 progressDetected = afterBlack.detected
                 progressMissed = afterBlack.missed
+                if LatencyCableTest.shouldGiveUp(flashes: toggle, detected: afterBlack.detected) {
+                    stopLoopbackTest(finalize: false, reason: LatencyCableTest.notSeenMessage)
+                    return
+                }
             }
             if !Task.isCancelled {
                 try? await Task.sleep(for: .milliseconds(250))
@@ -406,9 +430,7 @@ struct LatencyMeasurementSheet: View {
         flashView = nil
         overlayWindow?.close()
         overlayWindow = nil
-        if clockWindow == nil {
-            removeEscapeMonitor()
-        }
+        removeEscapeMonitor()
     }
 
     private func copyResults(_ result: LatencyMeasurementResult) {
@@ -423,42 +445,11 @@ struct LatencyMeasurementSheet: View {
         }
     }
 
-    private func openSlowMoClock() {
-        guard let option = selectedOption else { return }
-        closeClockWindow()
-        stopStatusMessage = nil
-
-        let window = LatencyOverlayWindow(screen: option.screen)
-        window.onEscape = { [self] in
-            closeClockWindow(reason: "Stopped: cancelled with Esc.")
-        }
-        let clockView = SlowMoClockOverlayView {
-            closeClockWindow()
-        }
-        window.contentView = NSHostingView(rootView: clockView)
-        window.makeKeyAndOrderFront(nil)
-        clockWindow = window
-        installEscapeMonitor()
-    }
-
-    private func closeClockWindow(reason: String? = nil) {
-        let wasOpen = (clockWindow != nil)
-        clockWindow?.close()
-        clockWindow = nil
-        if let reason, wasOpen {
-            stopStatusMessage = reason
-        }
-        if !isRunningTest && overlayWindow == nil {
-            removeEscapeMonitor()
-        }
-    }
-
     private func installEscapeMonitor() {
         removeEscapeMonitor()
         escapeKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [self] event in
-            if event.keyCode == 53, (isRunningTest || overlayWindow != nil || clockWindow != nil) {
+            if event.keyCode == 53, isRunningTest || overlayWindow != nil {
                 stopLoopbackTest(finalize: false, reason: "Stopped: cancelled with Esc.")
-                closeClockWindow()
                 return nil
             }
             return event
@@ -517,7 +508,7 @@ private final class LatencyOverlayWindow: NSWindow {
     }
 }
 
-/// Lightweight Metal view that flashes black or a centered white square with hardware `presentedTime` callbacks.
+/// Lightweight Metal view that flashes black or a centered light gray square with hardware `presentedTime` callbacks.
 private final class LatencyFlashMetalView: NSView {
     private static let shaderSource = """
     #include <metal_stdlib>
@@ -530,9 +521,10 @@ private final class LatencyFlashMetalView: NSView {
         out.uv = float2(p.x, 1.0 - p.y);
         return out;
     }
-    fragment float4 flashFrag(VOut in [[stage_in]], constant uint &showWhite [[buffer(0)]]) {
-        bool inSquare = (in.uv.x >= 0.3 && in.uv.x <= 0.7 && in.uv.y >= 0.3 && in.uv.y <= 0.7);
-        float c = (showWhite != 0u && inSquare) ? 1.0 : 0.0;
+    fragment float4 flashFrag(VOut in [[stage_in]], constant uint &showSquareFlag [[buffer(0)]]) {
+        // Small and not full white to be easier on the eyes; still well above the detector's 0.45 threshold.
+        bool inSquare = (in.uv.x >= 0.4 && in.uv.x <= 0.6 && in.uv.y >= 0.4 && in.uv.y <= 0.6);
+        float c = (showSquareFlag != 0u && inSquare) ? 0.8 : 0.0;
         return float4(c, c, c, 1.0);
     }
     """
@@ -592,7 +584,7 @@ private final class LatencyFlashMetalView: NSView {
         )
     }
 
-    func renderFrame(showWhiteSquare: Bool, onPresented: (@Sendable (Double) -> Void)?) {
+    func renderFrame(showSquare: Bool, onPresented: (@Sendable (Double) -> Void)?) {
         guard let drawable = metalLayer.nextDrawable(),
               let cmd = commandQueue.makeCommandBuffer() else {
             return
@@ -604,7 +596,7 @@ private final class LatencyFlashMetalView: NSView {
         guard let enc = cmd.makeRenderCommandEncoder(descriptor: rpd) else {
             return
         }
-        var flag: UInt32 = showWhiteSquare ? 1 : 0
+        var flag: UInt32 = showSquare ? 1 : 0
         enc.setRenderPipelineState(pipeline)
         enc.setFragmentBytes(&flag, length: MemoryLayout<UInt32>.size, index: 0)
         enc.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
@@ -620,71 +612,5 @@ private final class LatencyFlashMetalView: NSView {
         }
         cmd.present(drawable)
         cmd.commit()
-    }
-}
-
-private struct SlowMoClockOverlayView: View {
-    let onExit: () -> Void
-    @State private var startDate = Date()
-
-    var body: some View {
-        ZStack {
-            Color.black.ignoresSafeArea()
-
-            TimelineView(.animation) { timeline in
-                let elapsed = max(0, timeline.date.timeIntervalSince(startDate))
-                let ms = Int((elapsed * 1000.0).rounded())
-                let hours = ms / 3_600_000
-                let minutes = (ms / 60_000) % 60
-                let seconds = (ms / 1_000) % 60
-                let millis = ms % 1_000
-                let sweepPhase = elapsed.truncatingRemainder(dividingBy: 1.0)
-
-                VStack(spacing: 32) {
-                    Text(String(format: "%02d:%02d:%02d.%03d", hours, minutes, seconds, millis))
-                        .font(.system(size: 112, weight: .bold, design: .monospaced))
-                        .foregroundStyle(.white)
-                        .minimumScaleFactor(0.4)
-                        .lineLimit(1)
-
-                    GeometryReader { proxy in
-                        ZStack(alignment: .leading) {
-                            RoundedRectangle(cornerRadius: 8)
-                                .fill(.white.opacity(0.16))
-                            RoundedRectangle(cornerRadius: 8)
-                                .fill(.white)
-                                .frame(width: 48)
-                                .offset(x: max(0, (proxy.size.width - 48) * sweepPhase))
-                        }
-                    }
-                    .frame(maxWidth: 720, maxHeight: 36)
-
-                    Text("Film this clock and the Prism Capture preview together at 240 fps.\nSubtract the two timestamps on a paused slow-mo frame to read end-to-end latency.")
-                        .font(.title3)
-                        .foregroundStyle(.white.opacity(0.75))
-                        .multilineTextAlignment(.center)
-                }
-                .padding(48)
-            }
-
-            VStack {
-                HStack {
-                    Spacer()
-                    Button {
-                        onExit()
-                    } label: {
-                        Label("Close (Esc)", systemImage: "xmark.circle.fill")
-                            .font(.headline)
-                            .foregroundStyle(.white)
-                            .padding(.horizontal, 14)
-                            .padding(.vertical, 8)
-                            .background(.white.opacity(0.16), in: Capsule())
-                    }
-                    .buttonStyle(.plain)
-                    .padding(24)
-                }
-                Spacer()
-            }
-        }
     }
 }

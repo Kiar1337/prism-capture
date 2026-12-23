@@ -175,6 +175,7 @@ extension ContentView {
             deviceID: device.id,
             deviceName: device.localizedName,
             formatID: format?.id,
+            isFormatAutomatic: !engine.isFormatManuallyOverridden,
             formatSummary: format?.displayName ?? "Default",
             audioDeviceID: engine.selectedAudioDeviceID,
             audioOutputDeviceID: engine.preferredOutputDeviceID,
@@ -201,7 +202,7 @@ extension ContentView {
 
         engine.selectVideoDevice(
             id: targetDeviceID,
-            formatID: targetFormatID,
+            formatID: profile.isFormatAutomatic ? nil : targetFormatID,
             overrideAudio: true,
             audioDeviceID: profile.audioDeviceID
         )

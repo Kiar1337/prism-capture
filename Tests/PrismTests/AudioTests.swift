@@ -113,6 +113,15 @@ extension PrismTests {
         #expect(CaptureEngine.matchAudioDevice(for: camLink, in: [wave, brandMic, cardAudio])?.id == cardAudio.id)
         // With only microphones from the same brand, nothing is matched.
         #expect(CaptureEngine.matchAudioDevice(for: camLink, in: [wave, brandMic]) == nil)
+
+        // macOS leaves out leading zeros in both IDs.
+        let lowBus = VideoDeviceOption(
+            id: "0x21000000fd9007b", localizedName: "Game Card", manufacturer: "unknown",
+            isExternal: true, usbLink: nil, formats: []
+        )
+        let otherCard = AudioDeviceOption(id: "AppleUSBAudioEngine:Maker:HDMI Capture:1100000:3", localizedName: "HDMI Capture", manufacturer: "Maker")
+        let sameCard = AudioDeviceOption(id: "AppleUSBAudioEngine:Maker:Digital Input:2100000:3", localizedName: "Digital Input", manufacturer: "Maker")
+        #expect(CaptureEngine.matchAudioDevice(for: lowBus, in: [otherCard, sameCard])?.id == sameCard.id)
     }
 
     @Test("PCM audio conversion handles packed/container Int24, mono Int16, bounds checks, and big-endian rejection")
@@ -947,24 +956,79 @@ extension PrismTests {
         #expect(ring.currentMaxClampFrames == 1920)
     }
 
+    @Test("A capture clock slower than the output never eats the audio sync delay")
+    func syncDelaySurvivesSlowCaptureClock() {
+        let ring = AudioRingBuffer()
+        let delay = 4_800 // 100 ms at 48 kHz
+        ring.setDelayFrames(delay)
+        let chunk = [Float](repeating: 0.2, count: 256 * 2)
+        var left = [Float](repeating: 0, count: 128)
+        var right = [Float](repeating: 0, count: 128)
+        var written = 0
+        var read = 0
+        var lowest = Int.max
+        // 60 s with the output 0.5% faster than the card. Real clocks differ far less, so what takes
+        // a real card many minutes happens within the test.
+        while read < 60 * 48_000 {
+            while Double(written) < Double(read) / 1.005 + 5_400 {
+                chunk.withUnsafeBufferPointer { ring.writeInterleavedStereo(from: $0.baseAddress!, frameCount: 256) }
+                written += 256
+            }
+            _ = ring.readNonInterleaved(left: &left, right: &right, frameCount: 128, gain: 1)
+            read += 128
+            lowest = min(lowest, ring.bufferedFrames)
+        }
+        #expect(ring.diagnostics.underruns == 0)
+        #expect(ring.diagnostics.rewindCount > 0)
+        #expect(lowest >= delay - 256)
+    }
+
+    @Test("Small device buffers keep their duration at high sample rates and stay in the device's range")
+    func smallDeviceBufferSizes() {
+        #expect(AudioEngine.bufferFrames(preferred: 128, sampleRate: 44_100, allowed: 15...4096) == 128)
+        #expect(AudioEngine.bufferFrames(preferred: 128, sampleRate: 48_000, allowed: 15...4096) == 128)
+        #expect(AudioEngine.bufferFrames(preferred: 128, sampleRate: 96_000, allowed: 15...4096) == 256)
+        #expect(AudioEngine.bufferFrames(preferred: 128, sampleRate: 192_000, allowed: 15...4096) == 512)
+        #expect(AudioEngine.bufferFrames(preferred: 128, sampleRate: 48_000, allowed: 256...960) == 256)
+        #expect(AudioEngine.bufferFrames(preferred: 256, sampleRate: 48_000, allowed: 15...64) == 64)
+        #expect(AudioEngine.bufferFrames(preferred: 128, sampleRate: .nan, allowed: 15...4096) == 128)
+        #expect(AudioEngine.bufferFrames(preferred: 128, sampleRate: .infinity, allowed: 15...4096) == 128)
+        #expect(AudioEngine.deviceID(forInputUID: "no-such-device-\(UUID().uuidString)") == nil)
+
+        let ring = AudioRingBuffer()
+        #expect(ring.diagnostics.captureChunkFrames == 0)
+        [Float](repeating: 0, count: 512).withUnsafeBufferPointer {
+            ring.writeInterleavedStereo(from: $0.baseAddress!, frameCount: 256)
+        }
+        #expect(ring.diagnostics.captureChunkFrames == 256)
+        ring.clear()
+        #expect(ring.diagnostics.captureChunkFrames == 0)
+    }
+
     @Test("P4 regression: AdaptiveAudioLatencyController steps down, enforces aggressive floor, and restores default on underrun with 5-min cooldown")
     func adaptiveAudioControllerBehaviorAndCooldown() {
         var controller = AdaptiveAudioLatencyController()
         let q256 = AudioRingBuffer.Diagnostics(observedDeviceQuantum: 256)
         #expect(AdaptiveAudioLatencyController.floorFrames(observedDeviceQuantum: 256) == 512)
         #expect(AdaptiveAudioLatencyController.floorFrames(observedDeviceQuantum: 512) == 1024)
+        #expect(AdaptiveAudioLatencyController.floorFrames(observedDeviceQuantum: 128, captureChunkFrames: 256) == 512)
+        #expect(AdaptiveAudioLatencyController.floorFrames(observedDeviceQuantum: 128, captureChunkFrames: 512) == 768)
+        #expect(AdaptiveAudioLatencyController.floorFrames(observedDeviceQuantum: 512, captureChunkFrames: 128) == 640)
+        // Cards that alternate between two close sizes keep one floor
+        #expect(AdaptiveAudioLatencyController.floorFrames(observedDeviceQuantum: 128, captureChunkFrames: 470)
+            == AdaptiveAudioLatencyController.floorFrames(observedDeviceQuantum: 128, captureChunkFrames: 471))
 
         // Disabled -> no-op
         #expect(controller.tick(diagnostics: q256, isRunning: true) == nil)
 
         // Enable & establish baseline
         _ = controller.setEnabled(true, currentDiagnostics: q256)
-        for _ in 0..<59 {
+        for _ in 0..<2 {
             #expect(controller.tick(diagnostics: q256, isRunning: true) == nil)
         }
-        // Tick 60 lowers by 128: 1536/1920 -> 1408/1792
+        // Third clean second on a new route goes straight to the floor: 1536/1920 -> 512/896
         let step1 = controller.tick(diagnostics: q256, isRunning: true)
-        #expect(step1 == .updateTargets(.init(targetClampFrames: 1408, maxClampFrames: 1792)))
+        #expect(step1 == .updateTargets(.init(targetClampFrames: 512, maxClampFrames: 896)))
 
         // Rewind resets clean streak without cooldown
         for _ in 0..<20 {
@@ -1003,6 +1067,36 @@ extension PrismTests {
         #expect(controller.currentTargetFrames == 1024)
         #expect(controller.currentMaxFrames == 1408)
 
+        // More than two rewinds within a minute at a lowered target counts as trouble too
+        for rewinds in 2...3 {
+            let diag = AudioRingBuffer.Diagnostics(underruns: 1, rewindCount: UInt64(rewinds), observedDeviceQuantum: 512)
+            #expect(controller.tick(diagnostics: diag, isRunning: true) == nil)
+        }
+        let tooMany = AudioRingBuffer.Diagnostics(underruns: 1, rewindCount: 4, observedDeviceQuantum: 512)
+        #expect(controller.tick(diagnostics: tooMany, isRunning: true) == .restoreDefaultDueToUnderrun(.init(targetClampFrames: 1536, maxClampFrames: 1920)))
+        #expect(controller.cooldownRemainingSeconds == 300)
+
+        // A route change forgets the trouble; a hiccup while it settles only delays the first step
+        _ = controller.resetForRouteChange(currentDiagnostics: tooMany)
+        let hiccup = AudioRingBuffer.Diagnostics(underruns: 2, rewindCount: 4, observedDeviceQuantum: 128, captureChunkFrames: 256)
+        #expect(controller.tick(diagnostics: hiccup, isRunning: true) == nil)
+        #expect(controller.cooldownRemainingSeconds == 0)
+        for _ in 0..<2 {
+            #expect(controller.tick(diagnostics: hiccup, isRunning: true) == nil)
+        }
+        #expect(controller.tick(diagnostics: hiccup, isRunning: true) == .updateTargets(.init(targetClampFrames: 512, maxClampFrames: 896)))
+
+        // Rewinds from before the target was lowered don't count against the lowered target
+        _ = controller.resetForRouteChange(currentDiagnostics: hiccup)
+        let early = AudioRingBuffer.Diagnostics(underruns: 2, rewindCount: 6, observedDeviceQuantum: 128, captureChunkFrames: 256)
+        for _ in 0..<3 {
+            #expect(controller.tick(diagnostics: early, isRunning: true) == nil)
+        }
+        #expect(controller.tick(diagnostics: early, isRunning: true) == .updateTargets(.init(targetClampFrames: 512, maxClampFrames: 896)))
+        let oneLater = AudioRingBuffer.Diagnostics(underruns: 2, rewindCount: 7, observedDeviceQuantum: 128, captureChunkFrames: 256)
+        #expect(controller.tick(diagnostics: oneLater, isRunning: true) == nil)
+        #expect(controller.currentTargetFrames == 512)
+
         // Disabling restores default immediately
         let offTargets = controller.setEnabled(false, currentDiagnostics: q512)
         #expect(offTargets == .init(targetClampFrames: 1536, maxClampFrames: 1920))
@@ -1012,13 +1106,13 @@ extension PrismTests {
 extension AudioSimulationTests {
     @Test("P4 regression: Adaptive audio drift simulations (-100/-300/0 ppm) stay click-free >= floor and recover on underrun")
     func adaptiveAudioDriftSimulations() {
-        func runSim(ppm: Double, seconds: Double, quantum: Int) -> (ring: AudioRingBuffer, controller: AdaptiveAudioLatencyController, maxStep: Float) {
-            let ring = AudioRingBuffer()
+        func runSim(ppm: Double, seconds: Double, quantum: Int, writeFrames: Int = 480, lateMs: [Double] = [0], sampleRate: Double = 48_000) -> (ring: AudioRingBuffer, controller: AdaptiveAudioLatencyController, maxStep: Float) {
+            let scale = AudioEngine.rateScale(sampleRate)
+            let ring = AudioRingBuffer(capacityFrames: 65_536)
+            ring.setRateScale(scale)
             var controller = AdaptiveAudioLatencyController()
             _ = controller.setEnabled(true, currentDiagnostics: ring.diagnostics)
-            let sampleRate = 48_000.0
             let readRate = sampleRate * (1.0 + ppm / 1_000_000.0)
-            let writeFrames = 480
             var writeBuf = [Float](repeating: 0, count: writeFrames * 2)
             var left = [Float](repeating: 0, count: quantum)
             var right = [Float](repeating: 0, count: quantum)
@@ -1029,10 +1123,14 @@ extension AudioSimulationTests {
             var prevL: Float = 0
             var hasOutput = false
             var maxStep: Float = 0
-            let floor = AdaptiveAudioLatencyController.floorFrames(observedDeviceQuantum: quantum)
+            var writes = 0
+            let floor = AdaptiveAudioLatencyController.floorFrames(
+                observedDeviceQuantum: quantum / scale, captureChunkFrames: writeFrames / scale
+            )
 
             while min(writeTime, readTime) < seconds {
-                if writeTime <= readTime {
+                if writeTime + lateMs[writes % lateMs.count] / 1000 <= readTime {
+                    writes += 1
                     for i in 0..<writeFrames {
                         let t = Double(writeIdx + i) / sampleRate
                         let s = Float(0.35 * sin(2.0 * .pi * 440.0 * t))
@@ -1086,6 +1184,166 @@ extension AudioSimulationTests {
         let sim300 = runSim(ppm: -300, seconds: 120, quantum: 256)
         #expect(sim300.ring.diagnostics.underruns == 0)
         #expect(sim300.maxStep <= 0.12)
-        #expect(sim300.ring.currentTargetClampFrames >= 512)
+        #expect(sim300.ring.currentTargetClampFrames >= 768)
+
+        // The sizes Prism now asks for, with pieces arriving up to 4 ms late (the ShadowCast 2: 2.8 ms).
+        let small = runSim(ppm: 0, seconds: 90, quantum: 128, writeFrames: 256, lateMs: [0, 1.8, 0.4, 4, 0, 2.9])
+        #expect(small.ring.diagnostics.underruns == 0)
+        #expect(small.ring.diagnostics.rewindCount == 0)
+        #expect(small.maxStep <= 0.12)
+        #expect(small.ring.currentTargetClampFrames == 512)
+        #expect(small.ring.bufferedFrames <= 896)
+
+        // A card clock slower than the output drains the reserve: ordinary rewinds must not undo the low target.
+        let slowCard = runSim(ppm: 200, seconds: 150, quantum: 128, writeFrames: 256, lateMs: [0, 1.8, 0.4, 2.9])
+        #expect(slowCard.ring.diagnostics.underruns == 0)
+        #expect(slowCard.ring.diagnostics.rewindCount >= 1)
+        #expect(slowCard.maxStep <= 0.12)
+        #expect(slowCard.ring.currentTargetClampFrames == 512)
+
+        // Higher rates keep the same length of sound in reserve, so equally late pieces don't break up.
+        for (rate, scale) in [(96_000.0, 2), (192_000.0, 4)] {
+            let high = runSim(
+                ppm: 0, seconds: 30, quantum: 128 * scale, writeFrames: 256 * scale,
+                lateMs: [0, 1.8, 0.4, 4, 0, 2.9], sampleRate: rate
+            )
+            #expect(high.ring.diagnostics.underruns == 0)
+            #expect(high.ring.diagnostics.rewindCount == 0)
+            #expect(high.maxStep <= 0.12)
+            #expect(high.ring.currentTargetClampFrames == 512 * scale)
+            #expect(high.ring.bufferedFrames <= 896 * scale)
+        }
+    }
+
+    @Test("Buffer limits hold the same length of sound at every rate, and a 250 ms sync delay fits at 192 kHz")
+    func highSampleRateLimits() {
+        for (rate, scale) in [(44_100.0, 1), (48_000.0, 1), (88_200.0, 2), (96_000.0, 2), (176_400.0, 4), (192_000.0, 4), (384_000.0, 8), (Double.infinity, 1)] {
+            #expect(AudioEngine.rateScale(rate) == scale)
+        }
+
+        let ring = AudioEngine().ringBuffer
+        #expect(ring.currentTargetClampFrames == 1536)
+        ring.setRateScale(4)
+        #expect(ring.currentTargetClampFrames == 6144)
+        #expect(ring.currentMaxClampFrames == 7680)
+
+        let delay = 48_000 // 250 ms at 192 kHz
+        ring.setDelayFrames(delay)
+        [Float](repeating: 0.1, count: 1024 * 2).withUnsafeBufferPointer { chunk in
+            for _ in 0..<80 {
+                ring.writeInterleavedStereo(from: chunk.baseAddress!, frameCount: 1024)
+            }
+        }
+        #expect(ring.bufferedFrames >= delay + 6144 - 1024)
+        #expect(ring.bufferedFrames <= delay + 7680)
+    }
+
+    @Test("Sound latency runs from the capture time to the output time and is unknown again after a clear")
+    func measuredSoundLatency() {
+        let ring = AudioRingBuffer()
+        var left = [Float](repeating: 0, count: 256)
+        var right = [Float](repeating: 0, count: 256)
+        ring.noteOutput(hostSeconds: 100, frameCount: 256, sampleRate: 48_000)
+        #expect(ring.soundLatencySeconds == 0)
+
+        ring.noteCapture(hostSeconds: 100, sampleRate: 48_000)
+        [Float](repeating: 0.1, count: 1024 * 2).withUnsafeBufferPointer {
+            ring.writeInterleavedStereo(from: $0.baseAddress!, frameCount: 1024)
+        }
+        for block in 0..<2 {
+            _ = ring.readNonInterleaved(left: &left, right: &right, frameCount: 256, gain: 1)
+            ring.noteOutput(hostSeconds: 100.025 + Double(block * 256) / 48_000, frameCount: 256, sampleRate: 48_000)
+            #expect(abs(ring.soundLatencySeconds - 0.025) < 0.000_1)
+        }
+
+        ring.clear()
+        #expect(ring.soundLatencySeconds == 0)
+    }
+
+    @Test("Debug HUD lists only the counters that happened")
+    func hudCounters() {
+        #expect(HUDCounter.skippedFrames(LatencySnapshot()).isEmpty)
+        #expect(HUDCounter.soundProblems(.init()).isEmpty)
+
+        var stats = LatencySnapshot()
+        stats.renderSkippedFrames = 3
+        #expect(HUDCounter.skippedFrames(stats).map(\.title) == ["Render Skips"])
+
+        let sound = HUDCounter.soundProblems(.init(underruns: 2, driftDrops: 7))
+        #expect(sound.map(\.title) == ["Underruns", "Drift Trims"])
+        #expect(sound.map(\.value) == ["2", "7"])
+    }
+
+    @Test("HUD numbers turn red only after 5 seconds of a really bad state and recover by themselves")
+    func hudAlertsNeedLastingProblems() {
+        var good = LatencySnapshot()
+        good.targetFPS = 60
+        good.fps = 60
+        good.deliveryLatencyMs = 18
+        good.screenLatencyMs = 41 // normal with VSync on
+        var bad = good
+        bad.fps = 40
+        bad.frameIntervalMs = 25
+        bad.maxIntervalMs = 50 // frames get lost on the way
+        bad.screenLatencyMs = 90
+
+        var alerts = HUDAlerts()
+        func run(_ s: LatencySnapshot, checks: Int, dropped: Int = 5, recordingDropped: Int = 0) {
+            var s = s
+            s.droppedFrames = dropped
+            for _ in 0..<checks {
+                alerts.check(stats: s, soundDelayMs: 21, soundBreaks: 0, recordingDropped: recordingDropped)
+            }
+        }
+        run(good, checks: 40)
+        #expect(alerts.red.isEmpty)
+        run(bad, checks: 9) // 4.5 s
+        #expect(alerts.red.isEmpty)
+        run(bad, checks: 1)
+        #expect(alerts.red == [.frameRate, .picture])
+        run(good, checks: 5)
+        #expect(alerts.red.isEmpty)
+
+        // One burst of drops stays normal; drops that keep coming turn red.
+        run(good, checks: 20, dropped: 9)
+        #expect(alerts.red.isEmpty)
+        for total in 10..<30 {
+            run(good, checks: 1, dropped: total)
+        }
+        #expect(alerts.red == [.dropped])
+
+        // Back at zero it is normal at once, and recording drops never color the main number.
+        run(good, checks: 1, dropped: 0)
+        #expect(alerts.red.isEmpty)
+        for total in 1..<20 {
+            run(good, checks: 1, dropped: 0, recordingDropped: total)
+        }
+        #expect(alerts.red == [.recordingDropped])
+
+        // A healthy 60 fps source in a 120 fps format is not a problem; no frames at all is one.
+        var half = LatencySnapshot()
+        half.targetFPS = 120
+        half.fps = 60
+        half.frameIntervalMs = 16.7
+        half.maxIntervalMs = 17.5
+        run(half, checks: 40, dropped: 0)
+        #expect(alerts.red.isEmpty)
+        half.fps = 0
+        half.frameIntervalMs = 0
+        run(half, checks: 10, dropped: 0)
+        #expect(alerts.red == [.frameRate])
+        run(good, checks: 10, dropped: 0)
+
+        // One lost frame now and then (every 2.5 s) isn't really bad.
+        for check in 0..<120 {
+            run(good, checks: 1, dropped: 1 + check / 5)
+        }
+        #expect(alerts.red.isEmpty)
+
+        var sound = HUDAlerts()
+        for total in 0..<20 {
+            sound.check(stats: good, soundDelayMs: 21, soundBreaks: UInt64(total), recordingDropped: 0)
+        }
+        #expect(sound.red == [.sound])
     }
 }

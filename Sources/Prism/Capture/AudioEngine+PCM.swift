@@ -87,6 +87,11 @@ extension AudioEngine {
         let frameCount = CMSampleBufferGetNumSamples(sampleBuffer)
         guard frameCount > 0 else { return }
 
+        let hostClock = CMClockGetHostTimeClock()
+        let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
+        let sourceClock = routingState.withLock { $0.sourceAudioSession.value }?.synchronizationClock ?? hostClock
+        let captureHostSeconds = CMSyncConvertTime(pts, from: sourceClock, to: hostClock).seconds
+
         var bufferListSizeNeeded = 0
         CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(
             sampleBuffer,
@@ -141,6 +146,7 @@ extension AudioEngine {
 
             scratch.scratchStereo.withUnsafeBufferPointer { ptr in
                 if let base = ptr.baseAddress {
+                    ringBuffer.noteCapture(hostSeconds: captureHostSeconds, sampleRate: validRate)
                     ringBuffer.writeInterleavedStereo(from: base, frameCount: frameCount)
                 }
             }

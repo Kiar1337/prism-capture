@@ -8,6 +8,9 @@ public struct SavedCaptureProfile: Identifiable, Codable, Equatable, Sendable {
     public var deviceID: String
     public var deviceName: String
     public var formatID: String?
+    /// Prism picked the format, so it picks again when the preset is applied and Auto Comp stays active.
+    /// Presets saved before this existed count as a chosen format.
+    public var isFormatAutomatic: Bool
     public var formatSummary: String
     public var audioDeviceID: String?
     public var audioOutputDeviceID: String?
@@ -24,6 +27,7 @@ public struct SavedCaptureProfile: Identifiable, Codable, Equatable, Sendable {
         deviceID: String,
         deviceName: String,
         formatID: String?,
+        isFormatAutomatic: Bool = false,
         formatSummary: String,
         audioDeviceID: String?,
         audioOutputDeviceID: String? = nil,
@@ -38,6 +42,7 @@ public struct SavedCaptureProfile: Identifiable, Codable, Equatable, Sendable {
         self.deviceID = deviceID
         self.deviceName = deviceName
         self.formatID = formatID
+        self.isFormatAutomatic = isFormatAutomatic
         self.formatSummary = formatSummary
         self.audioDeviceID = audioDeviceID
         self.audioOutputDeviceID = audioOutputDeviceID
@@ -93,7 +98,7 @@ public struct SavedCaptureProfile: Identifiable, Codable, Equatable, Sendable {
     }
 
     enum CodingKeys: String, CodingKey {
-        case id, name, deviceID, deviceName, formatID, formatSummary
+        case id, name, deviceID, deviceName, formatID, isFormatAutomatic, formatSummary
         case audioDeviceID, audioOutputDeviceID, volume, isMuted, audioDelayMs, createdAt
     }
 
@@ -106,6 +111,7 @@ public struct SavedCaptureProfile: Identifiable, Codable, Equatable, Sendable {
         deviceID = try container.decode(String.self, forKey: .deviceID)
         deviceName = try container.decode(String.self, forKey: .deviceName)
         formatID = (try? container.decodeIfPresent(String.self, forKey: .formatID))
+        isFormatAutomatic = (try? container.decodeIfPresent(Bool.self, forKey: .isFormatAutomatic)) ?? false
         formatSummary = (try? container.decodeIfPresent(String.self, forKey: .formatSummary)) ?? "Default"
         audioDeviceID = (try? container.decodeIfPresent(String.self, forKey: .audioDeviceID))
         audioOutputDeviceID = (try? container.decodeIfPresent(String.self, forKey: .audioOutputDeviceID))
@@ -124,6 +130,7 @@ public struct SavedCaptureProfile: Identifiable, Codable, Equatable, Sendable {
         try container.encode(deviceID, forKey: .deviceID)
         try container.encode(deviceName, forKey: .deviceName)
         try container.encodeIfPresent(formatID, forKey: .formatID)
+        try container.encode(isFormatAutomatic, forKey: .isFormatAutomatic)
         try container.encode(formatSummary, forKey: .formatSummary)
         try container.encodeIfPresent(audioDeviceID, forKey: .audioDeviceID)
         try container.encodeIfPresent(audioOutputDeviceID, forKey: .audioOutputDeviceID)

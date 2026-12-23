@@ -39,7 +39,8 @@
         <img src="images/ch5-audio-routing.svg" width="700" height="292" alt="Decoupled video and audio routing diagram showing UAC auto-pair, ring buffer, gain limiter, sync delay, and mute behavior" />
         <figcaption>Muting live monitoring (<kbd>&#8679;&#8984;M</kbd>) keeps recordings and Instant Replays unmuted. Raise Audio Sync Delay if audio leads video.</figcaption>
     </figure>
-    <p>Wait-free C11 SPSC stereo ring buffer supporting <code>Float32</code>, <code>Int16</code>, <code>Int24</code>, and <code>Int32</code> PCM with sample-rate conversion, drift clamping, rewind concealment, and video-clock retiming for recordings and Instant Replays.</p>
+    <p>Wait-free C11 SPSC stereo ring buffer supporting <code>Float32</code>, <code>Int16</code>, <code>Int24</code>, and <code>Int32</code> PCM with sample-rate conversion, drift clamping, rewind concealment, and video-clock retiming for recordings and Instant Replays. Uses small sound buffers for low delay.</p>
+    <p><strong>Lowest delay:</strong> Turn on <strong>Settings &rarr; Advanced &rarr; Adaptive Audio Ring Buffer</strong> and use speakers or wired headphones; Bluetooth adds its own delay (often 150&nbsp;ms or more).</p>
     <script src="sidebar.js"></script>
 </body>
 </html>

@@ -81,6 +81,17 @@ extension PrismTests {
         #expect(parsed?.productID == 0x085e)
         #expect(USBLinkInspector.parseAVCaptureUniqueID("FaceTimeHD") == nil)
 
+        // macOS drops the leading zero of the location, so cards on low-numbered buses have 15 digits.
+        let short = USBLinkInspector.parseAVCaptureUniqueID("0x2100000046d085e")
+        #expect(short?.locationID == 0x0210_0000)
+        #expect(short?.vendorID == 0x046d)
+        #expect(short?.productID == 0x085e)
+        #expect(USBLinkInspector.parseAVCaptureUniqueID("2100000046d085e") == nil, "Short IDs need the 0x prefix")
+        #expect(USBLinkInspector.parseAVCaptureUniqueID("0x046d085e") == nil, "No location digits")
+        #expect(USBLinkInspector.parseAVCaptureUniqueID("0x114200000046d085e") == nil, "Too long")
+        #expect(USBLinkInspector.parseAVCaptureUniqueID("0x+100000046d085e") == nil)
+        #expect(USBLinkInspector.parseAVCaptureUniqueID("7626645E-4425-469E-9D8B-97E0FA59AC75") == nil)
+
         let usb2 = USBLinkInfo.from(rawSpeed: 2)
         #expect(usb2.isBottleneckedFor1080p60)
         #expect(usb2.label == "USB 2.0 • 480 Mbps")
@@ -428,5 +439,87 @@ extension PrismTests {
         // Sustained 1 drop every second (real throttling) -> MUST downgrade:
         let periodicDrops = Set(stride(from: 90, to: 420, by: 30))
         #expect(simulate30FPSIn60Mode(dropFrameIndices: periodicDrops) != nil)
+    }
+
+    /// Runs frames through the real tracker and monitor; `arrives` decides per frame whether it is delivered.
+    private func compensatorReason(
+        sourceFPS: Double,
+        targetFPS: Double,
+        formatMbps: Double,
+        link: USBLinkInfo,
+        seconds: Double = 14,
+        arrives: (_ index: Int, _ time: Double) -> Bool
+    ) -> String? {
+        let start = Date(timeIntervalSince1970: 1_000)
+        let tracker = LatencyTracker()
+        tracker.setTargetFPS(targetFPS)
+        var monitor = BandwidthMonitor()
+        monitor.resetAll(now: start)
+        var index = 0
+        for tick in 0..<Int(seconds * 10) {
+            let now = Double(tick) * 0.1
+            while Double(index) / sourceFPS <= now + 1e-6 {
+                let time = Double(index) / sourceFPS
+                if arrives(index, time) {
+                    let stamp = CMTime(seconds: 100 + time, preferredTimescale: 60_000)
+                    tracker.recordFrame(
+                        presentationTime: stamp, renderDurationSeconds: 0.002, width: 1920, height: 1080,
+                        pixelFormat: kCVPixelFormatType_422YpCbCr8_yuvs, hostTime: stamp
+                    )
+                } else {
+                    tracker.recordDroppedFrame()
+                }
+                index += 1
+            }
+            if let reason = monitor.evaluate(
+                snapshot: tracker.snapshot(), connectionKind: .usbCapture, estimatedFormatMbps: formatMbps,
+                usbLink: link, now: start.addingTimeInterval(now)
+            ) {
+                return reason
+            }
+        }
+        return nil
+    }
+
+    @Test("Auto Comp ignores one hiccup of the Mac but reacts to steady losses")
+    func compensatorIgnoresSingleStall() {
+        let link = USBLinkInfo.from(rawSpeed: 4)
+        for length in [0.4, 0.6, 1.0] {
+            for offset in stride(from: 0.0, to: 3.0, by: 0.2) {
+                let stall = (4 + offset)..<(4 + offset + length)
+                #expect(compensatorReason(sourceFPS: 60, targetFPS: 60, formatMbps: 1990, link: link) { _, time in
+                    !stall.contains(time)
+                } == nil)
+            }
+        }
+        #expect(compensatorReason(sourceFPS: 60, targetFPS: 60, formatMbps: 1990, link: link) { index, _ in
+            index % 6 != 0
+        } != nil)
+    }
+
+    @Test("Auto Comp leaves a healthy 60 fps source in a 120 fps format alone")
+    func compensatorIgnoresSlowerSource() {
+        let link = USBLinkInfo.from(rawSpeed: 3)
+        let formatMbps = link.usablePayloadMbps * 0.9
+        #expect(compensatorReason(sourceFPS: 60, targetFPS: 120, formatMbps: formatMbps, link: link) { _, _ in true } == nil)
+    }
+
+    @Test("USB 2.0 gets compressed 1080p60 rather than raw 480p")
+    @MainActor
+    func slowLinkPrefersUsefulResolution() {
+        func format(_ id: String, _ width: Int32, _ height: Int32, compressed: Bool) -> VideoFormatOption {
+            VideoFormatOption(
+                id: id, formatIndex: 0, width: width, height: height,
+                mediaSubType: compressed ? kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange : kCVPixelFormatType_422YpCbCr8_yuvs,
+                pixelFormatName: compressed ? "420v" : "yuvs", maxFPS: 60, minFPS: 60,
+                isDecompressedFromCompressed: compressed
+            )
+        }
+        let full = format("1080p-mjpeg", 1920, 1080, compressed: true)
+        let tiny = format("480p-raw", 640, 480, compressed: false)
+        let link = USBLinkInfo.from(rawSpeed: 2)
+        #expect(tiny.estimatedBandwidthMbps <= link.usablePayloadMbps)
+        #expect(CaptureEngine.pickLowestLatencyFormat(from: [full, tiny], usbLink: link)?.id == full.id)
+        #expect(CaptureEngine.pickLowestLatencyFormat(from: [tiny], usbLink: link)?.id == tiny.id)
     }
 }

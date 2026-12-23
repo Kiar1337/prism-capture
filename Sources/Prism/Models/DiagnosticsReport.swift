@@ -184,6 +184,9 @@ public enum DiagnosticsReportBuilder {
         public let replayDurationSeconds: Int
         public let replaySuspendedForMemory: Bool
         public let nonDefaultSettings: [String]
+        public let isFullScreen: Bool
+        public let vsyncEnabled: Bool
+        public let soundLatency: SoundLatency
 
         public init(
             appVersion: String,
@@ -223,7 +226,10 @@ public enum DiagnosticsReportBuilder {
             replayEnabled: Bool,
             replayDurationSeconds: Int,
             replaySuspendedForMemory: Bool,
-            nonDefaultSettings: [String]
+            nonDefaultSettings: [String],
+            isFullScreen: Bool = false,
+            vsyncEnabled: Bool = false,
+            soundLatency: SoundLatency = SoundLatency()
         ) {
             self.appVersion = appVersion
             self.buildNumber = buildNumber
@@ -263,6 +269,9 @@ public enum DiagnosticsReportBuilder {
             self.replayDurationSeconds = replayDurationSeconds
             self.replaySuspendedForMemory = replaySuspendedForMemory
             self.nonDefaultSettings = nonDefaultSettings
+            self.isFullScreen = isFullScreen
+            self.vsyncEnabled = vsyncEnabled
+            self.soundLatency = soundLatency
         }
     }
 
@@ -323,7 +332,10 @@ public enum DiagnosticsReportBuilder {
             replayEnabled: engine.replayBufferEnabled,
             replayDurationSeconds: engine.replayBufferSeconds,
             replaySuspendedForMemory: engine.isReplaySuspendedForMemoryPressure,
-            nonDefaultSettings: diffSettings(display: settings.display, recording: engine.recordingConfig)
+            nonDefaultSettings: diffSettings(display: settings.display, recording: engine.recordingConfig),
+            isFullScreen: NSApplication.shared.windows.contains { $0.isVisible && $0.styleMask.contains(.fullScreen) },
+            vsyncEnabled: settings.display.vsyncEnabled,
+            soundLatency: engine.audioEngine.soundLatency
         )
     }
 
@@ -362,9 +374,13 @@ public enum DiagnosticsReportBuilder {
         lines.append(String(format: "- Delivery Latency: %.2f ms", snapshot.deliveryLatencyMs))
         lines.append(String(format: "- GPU Render Time: %.2f ms", snapshot.gpuRenderMs))
         lines.append(String(format: "- Screen Latency: %.2f ms (3s peak %.2f ms, not shown %d)", snapshot.screenLatencyMs, snapshot.peakScreenLatencyMs, snapshot.notShownFrames))
+        lines.append("- Preview: \(snapshot.isFullScreen ? "Full screen" : "Window"), VSync \(snapshot.vsyncEnabled ? "on" : "off")")
         lines.append("- Render Path: \(snapshot.renderPathLabel) (MetalFX Active: \(snapshot.metalFXActive ? "Yes" : "No"))")
         lines.append("- Video Drops: \(snapshot.droppedFrames) | Mailbox Skips: \(snapshot.mailboxSuperseded) | VSync Trims: \(snapshot.vsyncSkips) | Render Skips: \(snapshot.renderSkips)")
-        lines.append("- Audio Ring: Underruns \(snapshot.audioDiagnostics.underruns) | Overflows \(snapshot.audioDiagnostics.overflows) | Drift Drops \(snapshot.audioDiagnostics.driftDrops) | Rewinds \(snapshot.audioDiagnostics.rewindCount) | Buffered \(snapshot.audioDiagnostics.bufferedFrames)f | Target \(snapshot.audioDiagnostics.targetClampFrames)/\(snapshot.audioDiagnostics.maxClampFrames)f (quantum \(snapshot.audioDiagnostics.observedDeviceQuantum)f)")
+        lines.append(snapshot.soundLatency.isKnown
+            ? String(format: "- Sound Latency: %.1f ms in Prism + %.1f ms reported by the output device", snapshot.soundLatency.prismMs, snapshot.soundLatency.outputDeviceMs)
+            : "- Sound Latency: not measured")
+        lines.append("- Audio Ring: Underruns \(snapshot.audioDiagnostics.underruns) | Overflows \(snapshot.audioDiagnostics.overflows) | Drift Drops \(snapshot.audioDiagnostics.driftDrops) | Rewinds \(snapshot.audioDiagnostics.rewindCount) | Buffered \(snapshot.audioDiagnostics.bufferedFrames)f | Target \(snapshot.audioDiagnostics.targetClampFrames)/\(snapshot.audioDiagnostics.maxClampFrames)f (quantum \(snapshot.audioDiagnostics.observedDeviceQuantum)f, card \(snapshot.audioDiagnostics.captureChunkFrames)f)")
         let rd = snapshot.replayDrops
         lines.append("- Replay Drops: total=\(rd.total) (backlog=\(rd.backlogCap), sparePrep=\(rd.sparePreparing), sink=\(rd.sinkNotReady), backpressure=\(rd.encoderBackpressure), mismatch=\(rd.writerMismatch), nonMonotonic=\(rd.nonMonotonicPTS), gpu=\(rd.gpuFailed))")
         lines.append("")
@@ -449,7 +465,6 @@ public enum DiagnosticsReportBuilder {
         if display.compositeFilter != dd.compositeFilter { diffs.append("compositeFilter=\(display.compositeFilter.rawValue)") }
         if abs(display.sharpness - dd.sharpness) > 0.001 { diffs.append(String(format: "sharpness=%.0f%%", display.sharpness * 100)) }
         if display.vsyncEnabled != dd.vsyncEnabled { diffs.append("vsync=\(display.vsyncEnabled)") }
-        if display.useMetalDisplayLink != dd.useMetalDisplayLink { diffs.append("metalDisplayLink=\(display.useMetalDisplayLink)") }
         let activeEffects = display.effects.activeKinds.map(\.label)
         if !activeEffects.isEmpty { diffs.append("effects=\(activeEffects.joined(separator: ","))") }
         if recording.codec != dr.codec { diffs.append("recording.codec=\(recording.codec.rawValue)") }

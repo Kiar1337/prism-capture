@@ -75,6 +75,10 @@ extension CaptureEngine {
                     if ringDiag != self.audioDiagnostics {
                         self.audioDiagnostics = ringDiag
                     }
+                    let sound = self.audioEngine.soundLatency
+                    if sound != self.soundLatency {
+                        self.soundLatency = sound
+                    }
                     let rate = self.audioEngine.activeSampleRate
                     if abs(rate - self.audioSampleRate) >= 1.0 {
                         self.audioSampleRate = rate
@@ -116,9 +120,13 @@ extension CaptureEngine {
         }
     }
 
-    private func evaluateBandwidthBottleneck(with s: LatencySnapshot) {
+    func evaluateBandwidthBottleneck(with s: LatencySnapshot) {
+        // Switching formats would end the recording, also while it is being split for HDR.
+        if isRecording || isSplittingRecordingForHDR {
+            bandwidthMonitor.resetWindow()
+            return
+        }
         guard isRunning,
-              !isRecording,
               autoBandwidthAdaptation,
               !isFormatManuallyOverridden else {
             return
@@ -151,6 +159,7 @@ extension CaptureEngine {
         )
         bottleneckStatusMessage = "\(reason) — switched to \(fallback.displayName) (~\(fallback.bandwidthLabel))"
         selectFormatInternal(id: fallback.id, isManualOverride: false)
+        postNotice("\(reason). Switched to \(fallback.displayName) to keep up.", source: .system, severity: .warning)
     }
 
     // MARK: - System, Sleep & Power Observers
@@ -158,15 +167,17 @@ extension CaptureEngine {
     func observeDeviceNotifications() {
         let connectedTask = Task { @MainActor [weak self] in
             for await note in NotificationCenter.default.notifications(named: AVCaptureDevice.wasConnectedNotification) {
-                let name = (note.object as? AVCaptureDevice)?.localizedName ?? "unknown"
-                PrismLog.capture.info("Capture device connected: \(name, privacy: .private)")
+                let device = note.object as? AVCaptureDevice
+                let kind = device?.hasMediaType(.video) == true ? "video" : "audio"
+                PrismLog.capture.info("Capture device connected (\(kind, privacy: .public)): \(device?.localizedName ?? "unknown", privacy: .private)")
                 self?.refreshDevices(autoSelectIfNeeded: false)
             }
         }
         let disconnectedTask = Task { @MainActor [weak self] in
             for await note in NotificationCenter.default.notifications(named: AVCaptureDevice.wasDisconnectedNotification) {
-                let name = (note.object as? AVCaptureDevice)?.localizedName ?? "unknown"
-                PrismLog.capture.info("Capture device disconnected: \(name, privacy: .private)")
+                let device = note.object as? AVCaptureDevice
+                let kind = device?.hasMediaType(.video) == true ? "video" : "audio"
+                PrismLog.capture.info("Capture device disconnected (\(kind, privacy: .public)): \(device?.localizedName ?? "unknown", privacy: .private)")
                 self?.refreshDevices(autoSelectIfNeeded: false)
             }
         }

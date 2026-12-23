@@ -62,31 +62,6 @@ struct LiquidGlassCapsuleModifier: ViewModifier {
     }
 }
 
-struct LiquidGlassNoticeBannerModifier: ViewModifier {
-    let tint: Color
-
-    func body(content: Content) -> some View {
-        if #available(macOS 26.0, *) {
-            content
-                .glassEffect(.regular.tint(tint.opacity(0.34)), in: Capsule())
-                .overlay(
-                    Capsule()
-                        .strokeBorder(tint.opacity(0.45), lineWidth: 0.75)
-                )
-                .shadow(color: .black.opacity(0.28), radius: 12, y: 5)
-        } else {
-            content
-                .background(.ultraThinMaterial, in: Capsule())
-                .background(tint.opacity(0.42), in: Capsule())
-                .overlay(
-                    Capsule()
-                        .strokeBorder(tint.opacity(0.5), lineWidth: 0.75)
-                )
-                .shadow(color: .black.opacity(0.3), radius: 12, y: 5)
-        }
-    }
-}
-
 struct AdaptiveGlassContainer<Content: View>: View {
     var spacing: CGFloat = 20
     @ViewBuilder let content: Content

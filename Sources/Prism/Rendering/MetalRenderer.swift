@@ -15,7 +15,7 @@ import QuartzCore
 ///   custom LUT/shader state, reset generations, and detected HDR/P3 flags.
 /// - `pipelineCache` (`MutexBox<PipelineCacheState>`): guards compiled unpack/display/halation PSOs
 ///   and deduplicated pipeline failure logs.
-/// - `presentStateLock` (`OSAllocatedUnfairLock`): guards pending-present count, last commit time,
+/// - `presentStateLock` (`OSAllocatedUnfairLock`): guards the VSync frame queue state, drawable size,
 ///   VSync skip count, render skip count, and active render path label.
 /// - `previewPath`, `snapshotPath`, `recordingPath`, `replayPath` (`RenderPath`, each backed by `MutexBox`):
 ///   isolate per-output command queues, `CVMetalTextureCache`, render pass descriptors, scratch/history
@@ -271,7 +271,7 @@ public final class MetalRenderer: Sendable {
     let replayPath: RenderPath
     let previewInFlightSemaphore = DispatchSemaphore(value: 2)
     let presentStateLock = OSAllocatedUnfairLock(
-        initialState: (pending: 0, lastCommit: 0.0, vsyncSkips: 0, renderSkips: 0, pathLabel: "—", metalFXActive: false)
+        initialState: (queue: VSyncQueueGuard(), drawableSize: CGSize.zero, vsyncSkips: 0, renderSkips: 0, pathLabel: "—", metalFXActive: false)
     )
     let hasLoggedFirstPreviewFrame = OSAllocatedUnfairLock(initialState: false)
     let renderStartTime = CFAbsoluteTimeGetCurrent()

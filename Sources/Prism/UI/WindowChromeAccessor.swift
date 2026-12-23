@@ -5,6 +5,8 @@ struct WindowChromeAccessor: NSViewRepresentable {
     let alwaysOnTop: Bool
     let showTrafficLights: Bool
     let isCapturing: Bool
+    let startInFullScreen: Bool
+    let isReconnect: Bool
     let onWindowClose: @MainActor @Sendable () -> Void
 
     final class Coordinator {
@@ -38,6 +40,18 @@ struct WindowChromeAccessor: NSViewRepresentable {
                 }
             }
         }
+    }
+
+    /// Only a capture the user starts opens in full screen: switching sources, or a card that comes
+    /// back after a brief disconnect, keeps the window the way the user left it.
+    static func shouldEnterFullScreen(
+        enabled: Bool,
+        wasCapturing: Bool,
+        isCapturing: Bool,
+        isReconnect: Bool,
+        isFullScreen: Bool
+    ) -> Bool {
+        enabled && !wasCapturing && isCapturing && !isReconnect && !isFullScreen
     }
 
     func makeCoordinator() -> Coordinator {
@@ -77,7 +91,17 @@ struct WindowChromeAccessor: NSViewRepresentable {
             }
             if captureChanged {
                 window.backgroundColor = isCapturing ? .black : .windowBackgroundColor
+                let enterFullScreen = Self.shouldEnterFullScreen(
+                    enabled: startInFullScreen,
+                    wasCapturing: coord.lastIsCapturing == true,
+                    isCapturing: isCapturing,
+                    isReconnect: isReconnect,
+                    isFullScreen: window.styleMask.contains(.fullScreen)
+                )
                 coord.lastIsCapturing = isCapturing
+                if enterFullScreen {
+                    window.toggleFullScreen(nil)
+                }
             }
             if lightsChanged {
                 coord.lastShowTrafficLights = showTrafficLights

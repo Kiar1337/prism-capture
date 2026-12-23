@@ -198,6 +198,85 @@ extension AudioEngine {
         availableOutputDevices().first(where: { $0.id == uid })?.deviceID
     }
 
+    static func deviceID(forInputUID uid: String) -> AudioDeviceID? {
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyTranslateUIDToDevice,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var cfUID = uid as CFString
+        var deviceID = AudioDeviceID(kAudioObjectUnknown)
+        var size = UInt32(MemoryLayout<AudioDeviceID>.size)
+        let status = withUnsafeMutablePointer(to: &cfUID) {
+            AudioObjectGetPropertyData(
+                AudioObjectID(kAudioObjectSystemObject), &addr, UInt32(MemoryLayout<CFString>.size), $0, &size, &deviceID
+            )
+        }
+        return status == noErr && deviceID != kAudioObjectUnknown ? deviceID : nil
+    }
+
+    // MARK: - Device Buffer Size
+
+    /// Sound pieces requested from the output (played) and the capture card (delivered), at 48 kHz.
+    static let preferredOutputFrames = 128
+    static let preferredCaptureFrames = 256
+
+    /// Keeps the requested duration the same at higher sample rates and stays inside the device's range.
+    static func bufferFrames(preferred: Int, sampleRate: Double, allowed: ClosedRange<Int>) -> Int {
+        min(max(max(preferred, 1) * rateScale(sampleRate), allowed.lowerBound), allowed.upperBound)
+    }
+
+    /// 1 at 44.1/48 kHz, 2 at 88.2/96 kHz, 4 at 176.4/192 kHz, 8 at 352.8/384 kHz and above.
+    static func rateScale(_ sampleRate: Double) -> Int {
+        guard sampleRate.isFinite else { return 1 }
+        var scale = 1
+        while scale < 8, 48_000.0 * Double(scale) * 1.5 < sampleRate {
+            scale *= 2
+        }
+        return scale
+    }
+
+    /// Asks CoreAudio for smaller buffers than its default 512 frames. The size belongs to this
+    /// process only (other apps keep theirs); a device that refuses keeps its current size.
+    static func requestSmallBuffers(on deviceID: AudioDeviceID, preferred: Int) {
+        func read<T>(_ selector: AudioObjectPropertySelector, _ value: T) -> T? {
+            var addr = AudioObjectPropertyAddress(
+                mSelector: selector, mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain
+            )
+            var out = value
+            var size = UInt32(MemoryLayout<T>.size)
+            let status = withUnsafeMutablePointer(to: &out) {
+                AudioObjectGetPropertyData(deviceID, &addr, 0, nil, &size, $0)
+            }
+            return status == noErr ? out : nil
+        }
+        guard let current = read(kAudioDevicePropertyBufferFrameSize, UInt32(0)),
+              let range = read(kAudioDevicePropertyBufferFrameSizeRange, AudioValueRange()),
+              range.mMinimum >= 1, range.mMaximum >= range.mMinimum, range.mMaximum <= 1_048_576 else {
+            return
+        }
+        let rate = read(kAudioDevicePropertyNominalSampleRate, Float64(0)) ?? 48_000
+        let wanted = bufferFrames(
+            preferred: preferred,
+            sampleRate: rate,
+            allowed: Int(range.mMinimum)...Int(range.mMaximum)
+        )
+        // Never raise a device's own smaller size at 48 kHz; at higher rates the same length needs more frames.
+        guard wanted < Int(current) || (rateScale(rate) > 1 && wanted != Int(current)) else { return }
+        var frames = UInt32(wanted)
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyBufferFrameSize,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        let status = AudioObjectSetPropertyData(
+            deviceID, &addr, 0, nil, UInt32(MemoryLayout<UInt32>.size), &frames
+        )
+        if status != noErr {
+            PrismLog.audio.info("Audio device kept its \(current)-frame buffer (status \(status))")
+        }
+    }
+
     private static func outputChannelCount(for deviceID: AudioDeviceID) -> Int {
         var addr = AudioObjectPropertyAddress(
             mSelector: kAudioDevicePropertyStreamConfiguration,

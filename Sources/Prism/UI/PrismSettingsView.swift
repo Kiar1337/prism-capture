@@ -168,13 +168,13 @@ struct PrismSettingsView: View {
 
                 settingsToggle(
                     "Show Telemetry HUD",
-                    subtitle: "Displays live FPS, bandwidth, latency, and USB link info · ⌘I",
+                    subtitle: "Shows frame rate, picture and sound delay, and dropped frames · ⌘I",
                     isOn: $settings.showHUD
                 )
 
                 settingsToggle(
                     "Show Debug Telemetry",
-                    subtitle: "Adds frame intervals, 3-second latency spikes, GPU path, and skip counters to the HUD",
+                    subtitle: "Adds 3-second peaks, skipped frames, sound buffer, and signal details to the HUD",
                     isOn: $settings.showDebugHUD
                 )
                 .disabled(!settings.showHUD)
@@ -183,6 +183,12 @@ struct PrismSettingsView: View {
                     "Float Window on Top",
                     subtitle: "Keeps the capture window above other apps · ⌘T",
                     isOn: $settings.alwaysOnTop
+                )
+
+                settingsToggle(
+                    "Start Captures in Full Screen",
+                    subtitle: "Fills the display when a capture starts · Esc returns to a window",
+                    isOn: $settings.startInFullScreen
                 )
             }
 

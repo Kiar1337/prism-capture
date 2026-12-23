@@ -18,7 +18,10 @@ public final class AudioRingBuffer: @unchecked Sendable {
         public let targetClampFrames: Int
         public let maxClampFrames: Int
         public let observedDeviceQuantum: Int
+        /// Frames in the most recent write (the size of the pieces the capture device delivers).
+        public let captureChunkFrames: Int
         public let bufferedFrames: Int
+        public let rateScale: Int
 
         public init(
             trylockMisses: UInt64 = 0,
@@ -29,7 +32,9 @@ public final class AudioRingBuffer: @unchecked Sendable {
             targetClampFrames: Int = AudioRingBuffer.defaultTargetClampFrames,
             maxClampFrames: Int = AudioRingBuffer.defaultMaxBufferedFrames,
             observedDeviceQuantum: Int = 0,
-            bufferedFrames: Int = 0
+            captureChunkFrames: Int = 0,
+            bufferedFrames: Int = 0,
+            rateScale: Int = 1
         ) {
             self.trylockMisses = trylockMisses
             self.underruns = underruns
@@ -39,7 +44,9 @@ public final class AudioRingBuffer: @unchecked Sendable {
             self.targetClampFrames = targetClampFrames
             self.maxClampFrames = maxClampFrames
             self.observedDeviceQuantum = observedDeviceQuantum
+            self.captureChunkFrames = captureChunkFrames
             self.bufferedFrames = bufferedFrames
+            self.rateScale = rateScale
         }
     }
 
@@ -73,6 +80,10 @@ public final class AudioRingBuffer: @unchecked Sendable {
     private var writeHeadPtr: UnsafeMutablePointer<PrismAtomicInt64> { atomics.pointer(to: \.writeHead)! }
     private var writeReserveHeadPtr: UnsafeMutablePointer<PrismAtomicInt64> { atomics.pointer(to: \.writeReserveHead)! }
     private var activeReadFloorPtr: UnsafeMutablePointer<PrismAtomicInt64> { atomics.pointer(to: \.activeReadFloor)! }
+    private var captureAnchorBitsPtr: UnsafeMutablePointer<PrismAtomicUInt64> { atomics.pointer(to: \.captureAnchorBits)! }
+    private var soundLatencyBitsPtr: UnsafeMutablePointer<PrismAtomicUInt64> { atomics.pointer(to: \.soundLatencyBits)! }
+    private var rateScalePtr: UnsafeMutablePointer<PrismAtomicInt64> { atomics.pointer(to: \.rateScale)! }
+    private var lastWriteFramesPtr: UnsafeMutablePointer<PrismAtomicInt64> { atomics.pointer(to: \.lastWriteFrames)! }
     private var readHeadPtr: UnsafeMutablePointer<PrismAtomicInt64> { atomics.pointer(to: \.readHead)! }
     private var trimHeadPtr: UnsafeMutablePointer<PrismAtomicInt64> { atomics.pointer(to: \.trimHead)! }
     private var clearFloorPtr: UnsafeMutablePointer<PrismAtomicInt64> { atomics.pointer(to: \.clearFloor)! }
@@ -150,14 +161,49 @@ public final class AudioRingBuffer: @unchecked Sendable {
 
     public var currentTargetClampFrames: Int {
         let v = Int(prism_ring_load_target_clamp_acquire(atomics))
-        return v > 0 ? v : targetClampFrames
+        return (v > 0 ? v : targetClampFrames) * rateScale
     }
 
     public var currentMaxClampFrames: Int {
         let v = Int(prism_ring_load_max_clamp_acquire(atomics))
-        return v > 0 ? v : maxBufferedFrames
+        return (v > 0 ? v : maxBufferedFrames) * rateScale
     }
 
+    /// Buffer limits are given in 48 kHz frames; at higher rates they are multiplied by this so they
+    /// always hold the same length of sound.
+    public var rateScale: Int {
+        max(1, Int(prism_atomic_i64_load_acquire(rateScalePtr)))
+    }
+
+    public func setRateScale(_ scale: Int) {
+        prism_atomic_i64_store_release(rateScalePtr, Int64(min(max(scale, 1), 8)))
+    }
+
+    // MARK: - Measured Sound Latency
+
+    /// Producer thread, just before a write: when the first frame of that write was captured.
+    func noteCapture(hostSeconds: Double, sampleRate: Double) {
+        guard hostSeconds.isFinite, sampleRate > 0 else { return }
+        let anchor = hostSeconds - Double(prism_atomic_i64_load_relaxed(writeHeadPtr)) / sampleRate
+        prism_atomic_u64_store_release(captureAnchorBitsPtr, anchor.bitPattern)
+    }
+
+    /// Real-time reader thread, right after a read: when the output device takes that read's first frame.
+    func noteOutput(hostSeconds: Double, frameCount: Int, sampleRate: Double) {
+        let bits = prism_atomic_u64_load_acquire(captureAnchorBitsPtr)
+        guard isPrimed, bits != 0, sampleRate > 0 else { return }
+        let first = prism_atomic_i64_load_relaxed(readHeadPtr) - Int64(frameCount)
+        let latency = hostSeconds - (Double(bitPattern: bits) + Double(first) / sampleRate)
+        guard latency > 0, latency < 5 else { return }
+        prism_atomic_u64_store_release(soundLatencyBitsPtr, latency.bitPattern)
+    }
+
+    /// Seconds from the card capturing a sound to the output device receiving it; 0 until known.
+    var soundLatencySeconds: Double {
+        Double(bitPattern: prism_atomic_u64_load_acquire(soundLatencyBitsPtr))
+    }
+
+    /// Targets are in 48 kHz frames (see `rateScale`).
     public func setAdaptiveTargets(targetClamp: Int, maxClamp: Int) {
         controlLock.lock()
         defer { controlLock.unlock() }
@@ -179,11 +225,13 @@ public final class AudioRingBuffer: @unchecked Sendable {
 
     @inline(__always)
     private func activeLimits(extraDelay: Int) -> ActiveLimits {
+        let scale = rateScale
         let rawMax = Int(prism_ring_load_max_clamp_acquire(atomics))
         let rawTarget = Int(prism_ring_load_target_clamp_acquire(atomics))
-        let baseMax = rawMax > 0 ? min(max(rawMax, prebufferFrames), capacityFrames) : maxBufferedFrames
-        let baseTarget = rawTarget > 0 ? min(max(rawTarget, 0), baseMax) : min(targetClampFrames, baseMax)
-        let basePrebuffer = min(prebufferFrames, baseTarget)
+        let prebuffer = min(prebufferFrames * scale, capacityFrames)
+        let baseMax = min(max((rawMax > 0 ? rawMax : maxBufferedFrames) * scale, prebuffer), capacityFrames)
+        let baseTarget = min((rawTarget > 0 ? rawTarget : targetClampFrames) * scale, baseMax)
+        let basePrebuffer = min(prebuffer, baseTarget)
 
         let q = Int(prism_atomic_i64_load_acquire(maxObservedQuantumPtr))
         if q > baseMax {
@@ -223,7 +271,9 @@ public final class AudioRingBuffer: @unchecked Sendable {
             targetClampFrames: currentTargetClampFrames,
             maxClampFrames: currentMaxClampFrames,
             observedDeviceQuantum: observedDeviceQuantum,
-            bufferedFrames: bufferedFrames
+            captureChunkFrames: Int(prism_atomic_i64_load_acquire(lastWriteFramesPtr)),
+            bufferedFrames: bufferedFrames,
+            rateScale: rateScale
         )
     }
 
@@ -263,6 +313,9 @@ public final class AudioRingBuffer: @unchecked Sendable {
         _ = prism_atomic_i64_fetch_max_acq_rel(clearFloorPtr, w)
         _ = prism_atomic_i64_fetch_max_acq_rel(trimHeadPtr, w)
         prism_atomic_i64_store_release(maxObservedQuantumPtr, 0)
+        prism_atomic_i64_store_release(lastWriteFramesPtr, 0)
+        prism_atomic_u64_store_release(captureAnchorBitsPtr, 0)
+        prism_atomic_u64_store_release(soundLatencyBitsPtr, 0)
         prism_atomic_u64_store_release(underrunBasePtr, prism_atomic_u64_load_acquire(underrunTotalPtr))
         prism_atomic_u64_store_release(driftDropBasePtr, prism_atomic_u64_load_acquire(driftDropTotalPtr))
         prism_atomic_u64_store_release(rewindBasePtr, prism_atomic_u64_load_acquire(rewindTotalPtr))
@@ -284,6 +337,7 @@ public final class AudioRingBuffer: @unchecked Sendable {
 
     public func writeInterleavedStereo(from src: UnsafePointer<Float>, frameCount: Int) {
         guard frameCount > 0 else { return }
+        prism_atomic_i64_store_release(lastWriteFramesPtr, Int64(frameCount))
         let w = prism_atomic_i64_load_relaxed(writeHeadPtr)
         let r = prism_atomic_i64_load_acquire(readHeadPtr)
         let trim = prism_atomic_i64_load_acquire(trimHeadPtr)
@@ -449,7 +503,9 @@ public final class AudioRingBuffer: @unchecked Sendable {
         var readPos = effectiveRead
         var availAfterRewind = available
 
-        if available < frameCount,
+        // With a sync delay, act as soon as the reserve above that delay is used up; waiting until the
+        // buffer is empty would let a slow capture clock eat the whole delay.
+        if available < frameCount + extraDelay,
            capacityFrames >= Self.rewindFrames,
            available + Self.rewindFrames <= capacityFrames,
            framesPlayedSinceClear >= Self.rewindFrames,

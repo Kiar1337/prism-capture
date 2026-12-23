@@ -26,22 +26,25 @@
     </figure>
 
     <ul>
-        <li><strong>Standard Metrics:</strong> Hover any metric for an explanatory tooltip. Shows FPS vs. target, resolution/FourCC, bandwidth, USB link tier, HDR badge, GPU render time, capture delivery latency, <strong>Screen</strong> presentation latency (arrival &rarr; display), drops, <code>Rec Drops</code>, and status pills (<code>VSync</code>, <code>MetalFX</code> when upscaling or <code>MetalFX (1:1)</code> when idle, <code>Replay</code>, <code>Auto Comp</code>).</li>
-        <li><strong>Debug Telemetry:</strong> Enable in <em>View &rarr; Show Debug Telemetry</em> or Settings for frame interval deltas, 3-second peaks (including <strong>Screen 3s Peak</strong>), active GPU render path, mailbox skips, VSync trim, <code>Render Skips</code>, and <code>Not Shown</code> (<code>presentedTime == 0</code>).</li>
+        <li><strong>Four numbers:</strong> <strong>Frame Rate</strong>; <strong>Picture Delay</strong> (Card + Screen); <strong>Sound Delay</strong> (Prism + Output, where Output is what macOS reports your speakers or headphones add; highest for Bluetooth); and <strong>Dropped</strong> frames, including the recording's while one is running. Hover any of them for an explanation.</li>
+        <li><strong>Line below:</strong> Resolution and active modes: HDR, <code>MetalFX</code> (or <code>MetalFX (1:1)</code> when idle), VSync, Auto Comp, and Replay. Auto Comp is <code>paused</code> while you use a format you picked yourself, and orange after it switched to a lighter one. A USB connection too slow for uncompressed 1080p60 appears in red.</li>
+        <li><strong>Red numbers:</strong> A number turns red only when it stays really bad for 5 seconds, and goes back to normal once it recovers.</li>
+        <li><strong>Notifications:</strong> Warnings, errors, saved files, and copied frames appear in the top-right corner and leave after 8.5 seconds. Point at one to keep it, or close it with <strong>&times;</strong>. If capture failed, the reason stays in place of the picture.</li>
+        <li><strong>Debug Telemetry:</strong> Enable in <em>View &rarr; Show Debug Telemetry</em> or Settings for 3-second peaks, skipped frames, the sound buffer and sample rate, and signal details. Counters such as <code>VSync Trim</code>, <code>Render Skips</code>, <code>Not Shown</code> (counts up normally while the preview is covered), and <code>Underruns</code> appear only once they are above zero.</li>
     </ul>
 
     <figure class="visual-aid">
-        <img src="images/ch7-hud-anatomy.svg" width="700" height="310" alt="Annotated Telemetry HUD mockup labeling FPS, USB tier, HDR badge, resolution, drops, status pills, and Debug Telemetry row" />
-        <figcaption>Watch for an orange <code>USB 2.0</code> badge or rising <code>Rec Drops</code> during live capture.</figcaption>
+        <img src="images/ch7-hud-anatomy.svg" width="700" height="310" alt="Annotated Telemetry HUD labeling Frame Rate, Picture Delay, Sound Delay, Dropped, active modes, and Debug Telemetry rows" />
+        <figcaption>Watch for a red <code>USB 2.0</code> label or a red number during live capture.</figcaption>
     </figure>
 
     <h2>Settings (<kbd>&#8984;,</kbd>)</h2>
     <ul>
         <li><strong>Appearance:</strong> <em>Auto / Dark / Light</em> theme, <strong>Accent Color</strong>, and <strong>Animated Home Backdrop</strong>.</li>
-        <li><strong>Behavior:</strong> <strong>Keep Display Awake</strong> (<kbd>&#8997;&#8984;K</kbd>), <strong>Automatic Latency Compensator</strong>, HUD/Debug defaults, and <strong>Float on Top</strong>.</li>
+        <li><strong>Behavior:</strong> <strong>Keep Display Awake</strong> (<kbd>&#8997;&#8984;K</kbd>), <strong>Automatic Latency Compensator</strong>, HUD/Debug defaults, <strong>Float on Top</strong>, and <strong>Start Captures in Full Screen</strong>.</li>
         <li><strong>Sources:</strong> Show or hide video sources from Home and the control bar without affecting presets or active capture.</li>
         <li><strong>Capture Defaults:</strong> Codec, bitrate, screenshot format, <em>Apply Filters &amp; Color</em> toggles, Replay duration, and Save Folder.</li>
-        <li><strong>Advanced:</strong> Experimental <strong>VSync DisplayLink Presenter</strong> (<code>CAMetalDisplayLink</code>, off by default), experimental <strong>Adaptive Audio Ring Buffer</strong> (floor: <code>max(2&times; quantum, 512)</code> frames, off by default), <strong>Measure Latency&hellip;</strong> (automatic 20-toggle HDMI loopback test &mdash; <em>flashes black/white at 2&nbsp;Hz for ~10&nbsp;s; press <kbd>Esc</kbd> anytime to stop</em> &mdash; or 240&nbsp;fps slow-mo camera clock), and <strong>Copy Diagnostics&hellip;</strong> (privacy-scrubbed support report).</li>
+        <li><strong>Advanced:</strong> Experimental <strong>Adaptive Audio Ring Buffer</strong> (keeps only about 11&nbsp;ms of sound in reserve when the card delivers steadily; off by default), <strong>Measure Latency&hellip;</strong> (Prism's own delay live; total delay with a cable from your Mac's video output to the capture card &mdash; <em>a gray square flashes twice a second for about 10&nbsp;s; press <kbd>Esc</kbd> anytime to stop</em> &mdash; or total delay with a console by filming the passthrough TV and Prism together at 240&nbsp;fps), and <strong>Copy Diagnostics&hellip;</strong> (privacy-scrubbed support report).</li>
     </ul>
 
     <h2>Keyboard Shortcuts</h2>
@@ -75,6 +78,7 @@
         <li><strong>Card not listed:</strong> Check <em>System Settings &rarr; Privacy &amp; Security &rarr; Camera</em>, reconnect USB, and press <kbd>&#8984;R</kbd>.</li>
         <li><strong>Orange <code>USB 2.0</code> badge or low FPS:</strong> Plug directly into a USB-C / Thunderbolt port with a 5 Gbps+ data cable.</li>
         <li><strong>Washed-out grays or crushed blacks:</strong> Switch <strong>Color Range</strong> between <em>Limited (16&ndash;235)</em> and <em>Full (0&ndash;255)</em> in <strong>Display</strong>.</li>
+        <li><strong>Higher Screen delay in a window:</strong> With VSync on, macOS sometimes shows every frame one refresh later (about 16 ms). Going to full screen and back can end it.</li>
         <li><strong>Audio ahead of video:</strong> Increase <strong>Audio Sync Delay</strong> (<code>0&ndash;250 ms</code>) in <strong>Audio</strong>.</li>
         <li><strong>No audio:</strong> Check Microphone permission, verify <strong>Input Device</strong> isn&rsquo;t <em>None</em>, and unmute (<kbd>&#8679;&#8984;M</kbd>).</li>
     </ul>

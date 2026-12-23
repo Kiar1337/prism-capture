@@ -1,5 +1,139 @@
 import SwiftUI
 
+/// Problem counters for the Debug HUD: only the ones that happened, so a healthy stream stays short.
+struct HUDCounter: Equatable {
+    let title: String
+    let value: String
+    let help: String
+
+    static func skippedFrames(_ s: LatencySnapshot) -> [HUDCounter] {
+        var counters: [HUDCounter] = []
+        if s.mailboxSupersededFrames > 0 {
+            counters.append(HUDCounter(
+                title: "Mailbox Skips", value: "\(s.mailboxSupersededFrames)",
+                help: "Frames replaced by a newer one before Prism drew them. Does not affect recording."
+            ))
+        }
+        if s.vsyncSkippedFrames > 0 {
+            let percent = s.vsyncSkipPercent
+            counters.append(HUDCounter(
+                title: "VSync Trim",
+                value: percent < 0.1 ? "<0.1%" : String(format: "%.1f%%", percent),
+                help: "\(s.vsyncSkippedFrames) preview frames left out so VSync doesn't build up a queue. A few are normal. Does not affect recording."
+            ))
+        }
+        if s.renderSkippedFrames > 0 {
+            counters.append(HUDCounter(
+                title: "Render Skips", value: "\(s.renderSkippedFrames)",
+                help: "Preview frames the renderer could not draw because the GPU was still busy with earlier frames or no display buffer was free. Does not affect recording."
+            ))
+        }
+        if s.notShownFrames > 0 {
+            counters.append(HUDCounter(
+                title: "Not Shown", value: "\(s.notShownFrames)",
+                help: "Preview frames macOS never displayed. This counts up normally while the preview is covered or hidden by other windows. Does not affect recording."
+            ))
+        }
+        return counters
+    }
+
+    static func soundProblems(_ d: AudioRingBuffer.Diagnostics) -> [HUDCounter] {
+        var counters: [HUDCounter] = []
+        if d.underruns > 0 {
+            counters.append(HUDCounter(
+                title: "Underruns", value: "\(d.underruns)",
+                help: "Times the sound ran out before more arrived from the card. Each one can be heard as a short gap."
+            ))
+        }
+        if d.overflows > 0 {
+            counters.append(HUDCounter(
+                title: "Overflows", value: "\(d.overflows)",
+                help: "Times sound was left out because the buffer was full."
+            ))
+        }
+        if d.driftDrops > 0 {
+            counters.append(HUDCounter(
+                title: "Drift Trims", value: "\(d.driftDrops)",
+                help: "Smooth trims that keep the delay low. A few at the start are normal."
+            ))
+        }
+        if d.rewindCount > 0 {
+            counters.append(HUDCounter(
+                title: "Rewinds", value: "\(d.rewindCount)",
+                help: "Short crossfaded repeats that cover for a card clock slightly slower than the sound output."
+            ))
+        }
+        return counters
+    }
+}
+
+/// Decides which HUD numbers turn red: only those that stay really bad for 5 seconds.
+struct HUDAlerts: Equatable {
+    enum Metric: CaseIterable { case frameRate, picture, sound, dropped, recordingDropped }
+
+    static let checkInterval = 0.5
+    static let checksUntilRed = 10
+
+    private(set) var red: Set<Metric> = []
+    private var badness: [Metric: Int] = [:]
+    private var lastCounts: [Metric: UInt64] = [:]
+    private var checksSinceRise: [Metric: Int] = [:]
+
+    /// Call once per `checkInterval`. `soundBreaks` and `recordingDropped` are running totals.
+    mutating func check(
+        stats s: LatencySnapshot,
+        soundDelayMs: Double,
+        soundBreaks: UInt64,
+        recordingDropped: Int
+    ) {
+        let frameMs = s.targetFPS > 0 ? 1000 / s.targetFPS : 0
+        // A steady 60 fps source in a 120 fps format is healthy. Low is only bad when frames get lost,
+        // come unevenly, or stop.
+        let dropsUp = keepsRising(.dropped, count: UInt64(max(0, s.droppedFrames)), checks: 2)
+        let isLosingFrames = dropsUp || s.frameIntervalMs <= 0 || s.maxIntervalMs > s.frameIntervalMs * 1.45
+        update(.frameRate, isBad: s.targetFPS > 0 && s.fps < s.targetFPS * 0.85 && isLosingFrames)
+        update(.picture, isBad: s.deliveryLatencyMs + s.screenLatencyMs > max(85, frameMs * 5))
+        let soundBreaksUp = keepsRising(.sound, count: soundBreaks, checks: 4)
+        update(.sound, isBad: soundDelayMs > 80 || soundBreaksUp)
+        let recordingDropsUp = keepsRising(.recordingDropped, count: UInt64(max(0, recordingDropped)), checks: 2)
+        updateDrops(.dropped, total: s.droppedFrames, isRising: dropsUp)
+        updateDrops(.recordingDropped, total: recordingDropped, isRising: recordingDropsUp)
+    }
+
+    /// Red only while frames are lost every second or more often, and never at zero.
+    private mutating func updateDrops(_ metric: Metric, total: Int, isRising: Bool) {
+        guard total > 0 else {
+            badness[metric] = 0
+            checksSinceRise[metric] = nil
+            red.remove(metric)
+            return
+        }
+        update(metric, isBad: isRising)
+    }
+
+    /// A short recovery doesn't reset the count, so a number that keeps going bad still turns red.
+    private mutating func update(_ metric: Metric, isBad: Bool) {
+        let score = min(max(badness[metric, default: 0] + (isBad ? 1 : -2), 0), Self.checksUntilRed)
+        badness[metric] = score
+        if score == Self.checksUntilRed {
+            red.insert(metric)
+        } else if score == 0 {
+            red.remove(metric)
+        }
+    }
+
+    /// True for this many checks after the total last went up.
+    private mutating func keepsRising(_ metric: Metric, count: UInt64, checks: Int) -> Bool {
+        defer { lastCounts[metric] = count }
+        if let last = lastCounts[metric], count > last {
+            checksSinceRise[metric] = 0
+        } else {
+            checksSinceRise[metric] = min(checksSinceRise[metric] ?? checks, checks - 1) + 1
+        }
+        return checksSinceRise[metric, default: checks] < checks
+    }
+}
+
 // Isolated Telemetry HUD (prevents 10 Hz re-renders of ContentView)
 
 struct LatencyHUDView: View {
@@ -12,301 +146,300 @@ struct LatencyHUDView: View {
     let showDebugInfo: Bool
     var onOpenDiagnostics: (() -> Void)? = nil
     @Environment(\.prismAccent) private var prismAccent
+    @State private var alerts = HUDAlerts()
 
     var body: some View {
         let s = engine.stats
-        let fpsText = s.targetFPS > 0
-            ? String(format: "%.1f / %.0f FPS", s.fps, s.targetFPS)
-            : String(format: "%.1f FPS", s.fps)
-        let isThrottled = s.targetFPS > 0 && s.fps > 0 && s.fps < (s.targetFPS * 0.85)
-        let captureElevated = s.deliveryLatencyMs > 22.0
-        let gpuElevated = s.renderTimeMs > 12.0
-        let screenElevated = s.screenLatencyMs > 30.0
 
-        VStack(alignment: .leading, spacing: 5) {
-            // Row 1: Stream rate, format, bandwidth, USB link, color mode
-            HStack(spacing: 8) {
-                Text(fpsText)
-                    .font(.system(.caption, design: .monospaced).bold())
-                    .foregroundStyle(isThrottled ? .yellow : .green)
-                separatorDot
-                Text("\(s.activeResolution) \(s.activePixelFormat)")
-                    .font(.system(.caption, design: .monospaced))
-                    .foregroundStyle(.primary)
-                if let fmt = selectedFormat {
-                    separatorDot
-                    Text("~\(fmt.bandwidthLabel)")
-                        .font(.system(.caption, design: .monospaced))
-                        .foregroundStyle(.white.opacity(0.88))
-                }
-                if let link = selectedUSBLink {
-                    separatorDot
-                    Text(link.label)
-                        .font(.system(.caption, design: .monospaced))
-                        .foregroundStyle(link.isBottleneckedFor1080p60 ? Color.orange : Color.green)
-                }
-                if colorSpaceMode.isHDR || (colorSpaceMode == .auto && engine.isHDRSignalDetected) {
-                    hudBadge("HDR", tint: .yellow)
-                } else if colorSpaceMode != .auto {
-                    Text(colorSpaceMode.label)
-                        .font(.system(.caption2, design: .monospaced))
-                        .foregroundStyle(prismAccent)
-                }
+        VStack(alignment: .leading, spacing: 7) {
+            HStack(alignment: .top, spacing: 18) {
+                frameRateTile(s)
+                pictureTile(s)
+                soundTile
+                droppedTile(s)
             }
 
-            // Row 2: Clear performance metrics + active feature badges
-            HStack(spacing: 10) {
-                metricLabel(
-                    title: "GPU",
-                    value: String(format: "%.2f ms", s.renderTimeMs),
-                    valueColor: gpuElevated ? .orange : .white.opacity(0.92)
-                )
-                .help("Total preview render time including drawable wait, CPU encoding, and GPU completion")
+            infoLine(s)
 
-                metricLabel(
-                    title: "Capture",
-                    value: String(format: "%.1f ms", s.deliveryLatencyMs),
-                    valueColor: captureElevated ? .orange : .white.opacity(0.92)
-                )
-                .help("Smoothed USB/AVFoundation capture ingest latency (frame arrival minus PTS)")
-
-                metricLabel(
-                    title: "Screen",
-                    value: s.screenLatencyMs > 0 ? String(format: "%.1f ms", s.screenLatencyMs) : "—",
-                    valueColor: screenElevated ? .orange : .white.opacity(0.92)
-                )
-                .help("Smoothed time from capture arrival until the frame reaches the display (excludes the monitor's own processing)")
-
-                metricLabel(
-                    title: "Drops",
-                    value: "\(s.droppedFrames)",
-                    valueColor: s.droppedFrames > 0 ? .orange : .white.opacity(0.88)
-                )
-                .help("Frames dropped by AVFoundation before reaching Prism")
-
-                if engine.isRecording {
-                    metricLabel(
-                        title: "Rec Drops",
-                        value: "\(engine.recordingDroppedFrames)",
-                        valueColor: engine.recordingDroppedFrames > 0 ? .orange : .white.opacity(0.88)
-                    )
-                    .help("Frames left out of the recording because the encoder or disk fell behind")
-                }
-
-                if vsyncEnabled {
-                    hudPill(icon: "display.2", label: "VSync", tint: prismAccent)
-                }
-                if s.isMetalFXActive {
-                    hudPill(icon: "sparkles", label: "MetalFX", tint: prismAccent)
-                        .help("Apple MetalFX 2× spatial upscaling is active")
-                } else if scalingFilter == .metalFX && (engine.renderer?.isMetalFXSupported == true) {
-                    hudPill(icon: "sparkles", label: "MetalFX (1:1)", tint: .secondary)
-                        .help("MetalFX activates when upscaling above source resolution; currently using Bicubic")
-                }
-                if engine.isReplayBufferActive {
-                    hudPill(icon: "arrow.counterclockwise.circle.fill", label: "Replay \(engine.replayBufferSeconds)s", tint: prismAccent)
-                }
-                if engine.autoBandwidthAdaptation {
-                    hudPill(
-                        icon: "bolt.badge.clock.fill",
-                        label: "Auto Comp",
-                        tint: engine.bottleneckStatusMessage != nil ? .orange : prismAccent
-                    )
-                }
-                if engine.adaptiveAudioLatencyEnabled {
-                    let targetFrames = engine.audioDiagnostics.targetClampFrames
-                    let rate = max(engine.audioSampleRate, 8_000)
-                    let targetMs = Double(targetFrames) / rate * 1000.0
-                    hudPill(
-                        icon: "waveform",
-                        label: String(format: "Audio Target %.1f ms", targetMs),
-                        tint: prismAccent
-                    )
-                    .help("Adaptive audio ring buffer target: \(targetFrames) frames at \(Int(rate)) Hz")
-                }
-            }
-            .font(.system(.caption2, design: .monospaced))
-
-            // Optional Debug Telemetry Section (enabled in Settings -> General or View menu)
             if showDebugInfo {
                 Rectangle()
                     .fill(.white.opacity(0.14))
                     .frame(height: 1)
-                    .padding(.vertical, 1)
-
-                VStack(alignment: .leading, spacing: 3) {
-                    HStack(spacing: 10) {
-                        metricLabel(
-                            title: "Frame Δ",
-                            value: String(format: "%.1f ms (max %.1f)", s.frameIntervalMs, s.maxIntervalMs),
-                            valueColor: s.maxIntervalMs > 24.0 ? .orange : .white.opacity(0.86)
-                        )
-                        metricLabel(
-                            title: "Capture Now",
-                            value: String(format: "%.1f ms (3s peak %.1f)", s.instantDeliveryLatencyMs, s.peakDeliveryLatencyMs),
-                            valueColor: s.peakDeliveryLatencyMs > 22.0 ? .orange : .white.opacity(0.86)
-                        )
-                        metricLabel(
-                            title: "GPU 3s Peak",
-                            value: String(format: "%.2f ms", s.peakRenderTimeMs),
-                            valueColor: s.peakRenderTimeMs > 12.0 ? .orange : .white.opacity(0.86)
-                        )
-                        metricLabel(
-                            title: "Screen 3s Peak",
-                            value: s.peakScreenLatencyMs > 0 ? String(format: "%.1f ms", s.peakScreenLatencyMs) : "—",
-                            valueColor: s.peakScreenLatencyMs > 30.0 ? .orange : .white.opacity(0.86)
-                        )
-                    }
-
-                    HStack(spacing: 10) {
-                        metricLabel(title: "Path", value: s.renderPathLabel, valueColor: .white.opacity(0.92))
-                        metricLabel(
-                            title: "Mailbox Skips",
-                            value: "\(s.mailboxSupersededFrames)",
-                            valueColor: s.mailboxSupersededFrames > 0 ? .yellow : .white.opacity(0.82)
-                        )
-                        metricLabel(
-                            title: "VSync Trim",
-                            value: vsyncTrimText(for: s),
-                            valueColor: vsyncTrimColor(for: s)
-                        )
-                        .help("Excess preview frames trimmed by the VSync anti-buildup guard to prevent display queue latency. Occasional trims occur from clock drift or background presentation delays; does not affect recording.")
-                        metricLabel(
-                            title: "Render Skips",
-                            value: "\(s.renderSkippedFrames)",
-                            valueColor: s.renderSkippedFrames > 0 ? .yellow : .white.opacity(0.82)
-                        )
-                        .help("Preview frames the renderer could not draw because the GPU was still busy with earlier frames or no display buffer was free. Does not affect recording.")
-                        metricLabel(
-                            title: "Not Shown",
-                            value: "\(s.notShownFrames)",
-                            valueColor: s.notShownFrames > 0 ? .yellow : .white.opacity(0.82)
-                        )
-                        .help("Presented frames whose drawable reported presentedTime == 0 (never displayed)")
-                        metricLabel(
-                            title: "Frames",
-                            value: "\(s.totalFrames)",
-                            valueColor: .white.opacity(0.75)
-                        )
-                    }
-
-                    let audioDiag = engine.audioDiagnostics
-                    HStack(spacing: 10) {
-                        metricLabel(
-                            title: "Underrun",
-                            value: "\(audioDiag.underruns)",
-                            valueColor: audioDiag.underruns > 0 ? .orange : .white.opacity(0.82)
-                        )
-                        .help("Number of times the audio output buffer ran short of captured frames before the ring buffer re-primed.")
-                        metricLabel(
-                            title: "Overflow",
-                            value: "\(audioDiag.overflows)",
-                            valueColor: audioDiag.overflows > 0 ? .orange : .white.opacity(0.82)
-                        )
-                        .help("Number of incoming audio writes that dropped oldest samples because the ring buffer was full.")
-                        metricLabel(
-                            title: "Drift Drop",
-                            value: "\(audioDiag.driftDrops)",
-                            valueColor: .white.opacity(0.82)
-                        )
-                        .help("Smooth crossfaded trims applied when the capture clock ran ahead of the audio output clock.")
-                        metricLabel(
-                            title: "Rewind",
-                            value: "\(audioDiag.rewindCount)",
-                            valueColor: .white.opacity(0.82)
-                        )
-                        .help("Crossfaded 512-frame concealment rewinds applied when the capture clock drifted slightly behind the output clock.")
-                        let bufRate = max(engine.audioSampleRate, 8_000)
-                        let bufferedMs = Double(audioDiag.bufferedFrames) / bufRate * 1000.0
-                        let bufMs = Double(audioDiag.targetClampFrames) / bufRate * 1000.0
-                        metricLabel(
-                            title: "Audio Buf",
-                            value: String(format: "%.1f / %.1f ms", bufferedMs, bufMs),
-                            valueColor: engine.adaptiveAudioLatencyEnabled ? prismAccent : .white.opacity(0.82)
-                        )
-                        .help("Currently buffered audio vs. ring buffer target: \(audioDiag.bufferedFrames) buffered / \(audioDiag.targetClampFrames) target / \(audioDiag.maxClampFrames) max frames (device quantum: \(audioDiag.observedDeviceQuantum) frames)")
-                        if let onOpenDiagnostics {
-                            Button("Diagnostics…") {
-                                onOpenDiagnostics()
-                            }
-                            .buttonStyle(.plain)
-                            .foregroundStyle(prismAccent)
-                            .accessibilityLabel("Open diagnostics report")
-                            .help("Review and copy a privacy-scrubbed diagnostics report")
-                        }
-                    }
-                }
-                .font(.system(.caption2, design: .monospaced))
-            }
-
-            if let notice = engine.bottleneckStatusMessage {
-                Text(notice)
-                    .font(.system(.caption2, design: .monospaced))
-                    .foregroundStyle(.orange)
-                    .lineLimit(1)
+                debugGrid(s)
             }
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 8)
+        .monospacedDigit()
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
         .fixedSize(horizontal: true, vertical: false)
         .modifier(LiquidGlassHUDModifier())
         .environment(\.colorScheme, .dark)
-    }
-
-    private var separatorDot: some View {
-        Text("•")
-            .foregroundStyle(.white.opacity(0.5))
-    }
-
-    private func metricLabel(title: String, value: String, valueColor: Color) -> some View {
-        HStack(spacing: 4) {
-            Text(title)
-                .foregroundStyle(.white.opacity(0.58))
-            Text(value)
-                .foregroundStyle(valueColor)
+        .task {
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(HUDAlerts.checkInterval))
+                var updated = alerts
+                updated.check(
+                    stats: engine.stats,
+                    soundDelayMs: engine.soundLatency.prismMs - Double(engine.audioDelayMs),
+                    soundBreaks: engine.audioDiagnostics.underruns &+ engine.audioDiagnostics.overflows,
+                    recordingDropped: engine.isRecording ? engine.recordingDroppedFrames : 0
+                )
+                if updated != alerts {
+                    alerts = updated
+                }
+            }
         }
     }
 
-    private func vsyncTrimText(for s: LatencySnapshot) -> String {
-        guard s.vsyncSkippedFrames > 0 else { return "0" }
-        let pct = s.vsyncSkipPercent
-        if pct < 0.1 {
-            return "\(s.vsyncSkippedFrames) (<0.1%)"
-        }
-        return String(format: "%d (%.1f%%)", s.vsyncSkippedFrames, pct)
+    // MARK: - Main Numbers
+
+    private func frameRateTile(_ s: LatencySnapshot) -> some View {
+        tile(
+            .frameRate,
+            "Frame Rate",
+            icon: "speedometer",
+            value: String(format: "%.1f", s.fps),
+            unit: "fps",
+            parts: [Part("Target", s.targetFPS > 0 ? String(format: "%.0f fps", s.targetFPS) : "—")]
+        )
+        .help("Frames arriving from the card each second, and the rate the format promises")
     }
 
-    private func vsyncTrimColor(for s: LatencySnapshot) -> Color {
-        let pct = s.vsyncSkipPercent
-        if pct >= 10.0 {
-            return .orange
-        }
-        if pct >= 3.0 {
-            return .yellow
-        }
-        return .white.opacity(0.82)
+    private func pictureTile(_ s: LatencySnapshot) -> some View {
+        tile(
+            .picture,
+            "Picture Delay",
+            icon: "display",
+            value: s.screenLatencyMs > 0 ? String(format: "%.0f", s.deliveryLatencyMs + s.screenLatencyMs) : "—",
+            unit: "ms",
+            parts: [Part("Card", milliseconds(s.deliveryLatencyMs)), Part("Screen", milliseconds(s.screenLatencyMs))]
+        )
+        .help("Card: from the frame's own timestamp until Prism receives it. Screen: from then until the frame reaches the display. The card's and monitor's own processing are not included.")
     }
 
-    private func hudBadge(_ label: String, tint: Color) -> some View {
-        Text(label)
-            .font(.system(.caption2, design: .monospaced).bold())
-            .foregroundStyle(tint)
-            .padding(.horizontal, 5)
-            .padding(.vertical, 1)
-            .background(tint.opacity(0.18), in: Capsule())
+    private var soundTile: some View {
+        let sound = engine.soundLatency
+        return tile(
+            .sound,
+            "Sound Delay",
+            icon: "speaker.wave.2.fill",
+            value: sound.isKnown ? String(format: "%.0f", sound.totalMs) : "—",
+            unit: "ms",
+            parts: [
+                Part("Prism", milliseconds(sound.prismMs)),
+                Part("Output", sound.isKnown ? String(format: "%.1f ms", sound.outputDeviceMs) : "—")
+            ]
+        )
+        .help("Prism: from the card capturing the sound until the output receives it, including Audio Sync Delay. Output: what macOS reports the speakers or headphones add (Bluetooth adds the most).")
     }
 
-    private func hudPill(icon: String, label: String, tint: Color) -> some View {
+    private func droppedTile(_ s: LatencySnapshot) -> some View {
+        tile(
+            .dropped,
+            "Dropped",
+            icon: "xmark.rectangle",
+            value: "\(s.droppedFrames)",
+            unit: "",
+            parts: engine.isRecording
+                ? [Part("Recording", "\(engine.recordingDroppedFrames)", metric: .recordingDropped)]
+                : []
+        )
+        .help("Frames lost before reaching Prism. While recording, also the frames left out because the encoder or disk fell behind.")
+    }
+
+    /// A live value that makes up a tile's main number, on its own row.
+    private struct Part {
+        let label: String
+        let value: String
+        let metric: HUDAlerts.Metric?
+
+        init(_ label: String, _ value: String, metric: HUDAlerts.Metric? = nil) {
+            self.label = label
+            self.value = value
+            self.metric = metric
+        }
+    }
+
+    private func milliseconds(_ value: Double) -> String {
+        value > 0 ? String(format: "%.1f ms", value) : "—"
+    }
+
+    private func tile(
+        _ metric: HUDAlerts.Metric,
+        _ title: String,
+        icon: String,
+        value: String,
+        unit: String,
+        parts: [Part]
+    ) -> some View {
+        let isRed = alerts.red.contains(metric)
+        let isAnyRed = isRed || parts.contains { $0.metric.map(alerts.red.contains) ?? false }
+        return VStack(alignment: .leading, spacing: 2) {
+            HStack(spacing: 4) {
+                Image(systemName: icon)
+                    .foregroundStyle(isAnyRed ? Color.red : prismAccent)
+                    .accessibilityHidden(true)
+                Text(title)
+                    .foregroundStyle(.white.opacity(0.6))
+            }
+            HStack(alignment: .firstTextBaseline, spacing: 3) {
+                Text(value)
+                    .font(.system(.title3, design: .rounded).weight(.semibold))
+                    .foregroundStyle(isRed ? Color.red : .white)
+                Text(unit)
+                    .foregroundStyle(.white.opacity(0.6))
+            }
+            ForEach(parts, id: \.label) { part in
+                let isPartRed = part.metric.map(alerts.red.contains) ?? false
+                HStack(spacing: 6) {
+                    Text(part.label)
+                        .foregroundStyle(.white.opacity(0.6))
+                    Spacer(minLength: 0)
+                    Text(part.value)
+                        .foregroundStyle(isPartRed ? Color.red : .white.opacity(0.88))
+                        .fixedSize()
+                }
+            }
+        }
+        .font(.caption2)
+        .lineLimit(1)
+        // A fixed width keeps the HUD still while the numbers change.
+        .frame(width: 102, alignment: .leading)
+        .accessibilityElement(children: .combine)
+        .accessibilityHint(isAnyRed ? "Problem lasting more than 5 seconds" : "")
+    }
+
+    // MARK: - Info Line
+
+    private func infoLine(_ s: LatencySnapshot) -> some View {
+        HStack(spacing: 14) {
+            mode("aspectratio", s.activeResolution)
+            if colorSpaceMode.isHDR || (colorSpaceMode == .auto && engine.isHDRSignalDetected) {
+                mode("sun.max.fill", "HDR", tint: .yellow)
+            } else if colorSpaceMode != .auto {
+                mode("paintpalette.fill", colorSpaceMode.label)
+            }
+            if s.isMetalFXActive {
+                mode("sparkles", "MetalFX")
+                    .help("Apple MetalFX 2× spatial upscaling is active")
+            } else if scalingFilter == .metalFX && engine.renderer?.isMetalFXSupported == true {
+                mode("sparkles", "MetalFX (1:1)")
+                    .help("MetalFX activates when upscaling above source resolution; currently using Bicubic")
+            }
+            if vsyncEnabled {
+                mode("display.2", "VSync")
+                    .help("Prevents image tearing by showing each frame in step with your display")
+            }
+            if engine.autoBandwidthAdaptation {
+                // It never overrides a format the user picked.
+                let isPaused = engine.isFormatManuallyOverridden
+                mode(
+                    "bolt.badge.clock.fill",
+                    isPaused ? "Auto Comp (paused)" : "Auto Comp",
+                    tint: isPaused ? .secondary : (engine.bottleneckStatusMessage != nil ? .orange : nil)
+                )
+                .help(isPaused
+                    ? "Automatic Latency Compensator is on, but leaves the format you picked alone."
+                    : engine.bottleneckStatusMessage ?? "Automatic Latency Compensator is on. It switches to a lighter format if the USB link can't keep up.")
+            }
+            if engine.isReplayBufferActive {
+                mode("arrow.counterclockwise.circle.fill", "Replay \(engine.replayBufferSeconds)s")
+            }
+            if let link = selectedUSBLink, link.isBottleneckedFor1080p60 {
+                mode("cable.connector", link.label, tint: .red)
+                    .help("This USB connection is too slow for uncompressed 1080p60. Try another port or cable.")
+            }
+        }
+        .font(.caption2)
+        .foregroundStyle(.white.opacity(0.75))
+        .lineLimit(1)
+    }
+
+    private func mode(_ icon: String, _ label: String, tint: Color? = nil) -> some View {
         HStack(spacing: 4) {
             Image(systemName: icon)
+                .foregroundStyle(tint ?? prismAccent)
+                .accessibilityHidden(true)
             Text(label)
-                .lineLimit(1)
         }
-        .fixedSize(horizontal: true, vertical: false)
-        .font(.system(.caption2, design: .monospaced).bold())
-        .foregroundStyle(tint)
-        .padding(.horizontal, 6)
-        .padding(.vertical, 2)
-        .background(tint.opacity(0.18), in: Capsule())
+        .accessibilityElement(children: .combine)
+    }
+
+    // MARK: - Debug Telemetry (Settings -> General or View menu)
+
+    private func debugGrid(_ s: LatencySnapshot) -> some View {
+        let audio = engine.audioDiagnostics
+        let rate = max(engine.audioSampleRate, 8_000)
+        return Grid(alignment: .leadingFirstTextBaseline, horizontalSpacing: 12, verticalSpacing: 4) {
+            row("3s Peak") {
+                metric("Card", String(format: "%.1f ms", s.peakDeliveryLatencyMs))
+                metric("Screen", s.peakScreenLatencyMs > 0 ? String(format: "%.1f ms", s.peakScreenLatencyMs) : "—")
+                metric("GPU", String(format: "%.1f ms", s.peakRenderTimeMs))
+                    .help("Longest preview render time including drawable wait, CPU encoding, and GPU completion")
+                metric("Frame Gap", String(format: "%.1f ms", s.maxIntervalMs))
+            }
+            row("Skipped") {
+                counterList(HUDCounter.skippedFrames(s))
+            }
+            row("Sound") {
+                metric("Buffer", String(
+                    format: "%.1f of %.1f ms",
+                    Double(audio.bufferedFrames) / rate * 1000,
+                    Double(audio.targetClampFrames) / rate * 1000
+                ))
+                .help("Sound held in reserve and its target. Output reads \(audio.observedDeviceQuantum) frames at a time; the card delivers \(audio.captureChunkFrames).")
+                metric("Rate", String(format: "%g kHz", rate / 1000))
+                counterList(HUDCounter.soundProblems(audio), whenEmpty: nil)
+            }
+            row("Setup") {
+                metric("Format", s.activePixelFormat)
+                if let selectedFormat {
+                    Text("~\(selectedFormat.bandwidthLabel)")
+                }
+                if let selectedUSBLink {
+                    Text(selectedUSBLink.label)
+                }
+                Text(s.renderPathLabel)
+                if let onOpenDiagnostics {
+                    Button("Diagnostics…", action: onOpenDiagnostics)
+                        .buttonStyle(.plain)
+                        .foregroundStyle(prismAccent)
+                        .accessibilityLabel("Open diagnostics report")
+                        .help("Review and copy a privacy-scrubbed diagnostics report")
+                }
+            }
+        }
+        .font(.caption2)
+        .foregroundStyle(.white.opacity(0.88))
+        .lineLimit(1)
+    }
+
+    private func row(_ title: String, @ViewBuilder content: () -> some View) -> some View {
+        GridRow {
+            Text(title)
+                .foregroundStyle(.white.opacity(0.5))
+            HStack(spacing: 14) {
+                content()
+            }
+        }
+    }
+
+    private func metric(_ title: String, _ value: String) -> some View {
+        HStack(spacing: 4) {
+            Text(title)
+                .foregroundStyle(.white.opacity(0.6))
+            Text(value)
+        }
+    }
+
+    @ViewBuilder
+    private func counterList(_ counters: [HUDCounter], whenEmpty: String? = "None") -> some View {
+        if counters.isEmpty, let whenEmpty {
+            Text(whenEmpty)
+        }
+        ForEach(counters, id: \.title) { counter in
+            metric(counter.title, counter.value)
+                .help(counter.help)
+        }
     }
 }

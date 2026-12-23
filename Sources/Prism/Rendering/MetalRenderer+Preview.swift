@@ -18,8 +18,8 @@ extension MetalRenderer {
         // Using 2 drawables starves nextDrawable(), stalling videoQueue by up to 16.7 ms per frame.
         metalLayer.maximumDrawableCount = 3
         presentStateLock.withLock { st in
-            st.pending = 0
-            st.lastCommit = 0
+            st.queue = VSyncQueueGuard()
+            st.drawableSize = .zero
             st.vsyncSkips = 0
             st.renderSkips = 0
             st.pathLabel = "—"
@@ -33,9 +33,15 @@ extension MetalRenderer {
         presentStateLock.withLock { ($0.vsyncSkips, $0.renderSkips, $0.pathLabel, $0.metalFXActive) }
     }
 
+    /// Resets VSync queue timing so lead times and refresh rate are re-learned after a display change or VSync toggle.
+    func relearnVSyncTiming() {
+        presentStateLock.withLock { $0.queue = VSyncQueueGuard() }
+    }
+
     /// Resets the VSync Trim and Render Skips counters (called when a capture session starts).
     public func resetVSyncSkipCount() {
         presentStateLock.withLock { st in
+            st.queue = VSyncQueueGuard()
             st.vsyncSkips = 0
             st.renderSkips = 0
         }
@@ -186,7 +192,6 @@ extension MetalRenderer {
     public func render(
         pixelBuffer: CVPixelBuffer,
         arrivalMediaTime: Double? = nil,
-        preacquiredDrawable: CAMetalDrawable? = nil,
         onGPUCompleted: (@Sendable (Double) -> Void)? = nil,
         onPresented: (@Sendable (_ presentedTime: Double, _ arrivalTime: Double) -> Void)? = nil
     ) -> Double? {
@@ -208,46 +213,32 @@ extension MetalRenderer {
         let frameArrival = arrivalMediaTime ?? startMediaTime
         let config = captureFrameConfig()
 
-        let layer = config.layer
-        if preacquiredDrawable == nil && layer == nil {
+        guard let layer = config.layer else {
             return nil
         }
 
-        // VSync anti-buildup guard: when capture clock drifts slightly faster than the display's
-        // VSync (~80 ppm = 1 extra frame every ~3 minutes), a FIFO swapchain fills all 3 drawables
-        // and blocks nextDrawable() for ~14-17 ms on every frame. Skipping that 1 excess drift frame
-        // drains the swapchain immediately while preserving smooth 60 FPS output.
-        // CAMetalDisplayLink already paces commits to <=1 per VSync and supplies its own drawable.
-        let trackVSyncBuildup = (preacquiredDrawable == nil) && (layer?.displaySyncEnabled ?? false)
-        if trackVSyncBuildup {
-            let shouldSkipForVSyncBuildup = presentStateLock.withLock { st -> Bool in
-                if st.pending >= 3 && (startMediaTime - st.lastCommit) > 0.25 {
-                    st.pending = 0
-                }
-                if st.pending >= 3 {
-                    st.vsyncSkips += 1
-                    return true
-                }
-                return false
-            }
-            if shouldSkipForVSyncBuildup {
-                return nil
-            }
-        }
-
-        let targetPixelFormat: MTLPixelFormat
-        let drawableSize: CGSize
-        if let preacquired = preacquiredDrawable {
-            targetPixelFormat = preacquired.texture.pixelFormat
-            drawableSize = CGSize(width: preacquired.texture.width, height: preacquired.texture.height)
-        } else if let layer {
-            targetPixelFormat = layer.pixelFormat
-            drawableSize = layer.drawableSize
-        } else {
-            return nil
-        }
+        let drawableSize = layer.drawableSize
         guard drawableSize.width > 0, drawableSize.height > 0 else {
             return nil
+        }
+
+        // With VSync on, a source slightly faster than the display makes frames wait in line longer and
+        // longer. Leaving out the frame that is one too many keeps the delay down (see VSyncQueueGuard).
+        let trackVSyncBuildup = layer.displaySyncEnabled
+        if trackVSyncBuildup {
+            let shouldTrim = presentStateLock.withLock { st -> Bool in
+                if st.drawableSize != drawableSize {
+                    // Full screen and windows need different lead times, so learn it again.
+                    st.drawableSize = drawableSize
+                    st.queue = VSyncQueueGuard()
+                }
+                guard st.queue.shouldTrim(arrival: frameArrival, now: startMediaTime) else { return false }
+                st.vsyncSkips += 1
+                return true
+            }
+            if shouldTrim {
+                return nil
+            }
         }
 
         let width = CVPixelBufferGetWidth(pixelBuffer)
@@ -312,15 +303,11 @@ extension MetalRenderer {
             guard let commandBuffer = encodeFrame(
                 source: FrameSource(pixelBuffer),
                 target: FrameTarget(
-                    pixelFormat: targetPixelFormat,
+                    pixelFormat: layer.pixelFormat,
                     width: Int(drawableSize.width),
                     height: Int(drawableSize.height),
                     acquire: {
-                        if let preacquired = preacquiredDrawable {
-                            acquiredDrawable = preacquired
-                            return preacquired.texture
-                        }
-                        guard let layer, let drawable = layer.nextDrawable() else { return nil }
+                        guard let drawable = layer.nextDrawable() else { return nil }
                         acquiredDrawable = drawable
                         return drawable.texture
                     }
@@ -354,19 +341,19 @@ extension MetalRenderer {
 
             if trackVSyncBuildup {
                 presentStateLock.withLock { st in
-                    st.pending += 1
-                    st.lastCommit = startMediaTime
+                    st.queue.didCommit(arrival: frameArrival, now: startMediaTime)
                 }
             }
             if trackVSyncBuildup || onPresented != nil {
                 let presentLock = presentStateLock
                 drawable.addPresentedHandler { presentedDrawable in
+                    let shownAt = presentedDrawable.presentedTime
                     if trackVSyncBuildup {
                         presentLock.withLock { st in
-                            st.pending = max(0, st.pending - 1)
+                            st.queue.didShow(arrival: frameArrival, shownAt: shownAt)
                         }
                     }
-                    onPresented?(presentedDrawable.presentedTime, frameArrival)
+                    onPresented?(shownAt, frameArrival)
                 }
             }
 

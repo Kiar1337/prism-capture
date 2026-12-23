@@ -2,9 +2,10 @@ import Foundation
 
 /// Non-real-time adaptive ring-buffer target controller (runs once per second off the RT thread).
 ///
-/// Lowers the ring-buffer target by 128 frames after 60 consecutive clean seconds (zero underruns,
-/// zero rewinds, and light drift-drop activity), never going below `max(2 * observedDeviceQuantum, 512)`.
-/// On any underrun, restores the `1536/1920` defaults immediately and enters a 5-minute cooldown.
+/// Goes straight to the floor (see `floorFrames`) after `initialSettleSeconds` clean seconds on a new
+/// route. On any underrun, or repeated rewinds within a minute, restores the `1536/1920` defaults
+/// immediately and enters a 5-minute cooldown; after that it only steps down by 128 frames per 60
+/// clean seconds.
 public struct AdaptiveAudioLatencyController: Sendable {
     public struct Targets: Equatable, Sendable {
         public let targetClampFrames: Int
@@ -26,7 +27,11 @@ public struct AdaptiveAudioLatencyController: Sendable {
     public static let headroomFrames = AudioRingBuffer.defaultClampHeadroomFrames    // 384
     public static let stepDownFrames = 128
     public static let minAbsoluteFloorFrames = 512
+    public static let minReserveFrames = 256
     public static let stableWindowSeconds = 60
+    public static let initialSettleSeconds = 3
+    /// One rewind now and then is normal clock drift; more than this per minute means the target is too low.
+    public static let maxRewindsPerWindow: UInt64 = 2
     public static let underrunCooldownSeconds = 300
     public static let maxDriftDropsPerWindow: UInt64 = 2
 
@@ -40,7 +45,12 @@ public struct AdaptiveAudioLatencyController: Sendable {
     public private(set) var cleanSeconds = 0
     public private(set) var cooldownRemainingSeconds = 0
 
+    /// False once this route has had trouble: from then on the target only moves down in small steps.
+    public private(set) var canJumpToFloor = true
+
     private var windowDriftDrops: UInt64 = 0
+    private var windowRewinds: UInt64 = 0
+    private var windowRewindSeconds = 0
     private var hasBaseline = false
     private var lastUnderruns: UInt64 = 0
     private var lastRewinds: UInt64 = 0
@@ -48,8 +58,13 @@ public struct AdaptiveAudioLatencyController: Sendable {
 
     public init() {}
 
-    public static func floorFrames(observedDeviceQuantum: Int) -> Int {
-        max(2 * max(observedDeviceQuantum, 0), minAbsoluteFloorFrames)
+    /// Lowest safe fill right after a write: the piece that just arrived, plus one output read in
+    /// reserve (at least 256 frames, ~5 ms at 48 kHz) for a piece that arrives late.
+    public static func floorFrames(observedDeviceQuantum: Int, captureChunkFrames: Int = 0) -> Int {
+        let quantum = max(observedDeviceQuantum, 0)
+        // Rounded up so cards that alternate between e.g. 470 and 471 frames keep one steady floor.
+        let chunk = captureChunkFrames > 0 ? (captureChunkFrames + 63) / 64 * 64 : quantum
+        return max(chunk + max(quantum, minReserveFrames), minAbsoluteFloorFrames)
     }
 
     @discardableResult
@@ -60,7 +75,8 @@ public struct AdaptiveAudioLatencyController: Sendable {
         isEnabled = enabled
         captureBaseline(diag)
         cleanSeconds = 0
-        windowDriftDrops = 0
+        resetWindows()
+        canJumpToFloor = true
         if !enabled {
             cooldownRemainingSeconds = 0
             currentTargetFrames = Self.defaultTargetFrames
@@ -77,7 +93,8 @@ public struct AdaptiveAudioLatencyController: Sendable {
         currentTargetFrames = Self.defaultTargetFrames
         currentMaxFrames = Self.defaultMaxFrames
         cleanSeconds = 0
-        windowDriftDrops = 0
+        resetWindows()
+        canJumpToFloor = true
         cooldownRemainingSeconds = 0
         captureBaseline(diag)
         return Self.defaultTargets
@@ -104,10 +121,23 @@ public struct AdaptiveAudioLatencyController: Sendable {
         let deltaDriftDrops = Self.delta(cur: diag.driftDrops, last: lastDriftDrops)
         captureBaseline(diag)
 
-        if deltaUnderruns > 0 {
-            let wasLowered = (currentTargetFrames < Self.defaultTargetFrames || currentMaxFrames < Self.defaultMaxFrames)
+        let wasLowered = (currentTargetFrames < Self.defaultTargetFrames || currentMaxFrames < Self.defaultMaxFrames)
+        windowRewindSeconds += 1
+        if windowRewindSeconds > Self.stableWindowSeconds {
+            windowRewindSeconds = 1
+            windowRewinds = 0
+        }
+        windowRewinds += deltaRewinds
+        if deltaUnderruns > 0, !wasLowered, canJumpToFloor {
+            // A hiccup while the route is still starting: wait for it to settle, no cooldown.
             cleanSeconds = 0
-            windowDriftDrops = 0
+            resetWindows()
+            return nil
+        }
+        if deltaUnderruns > 0 || (wasLowered && windowRewinds > Self.maxRewindsPerWindow) {
+            cleanSeconds = 0
+            resetWindows()
+            canJumpToFloor = false
             cooldownRemainingSeconds = Self.underrunCooldownSeconds
             currentTargetFrames = Self.defaultTargetFrames
             currentMaxFrames = Self.defaultMaxFrames
@@ -121,7 +151,15 @@ public struct AdaptiveAudioLatencyController: Sendable {
             return nil
         }
 
-        let floor = min(Self.floorFrames(observedDeviceQuantum: diag.observedDeviceQuantum), Self.defaultTargetFrames)
+        // Everything here is in 48 kHz frames, so 96 and 192 kHz keep the same length of sound in reserve.
+        let scale = max(diag.rateScale, 1)
+        let floor = min(
+            Self.floorFrames(
+                observedDeviceQuantum: (diag.observedDeviceQuantum + scale - 1) / scale,
+                captureChunkFrames: (diag.captureChunkFrames + scale - 1) / scale
+            ),
+            Self.defaultTargetFrames
+        )
         if currentTargetFrames < floor {
             currentTargetFrames = floor
             currentMaxFrames = min(Self.defaultMaxFrames, floor + Self.headroomFrames)
@@ -143,13 +181,13 @@ public struct AdaptiveAudioLatencyController: Sendable {
         }
 
         cleanSeconds += 1
-        guard cleanSeconds >= Self.stableWindowSeconds else {
+        guard cleanSeconds >= (canJumpToFloor ? Self.initialSettleSeconds : Self.stableWindowSeconds) else {
             return nil
         }
 
         cleanSeconds = 0
-        windowDriftDrops = 0
-        let nextTarget = max(currentTargetFrames - Self.stepDownFrames, floor)
+        resetWindows()
+        let nextTarget = canJumpToFloor ? floor : max(currentTargetFrames - Self.stepDownFrames, floor)
         let nextMax = nextTarget + Self.headroomFrames
         guard nextTarget != currentTargetFrames || nextMax != currentMaxFrames else {
             return nil
@@ -157,6 +195,12 @@ public struct AdaptiveAudioLatencyController: Sendable {
         currentTargetFrames = nextTarget
         currentMaxFrames = nextMax
         return .updateTargets(Targets(targetClampFrames: nextTarget, maxClampFrames: nextMax))
+    }
+
+    private mutating func resetWindows() {
+        windowDriftDrops = 0
+        windowRewinds = 0
+        windowRewindSeconds = 0
     }
 
     private mutating func captureBaseline(_ diag: AudioRingBuffer.Diagnostics) {

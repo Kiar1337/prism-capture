@@ -145,6 +145,7 @@ struct PrismApp: App {
             captureEngine.adaptiveAudioLatencyEnabled = false
             captureEngine.recordingConfig = RecordingConfig()
             settingsModel.display = DisplaySettings()
+            settingsModel.startInFullScreen = false
             settingsModel.showHUD = demo.scene.showHUD
             settingsModel.showDebugHUD = demo.scene.showDebugHUD
             if demo.scene.enableCRTEffects {

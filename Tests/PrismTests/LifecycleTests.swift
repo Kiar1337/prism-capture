@@ -419,6 +419,7 @@ extension PrismTests {
         #expect(engine.isFormatManuallyOverridden == true)
         #expect(engine.selectedAudioDeviceID == cardAudio.id)
         #expect(engine.userSelectedNoAudio == false)
+        #expect(engine.didResumeAfterReconnect)
 
         // 2. Disconnect and wait 11 s -> must NOT resume, must forget device and drop the "resume" promise from notice.
         clockOffset = .seconds(20)
@@ -453,6 +454,73 @@ extension PrismTests {
             autoSelectIfNeeded: false
         )
         #expect(engine.selectedVideoDeviceID == nil)
+
+        // 3b. A disconnect notice that was only ignored goes away, but the card is still awaited.
+        engine.selectVideoDevice(id: usbCard.id)
+        engine.bottleneckStatusMessage = "Switched to a lighter format"
+        engine.bandwidthMonitor.recordFallbackAttempt()
+        clockOffset = .seconds(50)
+        engine.applyDiscoveredDevices(video: [], audio: [], presentVideoIDs: [], presentAudioIDs: [], autoSelectIfNeeded: false)
+        let ignoredID = try #require(engine.pendingDeviceReconnect?.noticeID)
+        engine.hideIgnoredNotice(id: ignoredID)
+        #expect(engine.activeNotice == nil)
+        #expect(engine.pendingDeviceReconnect != nil)
+        clockOffset = .seconds(59)
+        engine.applyDiscoveredDevices(
+            video: [usbCard],
+            audio: [cardAudio],
+            presentVideoIDs: [usbCard.id],
+            presentAudioIDs: [cardAudio.id],
+            autoSelectIfNeeded: false
+        )
+        #expect(engine.selectedVideoDeviceID == usbCard.id)
+        // What the compensator did before the unplug still counts.
+        #expect(engine.bottleneckStatusMessage == "Switched to a lighter format")
+        #expect(engine.bandwidthMonitor.autoFallbackAttempts == 1)
+
+        // It never switches formats while a recording is being split for HDR.
+        let formatBefore = engine.selectedFormatID
+        func throttle() {
+            engine.isRunning = true
+            engine.bandwidthMonitor.resetAll(now: Date(timeIntervalSinceNow: -60))
+            for tick in 1...50 where engine.selectedFormatID == formatBefore {
+                engine.evaluateBandwidthBottleneck(with: LatencySnapshot(
+                    fps: 20, targetFPS: 60, frameIntervalMs: 50, maxIntervalMs: 90,
+                    droppedFrames: tick * 5, totalFrames: 100 + tick
+                ))
+            }
+        }
+        engine.isSplittingRecordingForHDR = true
+        engine.cancelPendingHDRSplitRestart = false
+        throttle()
+        #expect(engine.selectedFormatID == formatBefore)
+        #expect(!engine.cancelPendingHDRSplitRestart)
+        engine.isSplittingRecordingForHDR = false
+        throttle()
+        #expect(engine.selectedFormatID != formatBefore)
+        #expect(engine.activeNotice?.message.contains("Switched to") == true)
+        engine.clearNotices(for: .system)
+        engine.selectVideoDevice(id: nil)
+
+        // 3a. A capture the user starts while a card is still awaited is not a reconnect.
+        engine.selectVideoDevice(id: usbCard.id)
+        #expect(!engine.didResumeAfterReconnect)
+        let otherCard = VideoDeviceOption(
+            id: "usb-card-other", localizedName: "Other Card", manufacturer: "Other",
+            isExternal: true, usbLink: nil, formats: [cardFormatAuto]
+        )
+        clockOffset = .seconds(43)
+        engine.applyDiscoveredDevices(
+            video: [otherCard], audio: [], presentVideoIDs: [otherCard.id], presentAudioIDs: [], autoSelectIfNeeded: false
+        )
+        #expect(engine.pendingDeviceReconnect != nil)
+        engine.selectVideoDevice(id: otherCard.id)
+        #expect(engine.selectedVideoDeviceID == otherCard.id)
+        #expect(!engine.didResumeAfterReconnect)
+        engine.selectVideoDevice(id: nil)
+        engine.applyDiscoveredDevices(
+            video: [usbCard], audio: [cardAudio], presentVideoIDs: [usbCard.id], presentAudioIDs: [cardAudio.id], autoSelectIfNeeded: false
+        )
 
         // 3b. Starting a Home preview cancels auto-resume and drops the "resume" promise from the notice.
         engine.selectVideoDevice(id: usbCard.id)
@@ -703,5 +771,44 @@ extension PrismTests {
 
         #expect(!delegate.hasLastRenderedPixelBuffer)
         #expect(delegate.frozenPixelBufferIdentity == ObjectIdentifier(frameA))
+    }
+
+    @Test("The reason for a missing picture outlives its notification")
+    @MainActor
+    func captureFailureStaysKnown() throws {
+        let engine = CaptureEngine()
+        engine.postNotice("A preset is missing", source: .effects, severity: .error)
+        #expect(engine.captureFailureMessage == nil)
+        engine.postNotice("Capture setup failed", source: .capture, severity: .error)
+        let id = try #require(engine.notices.first { $0.source == .capture }?.id)
+        engine.hideIgnoredNotice(id: id)
+        #expect(engine.captureFailureMessage == "Capture setup failed")
+        engine.clearNotices(for: .capture)
+        #expect(engine.captureFailureMessage == nil)
+    }
+
+    @Test("An ignored notification leaves after 8.5 seconds; pointing at it or hiding the app stops the wait")
+    func noticeTimer() {
+        /// Seconds of `isHovered`/`isVisible` until the timer runs out, or nil.
+        func wait(_ timer: inout NoticeTimer, upTo limit: Double, isHeld: Bool = false, isVisible: Bool = true) -> Double? {
+            var elapsed = 0.0
+            while elapsed < limit {
+                elapsed += NoticeTimer.tick
+                if timer.advance(isHeld: isHeld, isVisible: isVisible) { return elapsed }
+            }
+            return nil
+        }
+        var timer = NoticeTimer()
+        #expect(wait(&timer, upTo: 20) == 8.5)
+
+        timer = NoticeTimer()
+        #expect(wait(&timer, upTo: 8) == nil)
+        #expect(wait(&timer, upTo: 60, isVisible: false) == nil)
+        #expect(wait(&timer, upTo: 20) == 0.5)
+
+        timer = NoticeTimer()
+        #expect(wait(&timer, upTo: 8) == nil)
+        #expect(wait(&timer, upTo: 60, isHeld: true) == nil)
+        #expect(wait(&timer, upTo: 20) == 8.5)
     }
 }

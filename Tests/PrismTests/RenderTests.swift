@@ -2381,9 +2381,9 @@ extension PrismTests {
         #expect(!fm.fileExists(atPath: corruptURL.path))
     }
 
-    @Test("P3 regression: render with preacquiredDrawable preserves callbacks and skips VSync buildup guard")
+    @Test("Preview render with VSync on reports its GPU time without tripping the VSync buildup guard")
     @MainActor
-    func renderWithPreacquiredDrawablePreservesCallbacksAndSkipsVSyncBuildupGuard() throws {
+    func previewRenderWithVSyncReportsGPUTime() throws {
         let renderer = try #require(MetalRenderer(useDefaultArchive: false))
         let layer = CAMetalLayer()
         layer.device = renderer.device
@@ -2392,7 +2392,6 @@ extension PrismTests {
         layer.displaySyncEnabled = true
         renderer.attach(metalLayer: layer)
 
-        let drawable = try #require(layer.nextDrawable())
         var pb: CVPixelBuffer?
         let status = CVPixelBufferCreate(
             kCFAllocatorDefault,
@@ -2409,7 +2408,6 @@ extension PrismTests {
         let elapsed = renderer.render(
             pixelBuffer: src,
             arrivalMediaTime: CACurrentMediaTime(),
-            preacquiredDrawable: drawable,
             onGPUCompleted: { duration in
                 gpuDone.withLock { $0 = duration }
             },

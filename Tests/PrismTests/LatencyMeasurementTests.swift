@@ -225,6 +225,19 @@ struct LatencyMeasurementTests {
         #expect(!target.isUnchanged(in: [OverlayDisplay(id: 3, frame: target.frame)]))
     }
 
+    @Test("Cable latency test never offers a built-in or only display, and gives up when nothing is seen")
+    func cableTestDisplayChoiceAndEarlyStop() {
+        #expect(LatencyCableTest.eligibleDisplayIndices(isBuiltIn: []) == [])
+        #expect(LatencyCableTest.eligibleDisplayIndices(isBuiltIn: [true]) == [], "iMac or MacBook on its own")
+        #expect(LatencyCableTest.eligibleDisplayIndices(isBuiltIn: [false]) == [], "Mac mini with one monitor")
+        #expect(LatencyCableTest.eligibleDisplayIndices(isBuiltIn: [true, false]) == [1])
+        #expect(LatencyCableTest.eligibleDisplayIndices(isBuiltIn: [false, false]) == [0, 1])
+
+        #expect(!LatencyCableTest.shouldGiveUp(flashes: 2, detected: 0))
+        #expect(LatencyCableTest.shouldGiveUp(flashes: 3, detected: 0))
+        #expect(!LatencyCableTest.shouldGiveUp(flashes: 20, detected: 1))
+    }
+
     @Test("R8 regression: late armToggle retroactively matches buffered loopback edges and previews")
     func lateArmToggleRetroactivelyMatchesBufferedSamplesAndPreviews() {
         // 1. LoopbackEdgeDetector retroactive match

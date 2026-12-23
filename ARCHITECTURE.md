@@ -107,9 +107,9 @@ flowchart TD
     CAPD --> C6["RecordingManager.swift / ReplayBufferManager*.swift / AssetWriterBridge.swift"]
     CAPD --> C7["DemoMode.swift (#if PRISM_DEMO looping video & mock telemetry)"]
 
-    REND --> R1["MetalRenderer*.swift (Core, Preview, FrameEncoding, PassHelpers, Offscreen & Assets) + MetalDisplayLinkPresenter.swift + PipelineArchiveStore.swift"]
+    REND --> R1["MetalRenderer*.swift (Core, Preview, FrameEncoding, PassHelpers, Offscreen & Assets) + PipelineArchiveStore.swift"]
     REND --> R2["Shaders.metal (YUV unpack, CRT/LCD/Picture, HDR/EDR, Ghosting)"]
-    REND --> R3["MetalVideoView.swift (CAMetalLayer colorspace, VSync & EDR)"]
+    REND --> R3["MetalVideoView.swift / VSyncQueueGuard.swift (CAMetalLayer colorspace, VSync queue & EDR)"]
     REND --> R4["CubeLUTParser.swift (3D .cube LUT parser & 3D texture upload)"]
 
     MODD --> M1["DisplaySettings.swift / EffectSettings.swift / RecordingConfig.swift"]
@@ -120,7 +120,7 @@ flowchart TD
     MODD --> M6["ConcurrencyPrimitives.swift (MutexBox & QueueIsolated wrappers)"]
     MODD --> M7["SecurityBookmark.swift / Log.swift / QuitRequestPolicy.swift / DiagnosticsReport.swift"]
 
-    UID --> U1["ContentView*.swift / LatencyHUDView.swift / DiagnosticsSheetView.swift / WindowChromeAccessor.swift"]
+    UID --> U1["ContentView*.swift / LatencyHUDView.swift / NoticeCard.swift / DiagnosticsSheetView.swift / WindowChromeAccessor.swift"]
     UID --> U2["HomeLauncherView/PreviewPanel/Panels.swift / LauncherPreviewView.swift / PrismAuroraBackgroundView.swift"]
     UID --> U3["ControlBarView.swift (Floating bar & source/format pills)"]
     UID --> U4["Audio/Display/Effects/RecordingPopoverView.swift + RecordingStepperControls.swift"]

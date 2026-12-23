@@ -146,7 +146,7 @@
 
     <text x="902" y="0" class="folder mono" fill="#86efac">C Targets / Tests / CI</text>
     <text x="902" y="19" class="files">PrismAtomics, PrismShaderTypes</text>
-    <text x="902" y="35" class="files">14 Test Files (179+ Tests)</text>
+    <text x="902" y="35" class="files">15 Test Files (196+ Tests)</text>
     <text x="902" y="51" class="files">ci.yml, soak.yml, build_app.sh</text>
   </g>
   <text x="1138" y="630" text-anchor="end" font-size="9.5" fill="#64748b">*DemoMode compiled only with -DPRISM_DEMO</text>

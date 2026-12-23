@@ -71,7 +71,8 @@ extension CaptureEngine {
             let budget = usbLink.usablePayloadMbps
             let fitting = formats.filter { $0.estimatedBandwidthMbps <= budget }
             if !fitting.isEmpty {
-                if let uncompressed60 = fitting.first(where: { $0.maxFPS >= 59.0 && $0.isPreferredUncompressed }) {
+                // On USB 2.0 only tiny uncompressed formats fit; compressed 1080p60 beats raw 480p.
+                if let uncompressed60 = fitting.first(where: { $0.maxFPS >= 59.0 && $0.isPreferredUncompressed && $0.height >= 720 }) {
                     return uncompressed60
                 }
                 if let any60 = fitting.first(where: { $0.maxFPS >= 59.0 }) {
@@ -139,10 +140,17 @@ extension CaptureEngine {
         }
 
         // Strongest signal: the audio interface of the same physical USB device. macOS USB audio IDs
-        // usually embed the device's locationID, which is also the first 8 hex digits of a UVC video ID.
+        // usually embed the device's locationID (which starts a UVC video ID too), with or without
+        // leading zeros, as one of their colon-separated parts.
         if let parsed = USBLinkInspector.parseAVCaptureUniqueID(videoDevice.id), parsed.locationID != 0 {
             let location = String(format: "%08x", parsed.locationID)
-            if let sameDevice = audioDevices.first(where: { $0.id.lowercased().contains(location) }) {
+            if let sameDevice = audioDevices.first(where: { device in
+                let id = device.id.lowercased()
+                return id.contains(location) || id.split(separator: ":").contains { part in
+                    let digits = part.hasPrefix("0x") ? part.dropFirst(2) : part
+                    return digits.count >= 6 && UInt32(digits, radix: 16) == parsed.locationID
+                }
+            }) {
                 return sameDevice
             }
         }

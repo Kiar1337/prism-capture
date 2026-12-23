@@ -15,11 +15,11 @@ import QuartzCore
 /// Synchronization:
 /// - `controlState` (`OSAllocatedUnfairLock<ControlState>`): guards freeze state, pending
 ///   screenshot/overscan requests, and startup blank-frame inspection count.
-/// - `mailbox` (`OSAllocatedUnfairLock<UncheckedSendableBox<CVPixelBuffer>?>`): 1-slot latest-frame
+/// - `mailbox` (`OSAllocatedUnfairLock<MailboxSlot?>`): 1-slot latest-frame
 ///   handoff from `videoQueue` to `renderQueue`.
 /// - Immutable after `init`: `sessionBox`, `renderer`, `latencyTracker`, `recordingManager`,
 ///   `replayBufferManager`, `ciContext`, `snapshotQueue`, `renderQueue`, `renderTrigger`.
-final class VideoSampleDelegate: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, PreviewDisplayLinkSource, Sendable {
+final class VideoSampleDelegate: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, Sendable {
     private struct ScreenshotRequest: Sendable {
         let includeEffects: Bool
         let forceSDR: Bool
@@ -32,17 +32,9 @@ final class VideoSampleDelegate: NSObject, AVCaptureVideoDataOutputSampleBufferD
         let completion: @Sendable ((Float, Float)?) -> Void
     }
 
-    struct MailboxSlot: Sendable {
+    private struct MailboxSlot: Sendable {
         let pixelBuffer: UncheckedSendableBox<CVPixelBuffer>
         let arrivalMediaTime: Double
-        let sequence: UInt64
-    }
-
-    private struct MailboxState: Sendable {
-        var pending: MailboxSlot?
-        var displayLinkDriven = false
-        var nextSequence: UInt64 = 1
-        var lastConsumedSequence: UInt64 = 0
     }
 
     private struct ControlState: Sendable {
@@ -80,7 +72,7 @@ final class VideoSampleDelegate: NSObject, AVCaptureVideoDataOutputSampleBufferD
         autoreleaseFrequency: .workItem
     )
     private let renderTrigger: DispatchSourceUserDataAdd
-    private let mailbox = OSAllocatedUnfairLock(initialState: MailboxState())
+    private let mailbox = OSAllocatedUnfairLock<MailboxSlot?>(initialState: nil)
 
     init(
         session: AVCaptureSession,
@@ -110,85 +102,36 @@ final class VideoSampleDelegate: NSObject, AVCaptureVideoDataOutputSampleBufferD
         controlState.withLock { $0.latencyProbe = probe }
     }
 
-    func setDisplayLinkDriven(_ enabled: Bool) {
-        let shouldKick = mailbox.withLock { state -> Bool in
-            state.displayLinkDriven = enabled
-            return !enabled && state.pending != nil
-        }
-        if shouldKick {
-            renderTrigger.add(data: 1)
-        }
-    }
-
     private func enqueueLatestForRender(_ pixelBuffer: CVPixelBuffer, arrivalMediaTime: Double) {
         let boxed = UncheckedSendableBox(pixelBuffer)
-        let (superseded, shouldTriggerImmediate) = mailbox.withLock { state -> (Bool, Bool) in
-            let seq = state.nextSequence
-            state.nextSequence &+= 1
-            let wasPresent = (state.pending != nil)
-            state.pending = MailboxSlot(pixelBuffer: boxed, arrivalMediaTime: arrivalMediaTime, sequence: seq)
-            return (wasPresent, !state.displayLinkDriven)
+        let superseded = mailbox.withLock { pending -> Bool in
+            let wasPresent = (pending != nil)
+            pending = MailboxSlot(pixelBuffer: boxed, arrivalMediaTime: arrivalMediaTime)
+            return wasPresent
         }
         if superseded {
             latencyTracker.recordMailboxSuperseded()
         }
-        if shouldTriggerImmediate {
-            renderTrigger.add(data: 1)
-        }
+        renderTrigger.add(data: 1)
     }
 
     private func clearPendingRenderFrame() {
-        mailbox.withLock { $0.pending = nil }
+        mailbox.withLock { $0 = nil }
     }
 
-    func popPendingFrameForDisplayLink() -> (slot: MailboxSlot, probe: LatencyLoopbackProbe?)? {
-        let slot = mailbox.withLock { state -> MailboxSlot? in
-            guard let current = state.pending, current.sequence != state.lastConsumedSequence else {
-                return nil
-            }
-            state.pending = nil
-            state.lastConsumedSequence = current.sequence
+    private func drainLatestRenderFrame() {
+        let taken = mailbox.withLock { pending -> MailboxSlot? in
+            let current = pending
+            pending = nil
             return current
         }
-        guard let slot else { return nil }
+        guard let slot = taken else { return }
         let (shouldRender, probe) = controlState.withLock { state -> (Bool, LatencyLoopbackProbe?) in
             guard !state.isFrozen else { return (false, nil) }
             state.lastRenderedPixelBuffer = slot.pixelBuffer
             return (true, state.latencyProbe)
         }
-        guard shouldRender else { return nil }
-        return (slot, probe)
-    }
-
-    func presentNextFrameIfAvailable(acquireDrawable: () -> CAMetalDrawable) -> Bool {
-        guard let (slot, probe) = popPendingFrameForDisplayLink() else {
-            return false
-        }
-        let drawable = acquireDrawable()
-        let buffer = slot.pixelBuffer.value
-        let tracker = latencyTracker
-        renderer?.render(
-            pixelBuffer: buffer,
-            arrivalMediaTime: slot.arrivalMediaTime,
-            preacquiredDrawable: drawable,
-            onGPUCompleted: { gpuDuration in
-                tracker.recordRenderDuration(gpuDuration)
-            },
-            onPresented: { presentedTime, arrivalTime in
-                if let screenMs = tracker.recordScreenPresentation(presentedTime: presentedTime, arrivalTime: arrivalTime) {
-                    probe?.recordPreviewPresentation(
-                        presentedTime: presentedTime,
-                        arrivalTime: arrivalTime,
-                        screenLatencyMs: screenMs
-                    )
-                }
-            }
-        )
-        return true
-    }
-
-    private func drainLatestRenderFrame() {
-        guard let (slot, probe) = popPendingFrameForDisplayLink() else { return }
+        guard shouldRender else { return }
         let buffer = slot.pixelBuffer.value
         let tracker = latencyTracker
         renderer?.render(
@@ -280,7 +223,18 @@ final class VideoSampleDelegate: NSObject, AVCaptureVideoDataOutputSampleBufferD
 
     /// Test helpers for verifying off-pool freeze-frame handoff.
     var hasLastRenderedPixelBuffer: Bool {
-        controlState.withLock { $0.lastRenderedPixelBuffer != nil }
+        lastRenderedPixelBufferIdentity != nil
+    }
+
+    var lastRenderedPixelBufferIdentity: ObjectIdentifier? {
+        controlState.withLock { $0.lastRenderedPixelBuffer.map { ObjectIdentifier($0.value) } }
+    }
+
+    /// Test helper: runs `body` while the render thread takes no frames, as if it were still busy.
+    func withRenderingHeldForTesting(_ body: () throws -> Void) rethrows {
+        renderTrigger.suspend()
+        defer { renderTrigger.resume() }
+        try body()
     }
 
     var frozenPixelBufferIdentity: ObjectIdentifier? {
@@ -298,11 +252,8 @@ final class VideoSampleDelegate: NSObject, AVCaptureVideoDataOutputSampleBufferD
 
     func enqueueAndDrainForTesting(_ buffer: CVPixelBuffer) {
         let boxed = UncheckedSendableBox(buffer)
-        mailbox.withLock { state in
-            let seq = state.nextSequence
-            state.nextSequence &+= 1
-            state.pending = MailboxSlot(pixelBuffer: boxed, arrivalMediaTime: CACurrentMediaTime(), sequence: seq)
-        }
+        let slot = MailboxSlot(pixelBuffer: boxed, arrivalMediaTime: CACurrentMediaTime())
+        mailbox.withLock { $0 = slot }
         drainLatestRenderFrame()
     }
 
@@ -323,8 +274,7 @@ final class VideoSampleDelegate: NSObject, AVCaptureVideoDataOutputSampleBufferD
         armStartupBlankFilter()
         renderer?.resetColorDetection()
         // An old frame may still be rendering and would use up that reset. Queue another one behind
-        // it; new frames render after it because `renderQueue` is serial. (Display-link mode renders
-        // on its own thread, where this only repeats the detection for one frame.)
+        // it; new frames render after it because `renderQueue` is serial.
         renderQueue.async { [renderer] in
             renderer?.resetColorDetection()
         }

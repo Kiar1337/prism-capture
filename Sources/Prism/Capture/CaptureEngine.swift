@@ -30,6 +30,8 @@ public final class CaptureEngine {
     public internal(set) var permissionState: PermissionState = .unknown
     public internal(set) var audioPermissionState: PermissionState = .unknown
     public private(set) var notices: [CaptureNotice] = []
+    /// Why there is no picture. Stays after its notice has left, until capture starts again.
+    public private(set) var captureFailureMessage: String?
     public var activeNotice: CaptureNotice? {
         notices.max { lhs, rhs in
             lhs.severity < rhs.severity
@@ -98,6 +100,7 @@ public final class CaptureEngine {
         }
     }
     public internal(set) var audioSampleRate: Double = 48_000
+    public internal(set) var soundLatency = SoundLatency()
 
     public var recordingConfig = RecordingConfig() {
         didSet {
@@ -133,7 +136,7 @@ public final class CaptureEngine {
         }
     }
     public private(set) var isReplaySuspendedForMemoryPressure = false
-    /// Only polled while the Debug HUD is visible so the 10 Hz stats loop doesn't touch
+    /// Only polled while the HUD is visible so the 10 Hz stats loop doesn't touch
     /// audio ring-buffer diagnostics during normal capture.
     public var collectAudioDiagnostics = false {
         didSet {
@@ -161,6 +164,8 @@ public final class CaptureEngine {
         let deviceName: String
         let formatID: String?
         let wasFormatManuallyOverridden: Bool
+        var bottleneckMessage: String?
+        var fallbackAttempts = 0
         let audioDeviceID: String?
         let userSelectedNoAudio: Bool
         let noticeID: UUID
@@ -188,6 +193,8 @@ public final class CaptureEngine {
         AVCaptureDevice.authorizationStatus(for: .audio)
     }
     var pendingDeviceReconnect: PendingDeviceReconnect?
+    /// The current capture resumed by itself after its card was briefly unplugged.
+    public internal(set) var didResumeAfterReconnect = false
     var reconnectExpiryTask: Task<Void, Never>?
 
     public let renderer: MetalRenderer?
@@ -310,10 +317,6 @@ public final class CaptureEngine {
 
     public func setLatencyLoopbackProbe(_ probe: LatencyLoopbackProbe?) {
         videoDelegate.setLatencyLoopbackProbe(probe)
-    }
-
-    public var previewDisplayLinkSource: any PreviewDisplayLinkSource {
-        videoDelegate
     }
 
     private func observeMemoryPressure() {
@@ -469,6 +472,8 @@ public final class CaptureEngine {
             let deviceName = previousDevice?.localizedName ?? "Video source"
             let savedFormatID = selectedFormatID
             let savedManualOverride = isFormatManuallyOverridden
+            let savedBottleneckMessage = bottleneckStatusMessage
+            let savedFallbackAttempts = bandwidthMonitor.autoFallbackAttempts
             let savedAudioID = selectedAudioDeviceID
             let savedNoAudio = userSelectedNoAudio
 
@@ -493,6 +498,8 @@ public final class CaptureEngine {
                     deviceName: deviceName,
                     formatID: savedFormatID,
                     wasFormatManuallyOverridden: savedManualOverride,
+                    bottleneckMessage: savedBottleneckMessage,
+                    fallbackAttempts: savedFallbackAttempts,
                     audioDeviceID: savedAudioID,
                     userSelectedNoAudio: savedNoAudio,
                     noticeID: noticeID,
@@ -525,8 +532,14 @@ public final class CaptureEngine {
                     formatID: pending.formatID,
                     markFormatAsManual: pending.wasFormatManuallyOverridden,
                     overrideAudio: overrideAudio,
-                    audioDeviceID: targetAudioID
+                    audioDeviceID: targetAudioID,
+                    isReconnect: true
                 )
+                if selectedFormatID == pending.formatID, !isFormatManuallyOverridden, autoBandwidthAdaptation {
+                    // Still on the format the compensator chose: keep saying so, and keep its limit.
+                    bottleneckStatusMessage = pending.bottleneckMessage
+                    bandwidthMonitor.restoreFallbackAttempts(pending.fallbackAttempts)
+                }
             }
         }
 
@@ -648,7 +661,8 @@ public final class CaptureEngine {
         formatID: String?,
         markFormatAsManual: Bool?,
         overrideAudio: Bool,
-        audioDeviceID: String?
+        audioDeviceID: String?,
+        isReconnect: Bool = false
     ) {
         cancelPendingDeviceReconnect()
 
@@ -677,6 +691,7 @@ public final class CaptureEngine {
             stopOrDeferReplayBuffer()
         }
         isVideoFrozen = false
+        didResumeAfterReconnect = isReconnect
         selectedVideoDeviceID = id
         bandwidthMonitor.resetAll()
 
@@ -691,7 +706,8 @@ public final class CaptureEngine {
                 usbLink: deviceInfo.usbLink,
                 respectLinkBudget: autoBandwidthAdaptation
             )
-            isFormatManuallyOverridden = markFormatAsManual ?? false
+            // A saved format that no longer exists is not a manual choice.
+            isFormatManuallyOverridden = formatID == nil && (markFormatAsManual ?? false)
             if autoBandwidthAdaptation,
                let link = deviceInfo.usbLink,
                link.isBottleneckedFor1080p60,
@@ -807,6 +823,9 @@ public final class CaptureEngine {
         revealURL: URL? = nil,
         id: UUID = UUID()
     ) {
+        if source == .capture, severity == .error {
+            captureFailureMessage = message
+        }
         if severity == .info, notices.contains(where: { $0.source == source && $0.severity > .info }) {
             // Preserve unread warnings/errors from the same subsystem instead of letting an info notice erase them.
             notices.removeAll { $0.source == source && $0.severity == .info }
@@ -824,9 +843,16 @@ public final class CaptureEngine {
         notices.removeAll { $0.id == id }
     }
 
+    /// Hides a notice nobody reacted to. Unlike `dismissNotice`, a card that was just unplugged is
+    /// still awaited.
+    public func hideIgnoredNotice(id: UUID) {
+        notices.removeAll { $0.id == id }
+    }
+
     public func clearNotices(for source: CaptureNotice.Source) {
         if source == .capture {
             cancelPendingDeviceReconnect()
+            captureFailureMessage = nil
         }
         notices.removeAll { $0.source == source }
     }

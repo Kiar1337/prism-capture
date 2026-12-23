@@ -81,8 +81,8 @@
 
     <h2>VSync &amp; Automatic Latency Compensator</h2>
     <ul>
-        <li><strong>VSync</strong> <span class="badge badge-one">+1 frame</span>: Off by default for minimum latency; enable for tear-free sync with clock-drift protection.</li>
-        <li><strong>Automatic Latency Compensator:</strong> On by default (<code>Auto Comp</code> in the HUD). Selects the best 60 fps+ format for your USB link and steps down bandwidth (e.g. uncompressed YUV &rarr; NV12 or MJPEG) if sustained FPS drops or drop bursts occur. Manual format choices stay locked until you switch sources or relaunch from Home.</li>
+        <li><strong>VSync</strong> <span class="badge badge-one">+1 frame</span>: Prevents image tearing by showing each frame in step with your display, with clock-drift protection. Adds about one frame of delay, so it is off by default.</li>
+        <li><strong>Automatic Latency Compensator:</strong> On by default. Selects the best 60 fps+ format for your USB link and steps down bandwidth (e.g. uncompressed YUV &rarr; NV12 or MJPEG) if the frame rate stays low or frames keep dropping, and tells you when it does. A single hiccup is ignored. Manual format choices stay locked until you switch sources or relaunch from Home.</li>
     </ul>
     <script src="sidebar.js"></script>
 </body>
