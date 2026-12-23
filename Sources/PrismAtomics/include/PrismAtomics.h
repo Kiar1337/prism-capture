@@ -38,16 +38,21 @@ typedef struct {
     PrismAtomicUInt64 underrunTotal;
     PrismAtomicUInt64 driftDropTotal;
     PrismAtomicUInt64 rewindTotal;
+    PrismAtomicUInt64 overflowTotal;
     PrismAtomicUInt64 underrunBase;
     PrismAtomicUInt64 driftDropBase;
     PrismAtomicUInt64 rewindBase;
-    uint8_t _padControl[48];
+    PrismAtomicUInt64 overflowBase;
+    PrismAtomicInt64 targetClampFrames;
+    PrismAtomicInt64 maxClampFrames;
+    uint8_t _padControl[16];
 } PrismRingAtomics;
 
 _Static_assert(sizeof(PrismAtomicInt64) == 8, "PrismAtomicInt64 must be 8 bytes");
 _Static_assert(sizeof(PrismAtomicUInt64) == 8, "PrismAtomicUInt64 must be 8 bytes");
 _Static_assert(offsetof(PrismRingAtomics, readHead) == 128, "Consumer line must start at 128");
 _Static_assert(offsetof(PrismRingAtomics, clearFloor) == 256, "Control line must start at 256");
+_Static_assert(offsetof(PrismRingAtomics, targetClampFrames) == 352, "Adaptive targets must start at 352");
 _Static_assert(sizeof(PrismRingAtomics) == 384, "PrismRingAtomics must be 384 bytes");
 
 static inline void prism_atomic_i64_init(PrismAtomicInt64 *a, int64_t v) {
@@ -101,6 +106,22 @@ static inline uint64_t prism_atomic_u64_fetch_add_acq_rel(PrismAtomicUInt64 *a, 
     return atomic_fetch_add_explicit(&a->value, delta, memory_order_acq_rel);
 }
 
+static inline int64_t prism_ring_load_target_clamp_acquire(const PrismRingAtomics *s) {
+    return atomic_load_explicit(&s->targetClampFrames.value, memory_order_acquire);
+}
+
+static inline void prism_ring_store_target_clamp_release(PrismRingAtomics *s, int64_t frames) {
+    atomic_store_explicit(&s->targetClampFrames.value, frames, memory_order_release);
+}
+
+static inline int64_t prism_ring_load_max_clamp_acquire(const PrismRingAtomics *s) {
+    return atomic_load_explicit(&s->maxClampFrames.value, memory_order_acquire);
+}
+
+static inline void prism_ring_store_max_clamp_release(PrismRingAtomics *s, int64_t frames) {
+    atomic_store_explicit(&s->maxClampFrames.value, frames, memory_order_release);
+}
+
 static inline void prism_ring_atomics_init(PrismRingAtomics *s) {
     prism_atomic_i64_init(&s->writeHead, 0);
     prism_atomic_i64_init(&s->writeReserveHead, 0);
@@ -115,9 +136,13 @@ static inline void prism_ring_atomics_init(PrismRingAtomics *s) {
     prism_atomic_u64_init(&s->underrunTotal, 0);
     prism_atomic_u64_init(&s->driftDropTotal, 0);
     prism_atomic_u64_init(&s->rewindTotal, 0);
+    prism_atomic_u64_init(&s->overflowTotal, 0);
     prism_atomic_u64_init(&s->underrunBase, 0);
     prism_atomic_u64_init(&s->driftDropBase, 0);
     prism_atomic_u64_init(&s->rewindBase, 0);
+    prism_atomic_u64_init(&s->overflowBase, 0);
+    prism_atomic_i64_init(&s->targetClampFrames, 0);
+    prism_atomic_i64_init(&s->maxClampFrames, 0);
 }
 
 static inline PrismRingAtomics *prism_ring_atomics_alloc(void) {

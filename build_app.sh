@@ -78,13 +78,17 @@ if [ -f "$ROOT_DIR/Sources/Prism/Rendering/Shaders.metal" ]; then
         echo "Precompiling Shaders.metal -> Shaders.metallib..."
         METAL_AIR="$BUILD_DIR/Shaders.air"
         xcrun -sdk macosx metal -c -mmacosx-version-min=14.0 \
+            -I "$ROOT_DIR/Sources/PrismShaderTypes/include" \
             -ffile-prefix-map="$ROOT_DIR=." \
             -fdebug-prefix-map="$ROOT_DIR=." \
             "$ROOT_DIR/Sources/Prism/Rendering/Shaders.metal" -o "$METAL_AIR"
         xcrun -sdk macosx metallib "$METAL_AIR" -o "$RESOURCES_DIR/Shaders.metallib"
         rm -f "$METAL_AIR"
     else
-        echo "Note: Metal Toolchain not installed; bundling Shaders.metal for runtime compilation."
+        echo "Note: Metal Toolchain not installed; bundling Shaders.metal and PrismShaderTypes.h for runtime compilation."
+        if [ -f "$ROOT_DIR/Sources/PrismShaderTypes/include/PrismShaderTypes.h" ]; then
+            cp "$ROOT_DIR/Sources/PrismShaderTypes/include/PrismShaderTypes.h" "$RESOURCES_DIR/PrismShaderTypes.h"
+        fi
     fi
 fi
 

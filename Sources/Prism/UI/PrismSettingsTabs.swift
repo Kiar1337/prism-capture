@@ -337,4 +337,68 @@ extension PrismSettingsView {
             .formStyle(.grouped)
         }
     }
+
+    // MARK: - Advanced Tab
+
+    var advancedTab: some View {
+        Form {
+            Section {
+                settingsToggle(
+                    "VSync DisplayLink Presenter (Experimental)",
+                    subtitle: settings.display.vsyncEnabled
+                        ? "Paces VSync presentation with CAMetalDisplayLink and skips idle refreshes when no new capture frame has arrived"
+                        : "Enable VSync in the Display popover to activate CAMetalDisplayLink presentation",
+                    isOn: $settings.display.useMetalDisplayLink
+                )
+                .disabled(!settings.display.vsyncEnabled)
+            } header: {
+                Text("Rendering")
+            } footer: {
+                Text("Only active when VSync is on. Off by default; turn off to return to immediate submission.")
+            }
+
+            Section("Audio") {
+                settingsToggle(
+                    "Adaptive Audio Ring Buffer (Experimental)",
+                    subtitle: "Lowers live audio buffer target by 128 frames after 60 clean seconds (floor: max(2× device quantum, 512) frames). Restores 32 ms default immediately on any underrun.",
+                    isOn: $engine.adaptiveAudioLatencyEnabled
+                )
+            }
+
+            Section("Latency Measurement") {
+                LabeledContent {
+                    Button("Measure Latency…") {
+                        showLatencyMeasurement = true
+                    }
+                    .adaptiveGlassButton()
+                    .controlSize(.small)
+                } label: {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("End-to-End Latency Test")
+                        Text("Measure HDMI loopback latency automatically or open a 240 fps slow-mo clock")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            }
+
+            Section("Diagnostics") {
+                LabeledContent {
+                    Button("Copy Diagnostics…") {
+                        settings.showDiagnosticsSheet = true
+                    }
+                    .adaptiveGlassButton()
+                    .controlSize(.small)
+                } label: {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Support Report")
+                        Text("Preview and copy a privacy-scrubbed snapshot of telemetry, settings, and recent logs")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            }
+        }
+        .formStyle(.grouped)
+    }
 }

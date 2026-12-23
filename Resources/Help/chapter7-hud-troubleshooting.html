@@ -26,8 +26,8 @@
     </figure>
 
     <ul>
-        <li><strong>Standard Metrics:</strong> Hover any metric for an explanatory tooltip. Shows FPS vs. target, resolution/FourCC, bandwidth, USB link tier, HDR badge, GPU render time, delivery latency, drops, <code>Rec Drops</code>, and status pills (<code>VSync</code>, <code>MetalFX</code> when upscaling or <code>MetalFX (1:1)</code> when idle, <code>Replay</code>, <code>Auto Comp</code>).</li>
-        <li><strong>Debug Telemetry:</strong> Enable in <em>View &rarr; Show Debug Telemetry</em> or Settings for frame interval deltas, 3-second peaks, active GPU render path, mailbox skips, VSync trim, and <code>Render Skips</code>.</li>
+        <li><strong>Standard Metrics:</strong> Hover any metric for an explanatory tooltip. Shows FPS vs. target, resolution/FourCC, bandwidth, USB link tier, HDR badge, GPU render time, capture delivery latency, <strong>Screen</strong> presentation latency (arrival &rarr; display), drops, <code>Rec Drops</code>, and status pills (<code>VSync</code>, <code>MetalFX</code> when upscaling or <code>MetalFX (1:1)</code> when idle, <code>Replay</code>, <code>Auto Comp</code>).</li>
+        <li><strong>Debug Telemetry:</strong> Enable in <em>View &rarr; Show Debug Telemetry</em> or Settings for frame interval deltas, 3-second peaks (including <strong>Screen 3s Peak</strong>), active GPU render path, mailbox skips, VSync trim, <code>Render Skips</code>, and <code>Not Shown</code> (<code>presentedTime == 0</code>).</li>
     </ul>
 
     <figure class="visual-aid">
@@ -41,6 +41,7 @@
         <li><strong>Behavior:</strong> <strong>Keep Display Awake</strong> (<kbd>&#8997;&#8984;K</kbd>), <strong>Automatic Latency Compensator</strong>, HUD/Debug defaults, and <strong>Float on Top</strong>.</li>
         <li><strong>Sources:</strong> Show or hide video sources from Home and the control bar without affecting presets or active capture.</li>
         <li><strong>Capture Defaults:</strong> Codec, bitrate, screenshot format, <em>Apply Filters &amp; Color</em> toggles, Replay duration, and Save Folder.</li>
+        <li><strong>Advanced:</strong> Experimental <strong>VSync DisplayLink Presenter</strong> (<code>CAMetalDisplayLink</code>, off by default), experimental <strong>Adaptive Audio Ring Buffer</strong> (floor: <code>max(2&times; quantum, 512)</code> frames, off by default), <strong>Measure Latency&hellip;</strong> (automatic 20-toggle HDMI loopback test &mdash; <em>flashes black/white at 2&nbsp;Hz for ~10&nbsp;s; press <kbd>Esc</kbd> anytime to stop</em> &mdash; or 240&nbsp;fps slow-mo camera clock), and <strong>Copy Diagnostics&hellip;</strong> (privacy-scrubbed support report).</li>
     </ul>
 
     <h2>Keyboard Shortcuts</h2>
@@ -76,7 +77,6 @@
         <li><strong>Washed-out grays or crushed blacks:</strong> Switch <strong>Color Range</strong> between <em>Limited (16&ndash;235)</em> and <em>Full (0&ndash;255)</em> in <strong>Display</strong>.</li>
         <li><strong>Audio ahead of video:</strong> Increase <strong>Audio Sync Delay</strong> (<code>0&ndash;250 ms</code>) in <strong>Audio</strong>.</li>
         <li><strong>No audio:</strong> Check Microphone permission, verify <strong>Input Device</strong> isn&rsquo;t <em>None</em>, and unmute (<kbd>&#8679;&#8984;M</kbd>).</li>
-        <li><strong>Custom <code>.metal</code> shader missing in HDR:</strong> Custom shaders are bypassed in HDR10/HLG; switch to an SDR color space (e.g. <em>Rec. 709</em> or <em>Display P3</em>).</li>
     </ul>
     <script src="sidebar.js"></script>
 </body>

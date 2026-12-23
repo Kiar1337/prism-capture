@@ -20,6 +20,7 @@ struct PrismSettingsView: View {
     @AppStorage("prism.animatedHomeBackdrop") private var animatedHomeBackdrop: Bool = true
     @State var draftCustomBitrate: Int?
     @State var sourceSearchText = ""
+    @State var showLatencyMeasurement = false
 
     private var currentPreferences: AppPreferences {
         settings.preferences(with: engine)
@@ -46,6 +47,9 @@ struct PrismSettingsView: View {
             .onDisappear {
                 settings.saveNow(currentPreferences)
             }
+            .sheet(isPresented: $showLatencyMeasurement) {
+                LatencyMeasurementSheet(engine: engine, settings: settings)
+            }
     }
 
     @ViewBuilder
@@ -60,6 +64,9 @@ struct PrismSettingsView: View {
                 }
                 Tab("Recording", systemImage: "record.circle") {
                     recordingTab
+                }
+                Tab("Advanced", systemImage: "slider.horizontal.3") {
+                    advancedTab
                 }
             }
         } else {
@@ -77,6 +84,11 @@ struct PrismSettingsView: View {
                 recordingTab
                     .tabItem {
                         Label("Recording", systemImage: "record.circle")
+                    }
+
+                advancedTab
+                    .tabItem {
+                        Label("Advanced", systemImage: "slider.horizontal.3")
                     }
             }
         }

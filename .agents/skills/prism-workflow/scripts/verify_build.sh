@@ -34,43 +34,41 @@ from html.parser import HTMLParser
 root = pathlib.Path(".")
 errors = []
 
-# 1. RenderUniforms field + type parity between MetalRenderer.swift and Shaders.metal
+# 1. Single-source PrismShaderTypes.h header inclusion check
 swift_src = (root / "Sources/Prism/Rendering/MetalRenderer.swift").read_text(encoding="utf-8")
 metal_src = (root / "Sources/Prism/Rendering/Shaders.metal").read_text(encoding="utf-8")
-
-SWIFT_TO_METAL_TYPE = {
-    "SIMD2<Float>": "float2",
-    "SIMD3<Float>": "float3",
-    "SIMD4<Float>": "float4",
-    "UInt32": "uint32_t",
-    "Int32": "int32_t",
-    "Float": "float",
-}
-
-m_swift = re.search(r"(?:private )?struct RenderUniforms\s*\{(.*?)\n    \}", swift_src, re.S)
-m_metal = re.search(r"struct RenderUniforms\s*\{(.*?)\n\};", metal_src, re.S)
-if not m_swift or not m_metal:
-    errors.append("Could not locate RenderUniforms in MetalRenderer.swift or Shaders.metal")
+header_path = root / "Sources/PrismShaderTypes/include/PrismShaderTypes.h"
+if not header_path.is_file():
+    errors.append("Missing Sources/PrismShaderTypes/include/PrismShaderTypes.h")
+    header_src = ""
 else:
-    swift_body = re.sub(r"//.*", "", m_swift.group(1))
-    metal_body = re.sub(r"//.*", "", m_metal.group(1))
-    raw_swift = re.findall(r"var\s+([A-Za-z0-9_]+)\s*:\s*([A-Za-z0-9_<>]+)", swift_body)
-    swift_fields = [(name, SWIFT_TO_METAL_TYPE.get(ty, f"UNMAPPED:{ty}")) for name, ty in raw_swift]
-    metal_fields = [(name, ty) for ty, name in re.findall(r"([A-Za-z0-9_]+)\s+([A-Za-z0-9_]+)\s*;", metal_body)]
-    if swift_fields != metal_fields:
-        errors.append(f"RenderUniforms field/type mismatch!\n  Swift: {swift_fields}\n  Metal: {metal_fields}")
+    header_src = header_path.read_text(encoding="utf-8")
 
-# 2. Function constant coverage across all 3 pipeline builders
-fc_indices = sorted({int(x) for x in re.findall(r"\[\[function_constant\((\d+)\)\]\]", metal_src)})
+if '#include "PrismShaderTypes.h"' not in metal_src:
+    errors.append('Shaders.metal must #include "PrismShaderTypes.h"')
+if "struct RenderUniforms" in swift_src or "struct RenderUniforms" in metal_src:
+    errors.append("RenderUniforms must only be defined in PrismShaderTypes.h (duplicate struct found)")
+
+# 2. Named function constant coverage across Shaders.metal and all 3 pipeline builders
+defined_fc = re.findall(r"#define\s+(PRISM_FC_[A-Z0-9_]+)\s+\d+", header_src)
+if not defined_fc:
+    errors.append("No PRISM_FC_* macros found in PrismShaderTypes.h")
+
+raw_fc_tokens = re.findall(r"\[\[function_constant\(([^)]+)\)\]\]", metal_src)
+for tok in raw_fc_tokens:
+    tok_clean = tok.strip()
+    if tok_clean not in defined_fc:
+        errors.append(f"Shaders.metal function_constant({tok_clean}) must use a named PRISM_FC_* macro from PrismShaderTypes.h")
+
 for fn_name in ("unpackPipeline", "displayPipeline", "halationPipeline"):
     m_fn = re.search(rf"(?:private )?func {fn_name}\(.*?\n    \}}", swift_src, re.S)
     if not m_fn:
         errors.append(f"Missing pipeline builder: {fn_name}")
         continue
-    bound = {int(x) for x in re.findall(r"setConstantValue\([^)]*index:\s*(\d+)\)", m_fn.group(0))}
-    missing = [i for i in fc_indices if i not in bound]
+    bound = set(re.findall(r"setConstantValue\([^)]*index:\s*Int\((PRISM_FC_[A-Z0-9_]+)\)\)", m_fn.group(0)))
+    missing = [name for name in defined_fc if name not in bound]
     if missing:
-        errors.append(f"{fn_name} is missing MTLFunctionConstantValues bindings for indices: {missing}")
+        errors.append(f"{fn_name} is missing MTLFunctionConstantValues bindings for: {missing}")
 
 # 3. Help Book HTML tag balance check
 class TagChecker(HTMLParser):

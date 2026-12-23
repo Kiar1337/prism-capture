@@ -277,7 +277,7 @@ struct EffectsPopoverView: View {
                 }
             )
             parameterSlider(title: "Shader Mix", value: $effectSettings.customMetalIntensity)
-            Text("Requires fragmentCustomEffect(...) • Applies in SDR modes")
+            Text("Requires fragmentCustomEffect(...) • Works in SDR & HDR")
                 .font(.caption2)
                 .foregroundStyle(DesignSurfaceTokens.subtleText(for: colorScheme))
         }

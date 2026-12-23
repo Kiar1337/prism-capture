@@ -56,6 +56,15 @@ jobs:
           set -o pipefail
           swift test | tee test-output.log
 
+      - name: Cache SwiftPM PRISM_DEMO build
+        uses: actions/cache@v4
+        with:
+          path: .build-demo
+          key: ${{ runner.os }}-demo-${{ steps.toolchain.outputs.key }}-${{ hashFiles('Package.swift', 'Sources/**', 'Tests/**') }}
+          restore-keys: |
+            ${{ runner.os }}-demo-${{ steps.toolchain.outputs.key }}-${{ hashFiles('Package.swift') }}-
+            ${{ runner.os }}-demo-${{ steps.toolchain.outputs.key }}-
+
       - name: Verify PRISM_DEMO build and tests (isolated scratch path)
         run: |
           set -o pipefail

@@ -12,6 +12,9 @@ public struct LatencySnapshot: Sendable, Equatable {
     public var deliveryLatencyMs: Double = 0
     public var instantDeliveryLatencyMs: Double = 0
     public var peakDeliveryLatencyMs: Double = 0
+    public var screenLatencyMs: Double = 0
+    public var peakScreenLatencyMs: Double = 0
+    public var notShownFrames: Int = 0
     public var droppedFrames: Int = 0
     public var mailboxSupersededFrames: Int = 0
     public var vsyncSkippedFrames: Int = 0
@@ -39,6 +42,9 @@ public struct LatencySnapshot: Sendable, Equatable {
         deliveryLatencyMs: Double = 0,
         instantDeliveryLatencyMs: Double = 0,
         peakDeliveryLatencyMs: Double = 0,
+        screenLatencyMs: Double = 0,
+        peakScreenLatencyMs: Double = 0,
+        notShownFrames: Int = 0,
         droppedFrames: Int = 0,
         mailboxSupersededFrames: Int = 0,
         vsyncSkippedFrames: Int = 0,
@@ -58,6 +64,9 @@ public struct LatencySnapshot: Sendable, Equatable {
         self.deliveryLatencyMs = deliveryLatencyMs
         self.instantDeliveryLatencyMs = instantDeliveryLatencyMs
         self.peakDeliveryLatencyMs = peakDeliveryLatencyMs
+        self.screenLatencyMs = screenLatencyMs
+        self.peakScreenLatencyMs = peakScreenLatencyMs
+        self.notShownFrames = notShownFrames
         self.droppedFrames = droppedFrames
         self.mailboxSupersededFrames = mailboxSupersededFrames
         self.vsyncSkippedFrames = vsyncSkippedFrames
@@ -85,6 +94,9 @@ public final class LatencyTracker: Sendable {
         var smoothedDeliveryMs: Double = 0
         var instantDeliveryMs: Double = 0
         var peakDeliveryMs: Double = 0
+        var smoothedScreenMs: Double = 0
+        var peakScreenMs: Double = 0
+        var notShownFrames: Int = 0
         var droppedFrames: Int = 0
         var mailboxSupersededFrames: Int = 0
         var vsyncSkippedFrames: Int = 0
@@ -149,6 +161,7 @@ public final class LatencyTracker: Sendable {
                 state.maxIntervalMs = 0
                 state.peakDeliveryMs = 0
                 state.peakRenderMs = 0
+                state.peakScreenMs = 0
             }
 
             if state.lastFrameHostSeconds > 0 {
@@ -204,6 +217,35 @@ public final class LatencyTracker: Sendable {
         }
     }
 
+    /// Records end-to-end presentation latency (`presentedTime - arrivalTime`) on the host-time clock.
+    /// Returns the measured latency in milliseconds for valid presentations, or `nil` when dropped/invalid.
+    @discardableResult
+    public func recordScreenPresentation(presentedTime: Double, arrivalTime: Double) -> Double? {
+        guard presentedTime.isFinite, presentedTime > 0 else {
+            lock.withLock { state in
+                state.notShownFrames += 1
+            }
+            return nil
+        }
+        guard arrivalTime.isFinite, arrivalTime > 0, presentedTime >= arrivalTime else {
+            return nil
+        }
+        let screenMs = (presentedTime - arrivalTime) * 1000.0
+        guard screenMs < 2000.0 else {
+            return nil
+        }
+        lock.withLock { state in
+            let alpha = 0.2
+            state.smoothedScreenMs = state.smoothedScreenMs == 0
+                ? screenMs
+                : state.smoothedScreenMs * (1.0 - alpha) + screenMs * alpha
+            if screenMs > state.peakScreenMs {
+                state.peakScreenMs = screenMs
+            }
+        }
+        return screenMs
+    }
+
     public func recordDroppedFrame() {
         lock.withLock { state in
             state.droppedFrames += 1
@@ -253,6 +295,9 @@ public final class LatencyTracker: Sendable {
                 deliveryLatencyMs: state.smoothedDeliveryMs,
                 instantDeliveryLatencyMs: state.instantDeliveryMs,
                 peakDeliveryLatencyMs: state.peakDeliveryMs,
+                screenLatencyMs: state.smoothedScreenMs,
+                peakScreenLatencyMs: state.peakScreenMs,
+                notShownFrames: state.notShownFrames,
                 droppedFrames: state.droppedFrames,
                 mailboxSupersededFrames: state.mailboxSupersededFrames,
                 vsyncSkippedFrames: state.vsyncSkippedFrames,

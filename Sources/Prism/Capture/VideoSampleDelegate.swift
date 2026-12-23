@@ -5,6 +5,7 @@ import CoreMedia
 import CoreVideo
 import Foundation
 import os
+import QuartzCore
 
 /// Hot-path `AVCaptureVideoDataOutputSampleBufferDelegate` decoupled from `CaptureEngine`.
 ///
@@ -18,15 +19,30 @@ import os
 ///   handoff from `videoQueue` to `renderQueue`.
 /// - Immutable after `init`: `sessionBox`, `renderer`, `latencyTracker`, `recordingManager`,
 ///   `replayBufferManager`, `ciContext`, `snapshotQueue`, `renderQueue`, `renderTrigger`.
-final class VideoSampleDelegate: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, Sendable {
+final class VideoSampleDelegate: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, PreviewDisplayLinkSource, Sendable {
     private struct ScreenshotRequest: Sendable {
         let includeEffects: Bool
-        let completion: @Sendable (CGImage?) -> Void
+        let forceSDR: Bool
+        let includeHDRPair: Bool
+        let completion: @Sendable (CGImage?, CGImage?) -> Void
     }
 
     private struct OverscanRequest: Sendable {
         let aspectOverride: AspectRatioOverride
         let completion: @Sendable ((Float, Float)?) -> Void
+    }
+
+    struct MailboxSlot: Sendable {
+        let pixelBuffer: UncheckedSendableBox<CVPixelBuffer>
+        let arrivalMediaTime: Double
+        let sequence: UInt64
+    }
+
+    private struct MailboxState: Sendable {
+        var pending: MailboxSlot?
+        var displayLinkDriven = false
+        var nextSequence: UInt64 = 1
+        var lastConsumedSequence: UInt64 = 0
     }
 
     private struct ControlState: Sendable {
@@ -38,6 +54,7 @@ final class VideoSampleDelegate: NSObject, AVCaptureVideoDataOutputSampleBufferD
         var pendingScreenshots: [ScreenshotRequest] = []
         var pendingOverscanRequests: [OverscanRequest] = []
         var startupFramesToInspect = 0
+        var latencyProbe: LatencyLoopbackProbe?
     }
 
     private let sessionBox: WeakBox<AVCaptureSession>
@@ -63,7 +80,7 @@ final class VideoSampleDelegate: NSObject, AVCaptureVideoDataOutputSampleBufferD
         autoreleaseFrequency: .workItem
     )
     private let renderTrigger: DispatchSourceUserDataAdd
-    private let mailbox = OSAllocatedUnfairLock<UncheckedSendableBox<CVPixelBuffer>?>(initialState: nil)
+    private let mailbox = OSAllocatedUnfairLock(initialState: MailboxState())
 
     init(
         session: AVCaptureSession,
@@ -89,41 +106,107 @@ final class VideoSampleDelegate: NSObject, AVCaptureVideoDataOutputSampleBufferD
         renderTrigger.cancel()
     }
 
-    private func enqueueLatestForRender(_ pixelBuffer: CVPixelBuffer) {
+    func setLatencyLoopbackProbe(_ probe: LatencyLoopbackProbe?) {
+        controlState.withLock { $0.latencyProbe = probe }
+    }
+
+    func setDisplayLinkDriven(_ enabled: Bool) {
+        let shouldKick = mailbox.withLock { state -> Bool in
+            state.displayLinkDriven = enabled
+            return !enabled && state.pending != nil
+        }
+        if shouldKick {
+            renderTrigger.add(data: 1)
+        }
+    }
+
+    private func enqueueLatestForRender(_ pixelBuffer: CVPixelBuffer, arrivalMediaTime: Double) {
         let boxed = UncheckedSendableBox(pixelBuffer)
-        let superseded = mailbox.withLock { pending -> Bool in
-            let wasPresent = (pending != nil)
-            pending = boxed
-            return wasPresent
+        let (superseded, shouldTriggerImmediate) = mailbox.withLock { state -> (Bool, Bool) in
+            let seq = state.nextSequence
+            state.nextSequence &+= 1
+            let wasPresent = (state.pending != nil)
+            state.pending = MailboxSlot(pixelBuffer: boxed, arrivalMediaTime: arrivalMediaTime, sequence: seq)
+            return (wasPresent, !state.displayLinkDriven)
         }
         if superseded {
             latencyTracker.recordMailboxSuperseded()
         }
-        renderTrigger.add(data: 1)
+        if shouldTriggerImmediate {
+            renderTrigger.add(data: 1)
+        }
     }
 
     private func clearPendingRenderFrame() {
-        mailbox.withLock { $0 = nil }
+        mailbox.withLock { $0.pending = nil }
+    }
+
+    func popPendingFrameForDisplayLink() -> (slot: MailboxSlot, probe: LatencyLoopbackProbe?)? {
+        let slot = mailbox.withLock { state -> MailboxSlot? in
+            guard let current = state.pending, current.sequence != state.lastConsumedSequence else {
+                return nil
+            }
+            state.pending = nil
+            state.lastConsumedSequence = current.sequence
+            return current
+        }
+        guard let slot else { return nil }
+        let (shouldRender, probe) = controlState.withLock { state -> (Bool, LatencyLoopbackProbe?) in
+            guard !state.isFrozen else { return (false, nil) }
+            state.lastRenderedPixelBuffer = slot.pixelBuffer
+            return (true, state.latencyProbe)
+        }
+        guard shouldRender else { return nil }
+        return (slot, probe)
+    }
+
+    func presentNextFrameIfAvailable(acquireDrawable: () -> CAMetalDrawable) -> Bool {
+        guard let (slot, probe) = popPendingFrameForDisplayLink() else {
+            return false
+        }
+        let drawable = acquireDrawable()
+        let buffer = slot.pixelBuffer.value
+        let tracker = latencyTracker
+        renderer?.render(
+            pixelBuffer: buffer,
+            arrivalMediaTime: slot.arrivalMediaTime,
+            preacquiredDrawable: drawable,
+            onGPUCompleted: { gpuDuration in
+                tracker.recordRenderDuration(gpuDuration)
+            },
+            onPresented: { presentedTime, arrivalTime in
+                if let screenMs = tracker.recordScreenPresentation(presentedTime: presentedTime, arrivalTime: arrivalTime) {
+                    probe?.recordPreviewPresentation(
+                        presentedTime: presentedTime,
+                        arrivalTime: arrivalTime,
+                        screenLatencyMs: screenMs
+                    )
+                }
+            }
+        )
+        return true
     }
 
     private func drainLatestRenderFrame() {
-        let boxed = mailbox.withLock { pending -> UncheckedSendableBox<CVPixelBuffer>? in
-            let current = pending
-            pending = nil
-            return current
-        }
-        guard let boxed else { return }
-        let shouldRender = controlState.withLock { state -> Bool in
-            guard !state.isFrozen else { return false }
-            state.lastRenderedPixelBuffer = boxed
-            return true
-        }
-        guard shouldRender else { return }
-        let buffer = boxed.value
+        guard let (slot, probe) = popPendingFrameForDisplayLink() else { return }
+        let buffer = slot.pixelBuffer.value
         let tracker = latencyTracker
-        renderer?.render(pixelBuffer: buffer) { gpuDuration in
-            tracker.recordRenderDuration(gpuDuration)
-        }
+        renderer?.render(
+            pixelBuffer: buffer,
+            arrivalMediaTime: slot.arrivalMediaTime,
+            onGPUCompleted: { gpuDuration in
+                tracker.recordRenderDuration(gpuDuration)
+            },
+            onPresented: { presentedTime, arrivalTime in
+                if let screenMs = tracker.recordScreenPresentation(presentedTime: presentedTime, arrivalTime: arrivalTime) {
+                    probe?.recordPreviewPresentation(
+                        presentedTime: presentedTime,
+                        arrivalTime: arrivalTime,
+                        screenLatencyMs: screenMs
+                    )
+                }
+            }
+        )
     }
 
     /// Deep-copies a capture-pool `CVPixelBuffer` (and its color attachments) into a standalone
@@ -209,10 +292,43 @@ final class VideoSampleDelegate: NSObject, AVCaptureVideoDataOutputSampleBufferD
         controlState.withLock { $0.lastRenderedPixelBuffer = boxed }
     }
 
+    func enqueueForTesting(_ buffer: CVPixelBuffer, arrivalMediaTime: Double = CACurrentMediaTime()) {
+        enqueueLatestForRender(buffer, arrivalMediaTime: arrivalMediaTime)
+    }
+
     func enqueueAndDrainForTesting(_ buffer: CVPixelBuffer) {
         let boxed = UncheckedSendableBox(buffer)
-        mailbox.withLock { $0 = boxed }
+        mailbox.withLock { state in
+            let seq = state.nextSequence
+            state.nextSequence &+= 1
+            state.pending = MailboxSlot(pixelBuffer: boxed, arrivalMediaTime: CACurrentMediaTime(), sequence: seq)
+        }
         drainLatestRenderFrame()
+    }
+
+    /// Stops frame delivery before the session is reconfigured, so frames the old source sends
+    /// until `commitConfiguration()` never reach the pipeline. Pair with `attachForNewSource`.
+    nonisolated static func detach(from output: AVCaptureVideoDataOutput) {
+        output.setSampleBufferDelegate(nil, queue: nil)
+    }
+
+    /// Discards whatever the old source left behind, then resumes frame delivery. Call on the session
+    /// queue once the new configuration is committed, with delivery stopped by `detach(from:)`.
+    func attachForNewSource(to output: AVCaptureVideoDataOutput, queue: DispatchQueue) {
+        // Wait only for a frame callback that is already running. Never wait for `renderQueue`:
+        // it can block in `nextDrawable()` while the window is hidden.
+        queue.sync {}
+        clearPendingRenderFrame()
+        latencyTracker.reset()
+        armStartupBlankFilter()
+        renderer?.resetColorDetection()
+        // An old frame may still be rendering and would use up that reset. Queue another one behind
+        // it; new frames render after it because `renderQueue` is serial. (Display-link mode renders
+        // on its own thread, where this only repeats the detection for one frame.)
+        renderQueue.async { [renderer] in
+            renderer?.resetColorDetection()
+        }
+        output.setSampleBufferDelegate(self, queue: queue)
     }
 
     func armStartupBlankFilter() {
@@ -271,10 +387,11 @@ final class VideoSampleDelegate: NSObject, AVCaptureVideoDataOutputSampleBufferD
             state.lastRenderedPixelBuffer = nil
             state.frozenPixelBuffer = nil
             state.needsFreezePixelBuffer = false
+            state.latencyProbe = nil
             return (sReqs, oReqs)
         }
         for req in requests {
-            req.completion(nil)
+            req.completion(nil, nil)
         }
         for req in overscanReqs {
             req.completion(nil)
@@ -299,34 +416,107 @@ final class VideoSampleDelegate: NSObject, AVCaptureVideoDataOutputSampleBufferD
         }
     }
 
-    func requestSnapshot(includeEffects: Bool, _ completion: @escaping @Sendable (CGImage?) -> Void) {
+    func requestSnapshot(includeEffects: Bool, forceSDR: Bool = false, _ completion: @escaping @Sendable (CGImage?) -> Void) {
         let frozenBox: UncheckedSendableBox<CVPixelBuffer>? = controlState.withLock { state in
             if state.isFrozen, let frozen = state.frozenPixelBuffer {
                 return frozen
             }
-            state.pendingScreenshots.append(ScreenshotRequest(includeEffects: includeEffects, completion: completion))
+            state.pendingScreenshots.append(
+                ScreenshotRequest(
+                    includeEffects: includeEffects,
+                    forceSDR: forceSDR,
+                    includeHDRPair: false,
+                    completion: { primary, _ in completion(primary) }
+                )
+            )
             return nil
         }
         if let frozenBox {
             let context = self.ciContext
             let renderer = self.renderer
             snapshotQueue.async {
-                completion(Self.renderCGImage(from: frozenBox.value, includeEffects: includeEffects, renderer: renderer, ciContext: context.value))
+                completion(
+                    Self.renderCGImage(
+                        from: frozenBox.value,
+                        includeEffects: includeEffects,
+                        forceSDR: forceSDR,
+                        renderer: renderer,
+                        ciContext: context.value
+                    )
+                )
             }
         }
     }
 
-    private static func renderCGImage(
+    func requestClipboardSnapshot(
+        includeEffects: Bool,
+        isHDRCapture: Bool,
+        _ completion: @escaping @Sendable (_ sdrImage: CGImage?, _ hdrImage: CGImage?) -> Void
+    ) {
+        let frozenBox: UncheckedSendableBox<CVPixelBuffer>? = controlState.withLock { state in
+            if state.isFrozen, let frozen = state.frozenPixelBuffer {
+                return frozen
+            }
+            state.pendingScreenshots.append(
+                ScreenshotRequest(
+                    includeEffects: includeEffects,
+                    forceSDR: true,
+                    includeHDRPair: isHDRCapture,
+                    completion: completion
+                )
+            )
+            return nil
+        }
+        if let frozenBox {
+            let context = self.ciContext
+            let renderer = self.renderer
+            snapshotQueue.async {
+                let sdr = Self.renderCGImage(
+                    from: frozenBox.value,
+                    includeEffects: includeEffects,
+                    forceSDR: true,
+                    renderer: renderer,
+                    ciContext: context.value
+                )
+                let hdr = isHDRCapture
+                    ? Self.renderCGImage(
+                        from: frozenBox.value,
+                        includeEffects: includeEffects,
+                        forceSDR: false,
+                        renderer: renderer,
+                        ciContext: context.value
+                    )
+                    : nil
+                completion(sdr, hdr)
+            }
+        }
+    }
+
+    static func renderCGImage(
         from pixelBuffer: CVPixelBuffer,
         includeEffects: Bool,
+        forceSDR: Bool = false,
         renderer: MetalRenderer?,
         ciContext: CIContext
     ) -> CGImage? {
-        if includeEffects, let processed = renderer?.renderSnapshotCGImage(pixelBuffer: pixelBuffer) {
+        if includeEffects, let processed = renderer?.renderSnapshotCGImage(pixelBuffer: pixelBuffer, forceSDR: forceSDR) {
             return processed
         }
+        let resolvedTransfer: UInt32 = renderer?.resolvedSnapshotHDRTransfer(for: pixelBuffer)
+            ?? (rawHDRColorSpace(for: pixelBuffer) != nil ? 1 : 0)
+        let isHDRSignal = (resolvedTransfer != 0)
+        if isHDRSignal, let renderer {
+            if forceSDR, let toneMapped = renderer.renderSnapshotCGImage(pixelBuffer: pixelBuffer, forceSDR: true, bypassEffects: true) {
+                return toneMapped
+            }
+            // Untagged buffer with forced HDR10/HLG: CoreImage would interpret raw PQ/HLG codes as SDR.
+            if !forceSDR, rawHDRColorSpace(for: pixelBuffer) == nil,
+               let hdrSnapshot = renderer.renderSnapshotCGImage(pixelBuffer: pixelBuffer, forceSDR: false, bypassEffects: true) {
+                return hdrSnapshot
+            }
+        }
         let ciImage = CIImage(cvPixelBuffer: pixelBuffer)
-        if let hdrColorSpace = rawHDRColorSpace(for: pixelBuffer) {
+        if !forceSDR, let hdrColorSpace = rawHDRColorSpace(for: pixelBuffer) {
             return ciContext.createCGImage(
                 ciImage,
                 from: ciImage.extent,
@@ -364,6 +554,7 @@ final class VideoSampleDelegate: NSObject, AVCaptureVideoDataOutputSampleBufferD
         // never cause Pipe latency to drift upward over multi-minute sessions.
         let activeClock = sessionBox.value?.synchronizationClock ?? CMClockGetHostTimeClock()
         let arrivalHostTime = CMClockGetTime(activeClock)
+        let arrivalMediaTime = CACurrentMediaTime()
         guard let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else {
             return
         }
@@ -382,8 +573,8 @@ final class VideoSampleDelegate: NSObject, AVCaptureVideoDataOutputSampleBufferD
 
         // Single unfair-lock acquisition for all hot-path state flags.
         let boxedPixelBuffer = UncheckedSendableBox(pixelBuffer)
-        let (frozen, captureFreezeFrame, freezeGen, screenshotRequests, overscanRequests) = controlState.withLock {
-            state -> (Bool, Bool, UInt64, [ScreenshotRequest], [OverscanRequest]) in
+        let (frozen, captureFreezeFrame, freezeGen, screenshotRequests, overscanRequests, latencyProbe) = controlState.withLock {
+            state -> (Bool, Bool, UInt64, [ScreenshotRequest], [OverscanRequest], LatencyLoopbackProbe?) in
             let isFrozen = state.isFrozen
             let captureFreeze = state.needsFreezePixelBuffer
             if captureFreeze {
@@ -406,7 +597,11 @@ final class VideoSampleDelegate: NSObject, AVCaptureVideoDataOutputSampleBufferD
             if captureFreeze && isFrozen {
                 state.frozenPixelBuffer = boxedPixelBuffer
             }
-            return (isFrozen, captureFreeze, state.freezeGeneration, sReqs, oReqs)
+            return (isFrozen, captureFreeze, state.freezeGeneration, sReqs, oReqs, state.latencyProbe)
+        }
+
+        if let latencyProbe {
+            latencyProbe.processVideoFrame(pixelBuffer: pixelBuffer, arrivalMediaTime: arrivalMediaTime)
         }
 
         if captureFreezeFrame && frozen {
@@ -425,7 +620,7 @@ final class VideoSampleDelegate: NSObject, AVCaptureVideoDataOutputSampleBufferD
         // Hand off immediately to the dedicated Metal render thread via a 1-slot latest-frame
         // mailbox so AVFoundation capture ingest never blocks on GPU encoding or nextDrawable().
         if !frozen {
-            enqueueLatestForRender(pixelBuffer)
+            enqueueLatestForRender(pixelBuffer, arrivalMediaTime: arrivalMediaTime)
         }
 
         if recordingManager.usesProcessedVideoFrames {
@@ -466,30 +661,28 @@ final class VideoSampleDelegate: NSObject, AVCaptureVideoDataOutputSampleBufferD
                 let allRequests = screenshotRequests + lateFreezeRequests
                 guard !allRequests.isEmpty else { return }
 
-                var cachedRaw: CGImage?
-                var cachedProcessed: CGImage?
+                struct RenderCacheKey: Hashable {
+                    let includeEffects: Bool
+                    let forceSDR: Bool
+                }
+                var cache: [RenderCacheKey: CGImage] = [:]
+                func image(includeEffects: Bool, forceSDR: Bool) -> CGImage? {
+                    let key = RenderCacheKey(includeEffects: includeEffects, forceSDR: forceSDR)
+                    if let hit = cache[key] { return hit }
+                    let rendered = Self.renderCGImage(
+                        from: boxedPixelBuffer.value,
+                        includeEffects: includeEffects,
+                        forceSDR: forceSDR,
+                        renderer: renderer,
+                        ciContext: context.value
+                    )
+                    if let rendered { cache[key] = rendered }
+                    return rendered
+                }
                 for req in allRequests {
-                    if req.includeEffects {
-                        if cachedProcessed == nil {
-                            cachedProcessed = Self.renderCGImage(
-                                from: boxedPixelBuffer.value,
-                                includeEffects: true,
-                                renderer: renderer,
-                                ciContext: context.value
-                            )
-                        }
-                        req.completion(cachedProcessed)
-                    } else {
-                        if cachedRaw == nil {
-                            cachedRaw = Self.renderCGImage(
-                                from: boxedPixelBuffer.value,
-                                includeEffects: false,
-                                renderer: renderer,
-                                ciContext: context.value
-                            )
-                        }
-                        req.completion(cachedRaw)
-                    }
+                    let primary = image(includeEffects: req.includeEffects, forceSDR: req.forceSDR)
+                    let hdr = req.includeHDRPair ? image(includeEffects: req.includeEffects, forceSDR: false) : nil
+                    req.completion(primary, hdr)
                 }
             }
         }

@@ -16,6 +16,7 @@ extension AudioEngine {
                     let newName = Self.stringProperty(selector: kAudioObjectPropertyName, on: newDefault) ?? "unknown"
                     PrismLog.audio.info("Default audio output route changed to \(newName, privacy: .private); rebuilding")
                     ringBuffer.clear()
+                    resetAdaptiveAudioLatencyLocked(&state)
                     state.startupRetryCount = 0
                     resetRebuildBackoffLocked(&state)
                     scheduleRebuildLocked(&state, delayMs: 80)
@@ -33,6 +34,7 @@ extension AudioEngine {
                 PrismLog.audio.warning("Selected audio output device disconnected; falling back to system default")
                 state.selectedOutputDeviceUID = nil
                 ringBuffer.clear()
+                resetAdaptiveAudioLatencyLocked(&state)
                 state.startupRetryCount = 0
                 resetRebuildBackoffLocked(&state)
                 scheduleRebuildLocked(&state, delayMs: 80)

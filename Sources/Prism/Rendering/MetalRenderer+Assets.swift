@@ -15,6 +15,7 @@ extension MetalRenderer {
     public struct PreparedCustomMetalShader: Sendable {
         let pipeline: UncheckedSendableBox<MTLRenderPipelineState>
         let offscreenPipeline: UncheckedSendableBox<MTLRenderPipelineState>
+        let hdrPipeline: UncheckedSendableBox<MTLRenderPipelineState>
     }
 
     public func prepareCubeLUT(url: URL) throws -> PreparedCubeLUT {
@@ -98,14 +99,18 @@ extension MetalRenderer {
             desc.vertexFunction = vertexFunction
             desc.fragmentFunction = fragFn
             desc.colorAttachments[0].pixelFormat = .bgr10a2Unorm
-            let pipeline = try device.makeRenderPipelineState(descriptor: desc)
+            let pipeline = try compilePipeline(descriptor: desc)
 
             desc.colorAttachments[0].pixelFormat = .bgra8Unorm
-            let offscreenPipeline = try device.makeRenderPipelineState(descriptor: desc)
+            let offscreenPipeline = try compilePipeline(descriptor: desc)
+
+            desc.colorAttachments[0].pixelFormat = .rgba16Float
+            let hdrPipeline = try compilePipeline(descriptor: desc)
 
             return PreparedCustomMetalShader(
                 pipeline: UncheckedSendableBox(pipeline),
-                offscreenPipeline: UncheckedSendableBox(offscreenPipeline)
+                offscreenPipeline: UncheckedSendableBox(offscreenPipeline),
+                hdrPipeline: UncheckedSendableBox(hdrPipeline)
             )
         } catch {
             PrismLog.render.error(
@@ -119,6 +124,7 @@ extension MetalRenderer {
         configState.withLock { state in
             state.customEffectPipeline = prepared.pipeline
             state.customEffectOffscreenPipeline = prepared.offscreenPipeline
+            state.customEffectHDRPipeline = prepared.hdrPipeline
             state.display.effects.customMetalEnabled = true
         }
     }
@@ -131,6 +137,7 @@ extension MetalRenderer {
         configState.withLock { state in
             state.customEffectPipeline = nil
             state.customEffectOffscreenPipeline = nil
+            state.customEffectHDRPipeline = nil
             state.display.effects.customMetalEnabled = false
         }
     }

@@ -115,7 +115,8 @@ struct ContentView: View {
                     renderer: engine.renderer,
                     display: settings.display,
                     hdrSignalDetected: engine.isHDRSignalDetected,
-                    displayP3SignalDetected: engine.isDisplayP3SignalDetected
+                    displayP3SignalDetected: engine.isDisplayP3SignalDetected,
+                    frameSource: engine.previewDisplayLinkSource
                 )
                 .ignoresSafeArea()
                 #if PRISM_DEMO
@@ -209,7 +210,8 @@ struct ContentView: View {
                             colorSpaceMode: settings.display.colorSpaceMode,
                             scalingFilter: settings.display.scalingFilter,
                             vsyncEnabled: settings.display.vsyncEnabled,
-                            showDebugInfo: settings.showDebugHUD
+                            showDebugInfo: settings.showDebugHUD,
+                            onOpenDiagnostics: { settings.showDiagnosticsSheet = true }
                         )
                         Spacer()
                     }
@@ -453,6 +455,9 @@ struct ContentView: View {
         .onChange(of: settings.display.effects.transformFlags) { _, _ in
             engine.notifyDisplayGeometryChanged()
         }
+        .sheet(isPresented: Bindable(settings).showDiagnosticsSheet) {
+            DiagnosticsSheetView(engine: engine, settings: settings)
+        }
         .onChange(of: currentPreferences) { _, updated in
             #if PRISM_DEMO
             if DemoModeConfig.active == nil {
@@ -463,10 +468,13 @@ struct ContentView: View {
             #endif
         }
         .onChange(of: settings.showHUD) { _, _ in
-            engine.collectAudioDiagnostics = settings.showHUD && settings.showDebugHUD
+            engine.collectAudioDiagnostics = settings.showHUD && (settings.showDebugHUD || engine.adaptiveAudioLatencyEnabled)
         }
         .onChange(of: settings.showDebugHUD) { _, _ in
-            engine.collectAudioDiagnostics = settings.showHUD && settings.showDebugHUD
+            engine.collectAudioDiagnostics = settings.showHUD && (settings.showDebugHUD || engine.adaptiveAudioLatencyEnabled)
+        }
+        .onChange(of: engine.adaptiveAudioLatencyEnabled) { _, _ in
+            engine.collectAudioDiagnostics = settings.showHUD && (settings.showDebugHUD || engine.adaptiveAudioLatencyEnabled)
         }
         .task {
             #if PRISM_DEMO
@@ -481,7 +489,7 @@ struct ContentView: View {
             profileStore.onPersistenceError = { [weak engineRef] message in
                 engineRef?.postNotice(message, source: .system, severity: .warning)
             }
-            engine.collectAudioDiagnostics = settings.showHUD && settings.showDebugHUD
+            engine.collectAudioDiagnostics = settings.showHUD && (settings.showDebugHUD || engine.adaptiveAudioLatencyEnabled)
             engine.recordingConfig.colorSpaceMode = settings.display.colorSpaceMode
             reloadCustomEffectAssets()
             await engine.start()
@@ -521,9 +529,11 @@ struct ContentView: View {
         guard lutPath != nil || lutBookmark != nil || shaderPath != nil || shaderBookmark != nil else { return }
 
         struct LoadOutcome: Sendable {
+            var preparedLUT: MetalRenderer.PreparedCubeLUT?
             var lutError: String?
             var lutResolvedPath: String?
             var lutRefreshedBookmark: Data?
+            var preparedShader: MetalRenderer.PreparedCustomMetalShader?
             var shaderError: String?
             var shaderResolvedPath: String?
             var shaderRefreshedBookmark: Data?
@@ -537,8 +547,9 @@ struct ContentView: View {
                         if let resolved = try SecurityBookmark.withAccessedURL(
                             bookmark: lutBookmark,
                             fallbackPath: lutPath,
-                            body: { url in try renderer?.loadCubeLUT(url: url) }
+                            body: { url in try renderer?.prepareCubeLUT(url: url) }
                         ) {
+                            out.preparedLUT = resolved.value
                             out.lutResolvedPath = resolved.resolvedPath
                             out.lutRefreshedBookmark = resolved.refreshedBookmark
                         }
@@ -551,8 +562,9 @@ struct ContentView: View {
                         if let resolved = try SecurityBookmark.withAccessedURL(
                             bookmark: shaderBookmark,
                             fallbackPath: shaderPath,
-                            body: { url in try renderer?.loadCustomMetalShader(url: url) }
+                            body: { url in try renderer?.prepareCustomMetalShader(url: url) }
                         ) {
+                            out.preparedShader = resolved.value
                             out.shaderResolvedPath = resolved.resolvedPath
                             out.shaderRefreshedBookmark = resolved.refreshedBookmark
                         }
@@ -563,11 +575,20 @@ struct ContentView: View {
                 return out
             }.value
 
-            // The user may have picked other files while this was loading; reload whatever is current.
+            // The user may have picked other files while this was loading; do not install stale assets.
             guard settings.display.effects.customCubeLUTPath == lutPath,
-                  settings.display.effects.customMetalShaderPath == shaderPath else {
+                  settings.display.effects.customCubeLUTBookmark == lutBookmark,
+                  settings.display.effects.customMetalShaderPath == shaderPath,
+                  settings.display.effects.customMetalShaderBookmark == shaderBookmark else {
                 reloadCustomEffectAssets()
                 return
+            }
+
+            if let preparedLUT = result.preparedLUT {
+                renderer?.installCubeLUT(preparedLUT)
+            }
+            if let preparedShader = result.preparedShader {
+                renderer?.installCustomMetalShader(preparedShader)
             }
 
             var problems: [String] = []

@@ -2,6 +2,7 @@ import CoreVideo
 import Foundation
 import Metal
 import MetalFX
+import PrismShaderTypes
 
 extension MetalRenderer {
     // MARK: - Frame Encoding
@@ -13,8 +14,9 @@ extension MetalRenderer {
     //                needed, otherwise Stage B samples it directly (BGRA, or bi-planar YUV)
     //   2. halation  quarter-resolution CRT glow prepass (CRT Phosphor with glow only)
     //   3. display   Stage B: scaling, colour, effects, LUT and CRT optics, into the target or a scratch
-    //   4. custom    the user's .metal shader (SDR only)
+    //   4. custom    the user's .metal shader (SDR transfer-encoded or HDR extended linear)
     //   5. ghosting  LCD persistence blend with the previous frame's history (+1 frame)
+    //   6. pqEncode  deferred ST.2084 PQ encode when a custom shader runs on an HDR10 PQ target
     //
     // `makeFramePlan` decides which stages run; the stage functions share a `FrameEncoding`.
 
@@ -64,6 +66,7 @@ extension MetalRenderer {
     struct FramePlan {
         let isLinearHDROutput: Bool
         let encodesPQ: Bool
+        let defersPQEncode: Bool
         let outputMode: UInt32
         let ycbcrRangeMode: UInt32
         let effectFlags: UInt32
@@ -78,10 +81,30 @@ extension MetalRenderer {
         /// Non-nil only when the custom-shader stage runs.
         let customPipeline: MTLRenderPipelineState?
         let useGhosting: Bool
+        let displayKey: DisplayPipelineKey
         let displayPipeline: MTLRenderPipelineState
         let ghostBlendPipeline: MTLRenderPipelineState
 
         var needsTwoPass: Bool { customPipeline != nil || useGhosting }
+    }
+
+    /// CoreVideo textures a submitted frame still uses, plus the cache that made them.
+    ///
+    /// Completion handlers must hold this instead of bare `CVMetalTexture`s. If the renderer goes away
+    /// while the GPU is finishing, destroying the cache on one thread while Metal's completion thread
+    /// releases its textures crashes inside CoreVideo.
+    final class InFlightTextures {
+        private var textures: [CVMetalTexture]
+        private let cache: CVMetalTextureCache
+
+        init(_ textures: [CVMetalTexture], cache: CVMetalTextureCache) {
+            self.textures = textures
+            self.cache = cache
+        }
+
+        deinit {
+            textures.removeAll() // Before `cache` is released.
+        }
     }
 
     /// What the stages of one frame share.
@@ -194,9 +217,9 @@ extension MetalRenderer {
         frame.uniforms.targetWidth = UInt32(max(targetTexture.width, 2))
         frame.uniforms.targetHeight = UInt32(max(targetTexture.height, 2))
 
-        // Ghosting history is only meaningful for one target size and format.
+        // Ghosting history is only meaningful for one target size, format, and PQ/linear domain.
         let postKey = PostTargetKey(width: targetTexture.width, height: targetTexture.height,
-                                    pixelFormat: target.pixelFormat)
+                                    pixelFormat: target.pixelFormat, deferredPQ: plan.defersPQEncode)
         if pathState.passState.postTargetKey != postKey {
             pathState.passState.postTargetKey = postKey
             pathState.passState.hasPrevious = false
@@ -220,11 +243,11 @@ extension MetalRenderer {
             return nil
         }
 
-        // 4. Custom shader: into the target, or into a second scratch when ghosting follows.
+        // 4. Custom shader: into the target, or into a second scratch when ghosting or deferred PQ follows.
         var latest = displayTarget
         if let customPipeline = plan.customPipeline {
             let customTarget: MTLTexture
-            if plan.useGhosting {
+            if plan.useGhosting || plan.defersPQEncode {
                 guard let scratch = ensureOffscreenTexture(&pathState.passState.postCustomIntermediate[slot],
                                                            width: targetTexture.width, height: targetTexture.height,
                                                            pixelFormat: target.pixelFormat) else {
@@ -237,20 +260,28 @@ extension MetalRenderer {
             }
             encodeCustomShaderStage(customPipeline, from: latest, into: customTarget,
                                     intensity: config.display.effects.customMetalIntensity,
+                                    plan: plan,
                                     postPass: pathState.postPass, frame: &frame)
             latest = customTarget
         }
 
-        // 5. Ghosting writes the final image and the next frame's history in one pass.
+        // 5. Ghosting writes the blended image and next history in one pass (reusing displayTarget when deferred PQ follows).
         if plan.useGhosting {
-            encodeGhostingStage(from: latest, into: targetTexture, pixelFormat: target.pixelFormat,
+            let ghostTarget = plan.defersPQEncode ? displayTarget : targetTexture
+            encodeGhostingStage(from: latest, into: ghostTarget, pixelFormat: target.pixelFormat,
                                 intensity: config.display.effects.ghostingIntensity, plan: plan,
                                 pathState: &pathState, frame: &frame)
+            latest = ghostTarget
+        }
+
+        // 6. Deferred ST.2084 PQ encode after custom HDR shader (and optional ghosting).
+        if plan.defersPQEncode {
+            encodePQStage(from: latest, into: targetTexture, postPass: pathState.postPass, frame: &frame)
         }
 
         // Pin the capture buffer, its Metal wrappers and every unretained resource until the GPU is done.
         let boxedPixelBuffer = UncheckedSendableBox(source.pixelBuffer)
-        let boxedTextures = UncheckedSendableBox(frame.retainedTextures)
+        let boxedTextures = UncheckedSendableBox(InFlightTextures(frame.retainedTextures, cache: pathState.textureCache))
         let boxedResources = UncheckedSendableBox(frame.pinnedObjects)
         commandBuffer.addCompletedHandler { _ in
             _ = (boxedPixelBuffer.value, boxedTextures.value, boxedResources.value)
@@ -258,7 +289,7 @@ extension MetalRenderer {
         return commandBuffer
     }
 
-    private func makeFramePlan(
+    func makeFramePlan(
         source: FrameSource,
         target: FrameTarget,
         config: FrameConfig,
@@ -269,10 +300,20 @@ extension MetalRenderer {
         let effects = display.effects
         let isLinearHDROutput = (target.pixelFormat == .rgba16Float)
         let encodesPQ = options.encodePQForRecording && isLinearHDROutput
-        let outputMode: UInt32 = if encodesPQ {
+        let customCandidate: MTLRenderPipelineState? = switch target.pixelFormat {
+        case .rgba16Float: config.customHDRPipeline
+        case .bgra8Unorm: config.customOffscreenPipeline
+        default: config.customPipeline
+        }
+        let customPipeline = effects.customMetalEnabled ? customCandidate : nil
+        let defersPQEncode = encodesPQ && customPipeline != nil
+        let outputMode: UInt32 = if defersPQEncode {
+            4 // Extended Linear Display P3 (BT.2020 + PQ-encoded in Stage 6 after custom shader / ghosting)
+        } else if encodesPQ {
             3 // BT.2020 PQ (HDR10 recordings and HDR snapshots)
         } else if isLinearHDROutput {
-            2 // Extended Linear Display P3 (EDR live preview)
+            // Extended Linear Display P3 (EDR live preview); 5 keeps out-of-P3 colors for a custom shader
+            customPipeline != nil ? 5 : 2
         } else if display.colorSpaceMode == .displayP3 || resolvedColor.primaries == 1 {
             1 // SDR Display P3
         } else {
@@ -304,11 +345,7 @@ extension MetalRenderer {
         if effects.pictureEnabled { effectFlags |= 1 << 6 }
 
         let hasColorConv = !(resolvedColor.transfer == 0 && resolvedColor.primaries == 0 && outputMode == 0)
-        let hasEffects = (effectFlags & (64 | 32 | 16 | 8 | 4)) != 0
-        let crtScanlines = effects.crtScanlinesEnabled && effects.scanlineIntensity > 0.001
-        let crtPhosphor = effects.crtPhosphorEnabled
-            && (effects.phosphorIntensity > 0.001 || effects.phosphorGlow > 0.001)
-        let needsHalationPass = crtPhosphor && effects.phosphorGlow > 0.001
+        let needsHalationPass = Self.needsHalationPass(for: effects)
 
         // Apple MetalFX spatial upscaling runs in the same command buffer (0 added frames) up to 2x
         // source resolution when the display target is larger than the incoming video frame.
@@ -319,19 +356,6 @@ extension MetalRenderer {
         let metalFXOutputWidth = wantsMetalFX ? max(source.width, min(target.width, min(source.width * 2, maxMetalTextureDim))) : 0
         let metalFXOutputHeight = wantsMetalFX ? max(source.height, min(target.height, min(source.height * 2, maxMetalTextureDim))) : 0
         let useMetalFX = wantsMetalFX && (metalFXOutputWidth > source.width || metalFXOutputHeight > source.height)
-
-        // When MetalFX already upscaled the source, Stage B samples with hardware bilinear (.smooth)
-        // for zero double-sharpening and minimal Retina fragment cost. If MetalFX is selected on a
-        // 1:1 or downscaled target, fall back cleanly to Bicubic.
-        let stageBFilterMode: UInt32 = if useMetalFX {
-            ScalingFilter.smooth.rawValue
-        } else if display.scalingFilter == .metalFX {
-            ScalingFilter.bicubic.rawValue
-        } else {
-            display.scalingFilter.rawValue
-        }
-
-        let hasSharpness = display.sharpness > 0.001 && stageBFilterMode != ScalingFilter.pixel.rawValue
 
         // Bi-planar YUV is sampled straight from its planes unless deinterlacing, composite
         // sharpening, MetalFX upscaling, or the halation prepass need an RGB source texture.
@@ -346,9 +370,6 @@ extension MetalRenderer {
         let needsSourcePrepass = !useDirectYUV
             && (useMetalFX || !isDirectRGB || display.deinterlaceMode != .off || display.compositeFilter != .off)
 
-        let customCandidate = (target.pixelFormat == .bgra8Unorm) ? config.customOffscreenPipeline : config.customPipeline
-        let customPipeline = (effects.customMetalEnabled && !isLinearHDROutput) ? customCandidate : nil
-
         let ghostBlendPipeline: MTLRenderPipelineState = if isLinearHDROutput {
             hdrGhostBlendPipeline
         } else if target.pixelFormat == .bgra8Unorm {
@@ -357,28 +378,27 @@ extension MetalRenderer {
             sdrGhostBlendPipeline
         }
 
-        guard let displayPipe = displayPipeline(for: DisplayPipelineKey(
-            pixelFormat: target.pixelFormat,
-            filterMode: stageBFilterMode,
+        let displayKey = Self.makeDisplayPipelineKey(
+            for: display,
+            targetPixelFormat: target.pixelFormat,
             hasColorConv: hasColorConv,
-            hasEffects: hasEffects,
-            crtScanlines: crtScanlines,
-            crtPhosphor: crtPhosphor,
-            hasTransform: effects.transformFlags != 0,
-            hasSharpness: hasSharpness,
+            hasCustomLUT: config.lutTexture != nil,
+            useMetalFX: useMetalFX,
             directYUV: useDirectYUV
-        )) else {
+        )
+        guard let displayPipe = displayPipeline(for: displayKey) else {
             return nil
         }
 
         return FramePlan(
             isLinearHDROutput: isLinearHDROutput,
             encodesPQ: encodesPQ,
+            defersPQEncode: defersPQEncode,
             outputMode: outputMode,
             ycbcrRangeMode: ycbcrRangeMode,
             effectFlags: effectFlags,
             hasColorConv: hasColorConv,
-            hasEffects: hasEffects,
+            hasEffects: displayKey.hasEffects,
             useDirectYUV: useDirectYUV,
             needsSourcePrepass: needsSourcePrepass,
             useMetalFX: useMetalFX,
@@ -387,6 +407,7 @@ extension MetalRenderer {
             needsHalationPass: needsHalationPass,
             customPipeline: customPipeline,
             useGhosting: options.allowGhosting && effects.lcdGhostingEnabled,
+            displayKey: displayKey,
             displayPipeline: displayPipe,
             ghostBlendPipeline: ghostBlendPipeline
         )
@@ -421,8 +442,8 @@ extension MetalRenderer {
             colorPrimariesMode: resolvedColor.primaries,
             transferMode: resolvedColor.transfer,
             outputMode: plan.outputMode,
-            // PQ recordings (outputMode == 3) preserve full ST.2084 range up to 10,000 nits.
-            // Extended-linear HDR targets (outputMode == 2) tone-map to the live display's EDR headroom.
+            // PQ recordings (outputMode 3 and deferred-PQ 4) preserve full ST.2084 range up to 10,000 nits.
+            // Extended-linear HDR targets (outputMode 2 and 5) tone-map to the live display's EDR headroom.
             // SDR targets (outputMode 0/1, e.g. 32BGRA recordings/snapshots on an XDR display) always
             // tone-map to 1.0 so HDR inputs roll off smoothly instead of hard-clipping at linearToSRGB.
             edrHeadroom: plan.encodesPQ

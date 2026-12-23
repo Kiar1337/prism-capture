@@ -26,8 +26,8 @@
 
     <h2>No Added Frame Latency <span class="badge badge-zero">0 frames</span></h2>
     <figure class="visual-aid">
-        <img src="images/ch4-effects-latency.svg" width="700" height="318" alt="Visual comparison of Original, CRT Scanlines, LCD Grid, and Rotate 90 degrees TATE, plus latency pipeline and HDR shader note" />
-        <figcaption>Most GPU filters add 0 frames; LCD Ghosting adds +1 frame. Custom <code>.metal</code> shaders are bypassed automatically in HDR10/HLG.</figcaption>
+        <img src="images/ch4-effects-latency.svg" width="700" height="318" alt="Visual comparison of Original, CRT Scanlines, LCD Grid, and Rotate 90 degrees TATE, plus latency pipeline and HDR shader support" />
+        <figcaption>Most GPU filters add 0 frames; LCD Ghosting adds +1 frame. Built-in effects, <code>.cube</code> LUTs, and custom <code>.metal</code> shaders all run in both SDR and HDR modes.</figcaption>
     </figure>
     <ul>
         <li><strong>CRT Scanlines &amp; CRT Phosphor:</strong> Linear-light CRT simulation with aperture grille/slot mask, halation glow, and phosphor warmth.</li>
@@ -37,7 +37,7 @@
         <li><strong>Picture:</strong> <em>Brightness</em>, <em>Contrast</em>, <em>Gamma</em>, and <em>Saturation</em> with one-click <strong>Reset</strong>.</li>
         <li><strong>Rotate / Flip:</strong> <code>0&deg;</code>, <code>90&deg;</code>, <code>180&deg;</code>, <code>270&deg;</code> rotation plus horizontal mirror and vertical flip.</li>
         <li><strong>Custom <code>.cube</code> LUT:</strong> Supports <code>2&sup3;</code>&ndash;<code>128&sup3;</code> 3D LUTs (<code>DOMAIN_MIN</code>/<code>DOMAIN_MAX</code>, UTF-8, Latin-1) with <em>LUT Mix</em>.</li>
-        <li><strong>Custom <code>.metal</code> Shader:</strong> Runs custom fragment shaders in SDR modes with <em>Shader Mix</em>.</li>
+        <li><strong>Custom <code>.metal</code> Shader:</strong> Runs custom fragment shaders in SDR and HDR modes with <em>Shader Mix</em>.</li>
     </ul>
 
     <h2>Temporal Effect <span class="badge badge-one">+1 frame</span></h2>
@@ -72,8 +72,29 @@ fragment float4 fragmentCustomEffect(
     return float4(mix(src.rgb, float3(luma), u.intensity), 1.0);
 }</code></pre>
     <div class="callout">
-        <div class="callout-title">Note on HDR Mode</div>
-        <p>Custom <code>.metal</code> shaders are bypassed automatically in HDR10 and HLG modes to preserve linear HDR values. Built-in effects and <code>.cube</code> LUTs remain active.</p>
+        <div class="callout-title">HDR-Compatible Custom Shaders</div>
+        <p>Built-in Picture, Vivid, Monochrome, LCD Grid, and <code>.cube</code> LUT effects operate SDR-referred in Rec. 709 primaries during HDR10/HLG playback with unclipped highlights above 203 nits. In HDR modes (both live EDR preview and HDR10 PQ recordings, replays, and snapshots), custom shaders receive <strong>extended-range linear light</strong> in Display P3 primaries (<code>1.0</code> = 203 nits, highlights <code>&gt; 1.0</code>), <strong>not</strong> sRGB-encoded <code>[0, 1]</code> values. HDR10 recordings are converted to BT.2020 PQ after the custom shader (and LCD Ghosting), so the same shader math gives the same colors in the preview and in recordings. Colors outside Display P3 reach the shader as small negative values; return them unclamped to keep them.</p>
+        <p>Existing <code>[[buffer(0)]]</code>-only shaders still compile and run in HDR, but because they receive linear light rather than sRGB, clamping to <code>[0, 1]</code> clips highlights above 203 nits and sRGB-tuned math will look different than in SDR. For HDR-aware shaders, bind the optional <code>[[buffer(1)]]</code> extension struct:</p>
+        <pre><code>struct CustomEffectHDRExtension {
+    uint isLinearHDR;  // 1 = extended linear HDR (1.0 = 203 nits), 0 = SDR [0, 1]
+    uint outputMode;   // 0=sRGB, 1=P3, 2=EDR linear P3, 3=HDR10 linear P3 (BT.2020 PQ-encoded after shader)
+    float edrHeadroom; // Display headroom (&gt;= 1.0)
+    float _reserved;
+};
+
+fragment float4 fragmentCustomEffect(
+    VertexOut in [[stage_in]],
+    texture2d&lt;float&gt; inputTex [[texture(0)]],
+    constant CustomEffectUniforms&amp; u [[buffer(0)]],
+    constant CustomEffectHDRExtension&amp; hdr [[buffer(1)]]
+) {
+    constexpr sampler s(coord::normalized, address::clamp_to_edge, filter::linear);
+    float4 src = inputTex.sample(s, in.texCoord);
+    float3 warm = src.rgb * float3(1.06, 1.0, 0.92);
+    float3 outRGB = mix(src.rgb, warm, u.intensity);
+    // Don't clamp in HDR: values above 1.0 are highlights, negatives are wide-gamut colors.
+    return float4(hdr.isLinearHDR != 0u ? outRGB : clamp(outRGB, 0.0, 1.0), 1.0);
+}</code></pre>
     </div>
     <script src="sidebar.js"></script>
 </body>

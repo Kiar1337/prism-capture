@@ -23,6 +23,7 @@ public struct AppPreferences: Equatable, Codable, Sendable {
     public var alwaysOnTop: Bool = false
     public var preventDisplaySleep: Bool = true
     public var autoBandwidthAdaptation: Bool = true
+    public var adaptiveAudioLatencyEnabled: Bool = false
     public var volume: Float = 1.0
     public var isMuted: Bool = false
     public var audioDelayMs: Int = 0
@@ -42,6 +43,7 @@ public struct AppPreferences: Equatable, Codable, Sendable {
         case alwaysOnTop
         case preventDisplaySleep
         case autoBandwidthAdaptation
+        case adaptiveAudioLatencyEnabled
         case volume
         case isMuted
         case audioDelayMs
@@ -60,6 +62,7 @@ public struct AppPreferences: Equatable, Codable, Sendable {
         alwaysOnTop = (try? container.decodeIfPresent(Bool.self, forKey: .alwaysOnTop)) ?? false
         preventDisplaySleep = (try? container.decodeIfPresent(Bool.self, forKey: .preventDisplaySleep)) ?? true
         autoBandwidthAdaptation = (try? container.decodeIfPresent(Bool.self, forKey: .autoBandwidthAdaptation)) ?? true
+        adaptiveAudioLatencyEnabled = (try? container.decodeIfPresent(Bool.self, forKey: .adaptiveAudioLatencyEnabled)) ?? false
         volume = DisplaySettings.finiteClamped(try? container.decodeIfPresent(Float.self, forKey: .volume), in: 0...2, default: 1.0)
         isMuted = (try? container.decodeIfPresent(Bool.self, forKey: .isMuted)) ?? false
         let decodedDelay = (try? container.decodeIfPresent(Int.self, forKey: .audioDelayMs)) ?? 0
@@ -69,7 +72,7 @@ public struct AppPreferences: Equatable, Codable, Sendable {
         recordingConfig = (try? container.decodeIfPresent(RecordingConfig.self, forKey: .recordingConfig)) ?? RecordingConfig()
         replayBufferEnabled = (try? container.decodeIfPresent(Bool.self, forKey: .replayBufferEnabled)) ?? false
         let decodedReplaySecs = (try? container.decodeIfPresent(Int.self, forKey: .replayBufferSeconds)) ?? 30
-        replayBufferSeconds = [15, 30, 60].contains(decodedReplaySecs) ? decodedReplaySecs : 30
+        replayBufferSeconds = ReplayBufferManager.supportedDurations.contains(decodedReplaySecs) ? decodedReplaySecs : 30
         hiddenVideoSources = (try? container.decodeIfPresent([HiddenVideoSource].self, forKey: .hiddenVideoSources)) ?? []
     }
 
@@ -81,6 +84,7 @@ public struct AppPreferences: Equatable, Codable, Sendable {
         try container.encode(alwaysOnTop, forKey: .alwaysOnTop)
         try container.encode(preventDisplaySleep, forKey: .preventDisplaySleep)
         try container.encode(autoBandwidthAdaptation, forKey: .autoBandwidthAdaptation)
+        try container.encode(adaptiveAudioLatencyEnabled, forKey: .adaptiveAudioLatencyEnabled)
         try container.encode(volume, forKey: .volume)
         try container.encode(isMuted, forKey: .isMuted)
         try container.encode(audioDelayMs, forKey: .audioDelayMs)

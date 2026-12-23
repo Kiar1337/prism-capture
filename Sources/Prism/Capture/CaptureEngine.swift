@@ -91,6 +91,14 @@ public final class CaptureEngine {
         didSet { audioEngine.audioDelayMs = audioDelayMs }
     }
 
+    public var adaptiveAudioLatencyEnabled = false {
+        didSet {
+            audioEngine.adaptiveAudioLatencyEnabled = adaptiveAudioLatencyEnabled
+            audioDiagnostics = audioEngine.ringBufferDiagnostics
+        }
+    }
+    public internal(set) var audioSampleRate: Double = 48_000
+
     public var recordingConfig = RecordingConfig() {
         didSet {
             if !oldValue.colorSpaceMode.isHDR && recordingConfig.colorSpaceMode.isHDR {
@@ -140,7 +148,6 @@ public final class CaptureEngine {
             let clamped = ReplayBufferManager.supportedDurations.contains(replayBufferSeconds) ? replayBufferSeconds : 30
             if replayBufferSeconds != clamped {
                 replayBufferSeconds = clamped
-                return
             }
             if replayBufferSeconds != oldValue, isReplayBufferActive {
                 syncReplayBufferState(forceRestart: true)
@@ -299,6 +306,14 @@ public final class CaptureEngine {
         if let latencyActivity {
             ProcessInfo.processInfo.endActivity(latencyActivity)
         }
+    }
+
+    public func setLatencyLoopbackProbe(_ probe: LatencyLoopbackProbe?) {
+        videoDelegate.setLatencyLoopbackProbe(probe)
+    }
+
+    public var previewDisplayLinkSource: any PreviewDisplayLinkSource {
+        videoDelegate
     }
 
     private func observeMemoryPressure() {
@@ -720,6 +735,16 @@ public final class CaptureEngine {
         guard let videoID = selectedVideoDeviceID,
               let deviceInfo = videoDevices.first(where: { $0.id == videoID }),
               let format = deviceInfo.formats.first(where: { $0.id == id }) else {
+            return
+        }
+
+        // Picking the format that is already running must not restart capture: that would interrupt a
+        // recording and discard the Instant Replay buffer. Only note that the user chose it.
+        if id == selectedFormatID, isRunning {
+            isFormatManuallyOverridden = isManualOverride
+            if isManualOverride {
+                bottleneckStatusMessage = nil
+            }
             return
         }
 

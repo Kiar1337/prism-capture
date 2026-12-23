@@ -124,29 +124,29 @@
 
   <!-- 5 evenly spaced columns -->
   <g transform="translate(62, 563)">
-    <text x="0" y="0" class="folder mono" fill="#7dd3fc">Capture/ (20)</text>
+    <text x="0" y="0" class="folder mono" fill="#7dd3fc">Capture/ (21)</text>
     <text x="0" y="19" class="files">CaptureEngine (+Session/Media/Mon)</text>
     <text x="0" y="35" class="files">AudioEngine (+Devices/PCM/Ring)</text>
     <text x="0" y="51" class="files">Recording, Replay, USB, DemoMode*</text>
 
-    <text x="232" y="0" class="folder mono" fill="#fdba74">Rendering/ (9)</text>
-    <text x="232" y="19" class="files">MetalRenderer (+Preview/Encoding/</text>
-    <text x="232" y="35" class="files">PassHelpers/Offscreen/Assets)</text>
+    <text x="232" y="0" class="folder mono" fill="#fdba74">Rendering/ (11)</text>
+    <text x="232" y="19" class="files">MetalRenderer*, ArchiveStore</text>
+    <text x="232" y="35" class="files">PassHelpers/Offscreen/Assets</text>
     <text x="232" y="51" class="files">Shaders.metal, VideoView, LUT</text>
 
-    <text x="464" y="0" class="folder mono" fill="#d8b4fe">Models/ (12)</text>
+    <text x="464" y="0" class="folder mono" fill="#d8b4fe">Models/ (14)</text>
     <text x="464" y="19" class="files">Display, Effect, RecordingConfig</text>
     <text x="464" y="35" class="files">Profiles, Prefs, DeviceInfo, Stats</text>
-    <text x="464" y="51" class="files">Concurrency, Notice, Log, Quit</text>
+    <text x="464" y="51" class="files">Diagnostics, Notice, Log, Quit</text>
 
-    <text x="686" y="0" class="folder mono" fill="#d8b4fe">UI/ (21)</text>
-    <text x="686" y="19" class="files">Content, HUD, Chrome, AuroraBG</text>
+    <text x="686" y="0" class="folder mono" fill="#d8b4fe">UI/ (23)</text>
+    <text x="686" y="19" class="files">Content, HUD, Diagnostics, Chrome</text>
     <text x="686" y="35" class="files">HomeLauncher*, Bar, 4 Popovers</text>
     <text x="686" y="51" class="files">Settings*, Glass &amp; Scroll Helpers</text>
 
-    <text x="902" y="0" class="folder mono" fill="#86efac">Atomics / Tests / CI</text>
-    <text x="902" y="19" class="files">PrismAtomics/ (2), Help (JXL+SVG)</text>
-    <text x="902" y="35" class="files">11 Test Files (124+ Tests)</text>
+    <text x="902" y="0" class="folder mono" fill="#86efac">C Targets / Tests / CI</text>
+    <text x="902" y="19" class="files">PrismAtomics, PrismShaderTypes</text>
+    <text x="902" y="35" class="files">14 Test Files (179+ Tests)</text>
     <text x="902" y="51" class="files">ci.yml, soak.yml, build_app.sh</text>
   </g>
   <text x="1138" y="630" text-anchor="end" font-size="9.5" fill="#64748b">*DemoMode compiled only with -DPRISM_DEMO</text>

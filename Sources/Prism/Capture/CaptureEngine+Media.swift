@@ -88,27 +88,59 @@ extension CaptureEngine {
         }
     }
 
+    public nonisolated static let hdrPNGPasteboardType = NSPasteboard.PasteboardType("com.prism.capture.hdr-png")
+
+    @discardableResult
+    public nonisolated static func writeClipboardImages(
+        sdrImage: CGImage,
+        hdrImage: CGImage?,
+        preencodedSDRPNG: Data? = nil,
+        preencodedHDRPNG: Data? = nil,
+        to pasteboard: NSPasteboard
+    ) -> Bool {
+        let sdrPNG = preencodedSDRPNG ?? encodePNGData(cgImage: sdrImage)
+        let hdrPNG = preencodedHDRPNG ?? hdrImage.flatMap { encodePNGData(cgImage: $0) }
+        pasteboard.clearContents()
+        let image = NSImage(cgImage: sdrImage, size: NSSize(width: sdrImage.width, height: sdrImage.height))
+        var wrote = pasteboard.writeObjects([image])
+        if let sdrPNG {
+            wrote = pasteboard.setData(sdrPNG, forType: .png) || wrote
+        }
+        if let hdrPNG {
+            wrote = pasteboard.setData(hdrPNG, forType: hdrPNGPasteboardType) || wrote
+        }
+        return wrote
+    }
+
     public func copyScreenshotToClipboard() {
         guard isRunning else { return }
         let includeEffects = recordingConfig.includeEffectsInScreenshots
-        let snapshotDelivery: (@escaping @Sendable (CGImage?) -> Void) -> Void = { [weak self] completion in
+        let isHDRCapture = isHDRSignalDetected || recordingConfig.colorSpaceMode.isHDR
+        let snapshotDelivery: (@escaping @Sendable (CGImage?, CGImage?) -> Void) -> Void = { [weak self] completion in
             #if PRISM_DEMO
             if DemoModeConfig.active != nil, let self {
                 guard let buffer = self.lastDemoPixelBuffer else {
-                    completion(nil)
+                    completion(nil, nil)
                     return
                 }
-                let img = includeEffects
-                    ? self.renderer?.renderSnapshotCGImage(pixelBuffer: buffer)
+                let sdr = includeEffects
+                    ? self.renderer?.renderSnapshotCGImage(pixelBuffer: buffer, forceSDR: true)
                     : DemoFrameGenerator.makeCGImage(from: buffer)
-                completion(img)
+                let hdr = (isHDRCapture && includeEffects)
+                    ? self.renderer?.renderSnapshotCGImage(pixelBuffer: buffer, forceSDR: false)
+                    : nil
+                completion(sdr, hdr)
                 return
             }
             #endif
-            self?.videoDelegate.requestSnapshot(includeEffects: includeEffects, completion)
+            self?.videoDelegate.requestClipboardSnapshot(
+                includeEffects: includeEffects,
+                isHDRCapture: isHDRCapture,
+                completion
+            )
         }
-        snapshotDelivery { [weak self] cgImage in
-            guard let cgImage else {
+        snapshotDelivery { [weak self] sdrImage, hdrImage in
+            guard let sdrImage else {
                 Task { @MainActor [weak self] in
                     guard let self, self.isRunning else { return }
                     self.postNotice("Copy failed: no video frame available.", source: .recording, severity: .warning)
@@ -116,17 +148,17 @@ extension CaptureEngine {
                 return
             }
             RecordingManager.screenshotQueue.async { [weak self] in
-                let pngData = CaptureEngine.encodePNGData(cgImage: cgImage)
-                let size = NSSize(width: cgImage.width, height: cgImage.height)
+                let sdrPNG = CaptureEngine.encodePNGData(cgImage: sdrImage)
+                let hdrPNG = hdrImage.flatMap { CaptureEngine.encodePNGData(cgImage: $0) }
                 Task { @MainActor [weak self] in
                     guard let self else { return }
-                    let pasteboard = NSPasteboard.general
-                    pasteboard.clearContents()
-                    let image = NSImage(cgImage: cgImage, size: size)
-                    var wrote = pasteboard.writeObjects([image])
-                    if let pngData {
-                        wrote = pasteboard.setData(pngData, forType: .png) || wrote
-                    }
+                    let wrote = Self.writeClipboardImages(
+                        sdrImage: sdrImage,
+                        hdrImage: hdrImage,
+                        preencodedSDRPNG: sdrPNG,
+                        preencodedHDRPNG: hdrPNG,
+                        to: .general
+                    )
                     if wrote {
                         self.clipboardCopyCount &+= 1
                     } else {

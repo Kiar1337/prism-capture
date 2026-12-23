@@ -76,14 +76,15 @@ See [ARCHITECTURE.md](ARCHITECTURE.md) for Mermaid diagrams and threading bounda
 
 ```text
 ├── Sources/
-│   ├── PrismAtomics/  # C11 acquire/release & seq_cst atomic primitives for AudioRingBuffer
+│   ├── PrismAtomics/     # C11 acquire/release & seq_cst atomic primitives for AudioRingBuffer
+│   ├── PrismShaderTypes/ # Single-source C header for RenderUniforms, CustomEffectUniforms & PRISM_FC_* constants
 │   └── Prism/
-│       ├── Capture/   # (20) CaptureEngine*, FormatPolicy, AudioEngine*, AudioRingBuffer, Recording/Replay, USB, DemoMode*
-│       ├── Rendering/ # (9)  MetalRenderer*, Shaders.metal, MetalVideoView, CubeLUTParser
-│       ├── Models/    # (12) Display/Effect/Recording configs, CaptureProfileStore, AppPreferences, LatencyStats
-│       └── UI/        # (21) ContentView*, HomeLauncher*, PrismSettings*, ControlBar, Popovers, HUD & Glass helpers
-├── Resources/         # Liquid Glass app icon, README hero icon, and Apple Help Book (HTML, SVG, JXL)
-├── Tests/PrismTests/  # (11) Swift Testing unit, GPU, concurrency, fallback & security tests (124+ tests)
+│       ├── Capture/      # (21) CaptureEngine*, FormatPolicy, AudioEngine*, AudioRingBuffer, AdaptiveAudio, Recording/Replay, USB, DemoMode*
+│       ├── Rendering/    # (11) MetalRenderer*, DisplayLinkPresenter, PipelineArchiveStore, Shaders.metal, MetalVideoView, CubeLUTParser
+│       ├── Models/       # (14) Configs, CaptureProfileStore, AppPreferences, LatencyStats, LatencyMeasurement, DiagnosticsReport
+│       └── UI/           # (23) ContentView*, HomeLauncher*, PrismSettings*, ControlBar, Popovers, HUD, LatencyMeasurement, DiagnosticsSheet
+├── Resources/            # Liquid Glass app icon, README hero icon, and Apple Help Book (HTML, SVG, JXL)
+├── Tests/PrismTests/     # (14) Swift Testing unit, GPU, color reference, concurrency, fallback & security tests (179+ tests)
 ├── scripts/           # Screenshot capture and developer tooling
 ├── docs/              # Architecture overview SVG and README screenshots
 ├── .github/workflows/ # Parallel CI (`guardrails` -> `test` + `build-bundle`) and weekly soak test

@@ -3,7 +3,7 @@ import Metal
 
 public struct ParsedCubeLUT: Sendable {
     public let size: Int
-    public let rgba8Data: [UInt8]
+    public let rgba16FloatData: [Float16]
     public let domainMin: SIMD3<Float>
     public let domainMax: SIMD3<Float>
 }
@@ -50,7 +50,7 @@ public enum CubeLUTParser {
         var maxEntries = 0
         var domainMin = SIMD3<Float>(0, 0, 0)
         var domainMax = SIMD3<Float>(1, 1, 1)
-        var entries: [UInt8] = []
+        var entries: [Float16] = []
 
         for rawLine in string.split(whereSeparator: \.isNewline) {
             var cleaned = rawLine.trimmingCharacters(in: .whitespaces)
@@ -107,10 +107,10 @@ public enum CubeLUTParser {
                     if (entries.count / 4) >= maxEntries {
                         throw CubeLUTError.incompleteData(expected: maxEntries, actual: (entries.count / 4) + 1)
                     }
-                    entries.append(UInt8(min(max(r, 0), 1) * 255.0 + 0.5))
-                    entries.append(UInt8(min(max(g, 0), 1) * 255.0 + 0.5))
-                    entries.append(UInt8(min(max(b, 0), 1) * 255.0 + 0.5))
-                    entries.append(255)
+                    entries.append(Float16(r))
+                    entries.append(Float16(g))
+                    entries.append(Float16(b))
+                    entries.append(Float16(1.0))
                 }
             }
         }
@@ -127,7 +127,7 @@ public enum CubeLUTParser {
 
         return ParsedCubeLUT(
             size: lutSize,
-            rgba8Data: entries,
+            rgba16FloatData: entries,
             domainMin: domainMin,
             domainMax: domainMax
         )
@@ -136,7 +136,7 @@ public enum CubeLUTParser {
     public static func makeTexture(from lut: ParsedCubeLUT, device: MTLDevice) -> MTLTexture? {
         let desc = MTLTextureDescriptor()
         desc.textureType = .type3D
-        desc.pixelFormat = .rgba8Unorm
+        desc.pixelFormat = .rgba16Float
         desc.width = lut.size
         desc.height = lut.size
         desc.depth = lut.size
@@ -147,9 +147,9 @@ public enum CubeLUTParser {
             return nil
         }
 
-        let bytesPerRow = lut.size * 4
+        let bytesPerRow = lut.size * 8
         let bytesPerImage = bytesPerRow * lut.size
-        lut.rgba8Data.withUnsafeBytes { raw in
+        lut.rgba16FloatData.withUnsafeBytes { raw in
             guard let base = raw.baseAddress else { return }
             texture.replace(
                 region: MTLRegionMake3D(0, 0, 0, lut.size, lut.size, lut.size),

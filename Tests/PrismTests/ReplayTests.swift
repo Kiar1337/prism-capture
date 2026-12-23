@@ -2,6 +2,8 @@ import AVFoundation
 import CoreAudio
 import CoreMedia
 import CoreVideo
+import Foundation
+import QuartzCore
 import Testing
 @testable import Prism
 
@@ -1662,5 +1664,159 @@ extension PrismVideoEncoderTests {
             }
         }
         return (nil, false)
+    }
+}
+
+// MARK: - Source switching (R15) and Display P3 replay (R16)
+
+extension PrismTests {
+    /// A solid red BGRA (or unfilled/zeroed YUV) sample, optionally tagged with colour primaries.
+    static func makeSwitchSample(
+        width: Int,
+        height: Int,
+        index: Int64,
+        format: OSType = kCVPixelFormatType_32BGRA,
+        primaries: CFString? = nil,
+        fill: UInt32 = 0xFFFF_0000
+    ) throws -> CMSampleBuffer {
+        var created: CVPixelBuffer?
+        let attributes = [kCVPixelBufferMetalCompatibilityKey: true, kCVPixelBufferIOSurfacePropertiesKey: [:]] as CFDictionary
+        CVPixelBufferCreate(kCFAllocatorDefault, width, height, format, attributes, &created)
+        let buffer = try #require(created)
+        CVPixelBufferLockBaseAddress(buffer, [])
+        let base = try #require(CVPixelBufferGetBaseAddress(buffer)).assumingMemoryBound(to: UInt32.self)
+        for word in 0..<(CVPixelBufferGetBytesPerRow(buffer) * height / 4) { base[word] = fill }
+        CVPixelBufferUnlockBaseAddress(buffer, [])
+        if let primaries {
+            CVBufferSetAttachment(buffer, kCVImageBufferColorPrimariesKey, primaries, .shouldPropagate)
+            CVBufferSetAttachment(buffer, kCVImageBufferTransferFunctionKey, kCVImageBufferTransferFunction_ITU_R_709_2, .shouldPropagate)
+            CVBufferSetAttachment(buffer, kCVImageBufferYCbCrMatrixKey, kCVImageBufferYCbCrMatrix_ITU_R_709_2, .shouldPropagate)
+        }
+        var description: CMVideoFormatDescription?
+        CMVideoFormatDescriptionCreateForImageBuffer(allocator: kCFAllocatorDefault, imageBuffer: buffer, formatDescriptionOut: &description)
+        var timing = CMSampleTimingInfo(duration: CMTime(value: 1, timescale: 60),
+                                        presentationTimeStamp: CMTime(value: index, timescale: 60), decodeTimeStamp: .invalid)
+        var sample: CMSampleBuffer?
+        CMSampleBufferCreateReadyWithImageBuffer(allocator: kCFAllocatorDefault, imageBuffer: buffer,
+                                                 formatDescription: try #require(description), sampleTiming: &timing, sampleBufferOut: &sample)
+        return try #require(sample)
+    }
+
+    @Test("R15 regression: late frames from the old source leave nothing behind after a switch")
+    func lateFramesDoNotSurviveSourceSwitch() async throws {
+        let renderer = try #require(MetalRenderer(useDefaultArchive: false))
+        let layer = CAMetalLayer()
+        layer.drawableSize = CGSize(width: 64, height: 64)
+        renderer.attach(metalLayer: layer)
+        let tracker = LatencyTracker()
+        let delegate = VideoSampleDelegate(session: AVCaptureSession(), renderer: renderer, latencyTracker: tracker,
+                                           recordingManager: RecordingManager())
+        let output = AVCaptureVideoDataOutput()
+        let connection = AVCaptureConnection(inputPorts: [], output: output)
+        let captureQueue = DispatchQueue(label: "prism.test.capture")
+        output.setSampleBufferDelegate(delegate, queue: captureQueue)
+
+        VideoSampleDelegate.detach(from: output)
+        #expect(output.sampleBufferDelegate == nil, "No frame may arrive while the session is reconfigured")
+
+        // A callback that already started when delivery stopped, still running when it resumes.
+        let late = UncheckedSendableBox(try Self.makeSwitchSample(width: 960, height: 720, index: 1,
+                                                                  primaries: kCVImageBufferColorPrimaries_P3_D65))
+        let boxedOutput = UncheckedSendableBox(output)
+        let boxedConnection = UncheckedSendableBox(connection)
+        captureQueue.async {
+            Thread.sleep(forTimeInterval: 0.05)
+            delegate.captureOutput(boxedOutput.value, didOutput: late.value, from: boxedConnection.value)
+        }
+        delegate.attachForNewSource(to: output, queue: captureQueue)
+        #expect(output.sampleBufferDelegate === delegate)
+        #expect(tracker.activeDimensions() == nil, "The old source's size must not reach Instant Replay")
+
+        // The new source's blank first frame must still be filtered.
+        let blank = try Self.makeSwitchSample(width: 1280, height: 720, index: 2, format: kCVPixelFormatType_422YpCbCr8_yuvs, fill: 0)
+        delegate.captureOutput(output, didOutput: blank, from: connection)
+        #expect(tracker.activeDimensions() == nil, "The blank-frame filter must still be armed")
+
+        // An untagged source with the old size and pixel format must not inherit Display P3.
+        for index in 3..<8 {
+            delegate.captureOutput(output, didOutput: try Self.makeSwitchSample(width: 960, height: 720, index: Int64(index)), from: connection)
+            await delegate.drainRenderQueue()
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        #expect(tracker.activeDimensions()?.width == 960)
+        #expect(!renderer.isDisplayP3SignalDetected, "The old source's colours must not stick")
+    }
+
+    @Test("R15: rapid source switches under constant frames never hang or lose the delegate")
+    func rapidSourceSwitchesNeverHang() async throws {
+        let renderer = try #require(MetalRenderer(useDefaultArchive: false))
+        let delegate = VideoSampleDelegate(session: AVCaptureSession(), renderer: renderer, latencyTracker: LatencyTracker(),
+                                           recordingManager: RecordingManager())
+        let output = UncheckedSendableBox(AVCaptureVideoDataOutput())
+        let connection = UncheckedSendableBox(AVCaptureConnection(inputPorts: [], output: output.value))
+        let captureQueue = DispatchQueue(label: "prism.test.capture")
+        let sessionQueue = DispatchQueue(label: "prism.test.session")
+        let sample = UncheckedSendableBox(try Self.makeSwitchSample(width: 320, height: 180, index: 1))
+        for _ in 0..<500 {
+            captureQueue.async { delegate.captureOutput(output.value, didOutput: sample.value, from: connection.value) }
+        }
+        await withCheckedContinuation { (done: CheckedContinuation<Void, Never>) in
+            for _ in 0..<200 {
+                sessionQueue.async {
+                    VideoSampleDelegate.detach(from: output.value)
+                    delegate.attachForNewSource(to: output.value, queue: captureQueue)
+                }
+            }
+            sessionQueue.async { done.resume() }
+        }
+        #expect(output.value.sampleBufferDelegate === delegate)
+    }
+}
+
+extension PrismVideoEncoderTests {
+    @Test("R16 regression: processed Instant Replay restarts as Display P3 once Auto detects a P3 source", .tags(.realtime))
+    @MainActor
+    func processedReplayFollowsDetectedDisplayP3() async throws {
+        let engine = CaptureEngine()
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("prism-r16-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let layer = CAMetalLayer()
+        layer.drawableSize = CGSize(width: 64, height: 64)
+        engine.renderer?.attach(metalLayer: layer)
+        var config = RecordingConfig()
+        config.includeEffectsInRecordings = true
+        config.codec = .hevc
+        config.customDirectory = directory
+        engine.recordingConfig = config
+        let output = AVCaptureVideoDataOutput()
+        let connection = AVCaptureConnection(inputPorts: [], output: output)
+
+        // The buffer starts before the first frame, as it does after a source switch.
+        engine.isRunning = true
+        engine.replayBufferEnabled = true
+        var index: Int64 = 0
+        func feed(_ count: Int, until done: () -> Bool = { false }) async throws {
+            for _ in 0..<count where !done() {
+                let sample = try PrismTests.makeSwitchSample(width: 640, height: 360, index: index, primaries: kCVImageBufferColorPrimaries_P3_D65)
+                index += 1
+                engine.videoDelegate.captureOutput(output, didOutput: sample, from: connection)
+                try await Task.sleep(for: .milliseconds(16))
+            }
+        }
+        try await feed(600) { engine.isDisplayP3SignalDetected }
+        #expect(engine.isDisplayP3SignalDetected)
+        // Let the restarted buffer prepare its encoder before counting on its frames.
+        try await feed(30)
+        try await feed(600) { engine.replayBufferManager.hasPreparedSegment }
+        try await feed(60)
+        engine.saveInstantReplay()
+        for _ in 0..<1000 where engine.lastSavedMediaURL == nil { try await Task.sleep(for: .milliseconds(20)) }
+        let url = try #require(engine.lastSavedMediaURL)
+        let track = try #require(try await AVURLAsset(url: url).loadTracks(withMediaType: .video).first)
+        let description = try #require(try await track.load(.formatDescriptions).first)
+        let primaries = CMFormatDescriptionGetExtension(description, extensionKey: kCMFormatDescriptionExtension_ColorPrimaries) as? String
+        #expect(primaries == kCMFormatDescriptionColorPrimaries_P3_D65 as String)
+        engine.replayBufferEnabled = false
+        engine.isRunning = false
     }
 }

@@ -67,6 +67,8 @@ public final class AudioEngine: NSObject, AVCaptureAudioDataOutputSampleBufferDe
         var configObserver: NSObjectProtocol?
         var defaultOutputListenerBlock: AudioObjectPropertyListenerBlock?
         var devicesListenerBlock: AudioObjectPropertyListenerBlock?
+        var adaptiveController = AdaptiveAudioLatencyController()
+        var adaptiveTimer: UncheckedSendableBox<DispatchSourceTimer>?
     }
 
     let ringBuffer = AudioRingBuffer()
@@ -123,6 +125,8 @@ public final class AudioEngine: NSObject, AVCaptureAudioDataOutputSampleBufferDe
     deinit {
         removeSystemAudioListeners()
         engineState.withLock { state in
+            state.adaptiveTimer?.value.cancel()
+            state.adaptiveTimer = nil
             if let observer = state.configObserver {
                 NotificationCenter.default.removeObserver(observer)
                 state.configObserver = nil
@@ -167,12 +171,91 @@ public final class AudioEngine: NSObject, AVCaptureAudioDataOutputSampleBufferDe
         monitorState.withLock { $0.peakLevel }
     }
 
+    public var activeSampleRate: Double {
+        let rate = fastStartState.withLock { $0.activeSampleRate }
+        return rate > 0 ? rate : 48_000
+    }
+
+    public var adaptiveAudioLatencyEnabled: Bool {
+        get { engineState.withLock { $0.adaptiveController.isEnabled } }
+        set {
+            let diag = ringBuffer.diagnostics
+            let resetTargets = engineState.withLock { state -> AdaptiveAudioLatencyController.Targets? in
+                let targets = state.adaptiveController.setEnabled(newValue, currentDiagnostics: diag)
+                if newValue {
+                    ensureAdaptiveTimerLocked(&state)
+                } else {
+                    cancelAdaptiveTimerLocked(&state)
+                }
+                return targets
+            }
+            if let resetTargets {
+                ringBuffer.setAdaptiveTargets(
+                    targetClamp: resetTargets.targetClampFrames,
+                    maxClamp: resetTargets.maxClampFrames
+                )
+            }
+        }
+    }
+
+    private func ensureAdaptiveTimerLocked(_ state: inout EngineState) {
+        guard state.adaptiveTimer == nil else { return }
+        let timer = DispatchSource.makeTimerSource(queue: engineQueue)
+        timer.schedule(deadline: .now() + .seconds(1), repeating: .seconds(1), leeway: .milliseconds(100))
+        timer.setEventHandler { [weak self] in
+            self?.runAdaptiveAudioLatencyTick()
+        }
+        timer.resume()
+        state.adaptiveTimer = UncheckedSendableBox(timer)
+    }
+
+    private func cancelAdaptiveTimerLocked(_ state: inout EngineState) {
+        state.adaptiveTimer?.value.cancel()
+        state.adaptiveTimer = nil
+    }
+
+    func resetAdaptiveAudioLatencyLocked(_ state: inout EngineState) {
+        let targets = state.adaptiveController.resetForRouteChange(currentDiagnostics: ringBuffer.diagnostics)
+        ringBuffer.setAdaptiveTargets(
+            targetClamp: targets.targetClampFrames,
+            maxClamp: targets.maxClampFrames
+        )
+    }
+
+    private func runAdaptiveAudioLatencyTick() {
+        let isRunning = fastStartState.withLock { $0.isRunning }
+        let diag = ringBuffer.diagnostics
+        let action = engineState.withLock { state -> AdaptiveAudioLatencyController.Action? in
+            state.adaptiveController.tick(diagnostics: diag, isRunning: isRunning)
+        }
+        guard let action else { return }
+        switch action {
+        case .updateTargets(let targets):
+            ringBuffer.setAdaptiveTargets(
+                targetClamp: targets.targetClampFrames,
+                maxClamp: targets.maxClampFrames
+            )
+            PrismLog.audio.info(
+                "Adaptive audio ring target updated: \(targets.targetClampFrames)/\(targets.maxClampFrames) frames"
+            )
+        case .restoreDefaultDueToUnderrun(let targets):
+            ringBuffer.setAdaptiveTargets(
+                targetClamp: targets.targetClampFrames,
+                maxClamp: targets.maxClampFrames
+            )
+            PrismLog.audio.info(
+                "Adaptive audio ring restored default \(targets.targetClampFrames)/\(targets.maxClampFrames) frames after underrun (5 min cooldown)"
+            )
+        }
+    }
+
     public func setOutputDeviceUID(_ uid: String?) {
         engineState.withLock { state in
             let changed = (state.selectedOutputDeviceUID != uid)
             state.selectedOutputDeviceUID = uid
             if changed && state.shouldBeRunning {
                 ringBuffer.clear()
+                resetAdaptiveAudioLatencyLocked(&state)
                 state.startupRetryCount = 0
                 resetRebuildBackoffLocked(&state)
                 if state.isRebuildInProgress {
@@ -303,6 +386,8 @@ public final class AudioEngine: NSObject, AVCaptureAudioDataOutputSampleBufferDe
             state.buildingSampleRate = 0
             state.startupRetryCount = 0
             resetRebuildBackoffLocked(&state)
+            cancelAdaptiveTimerLocked(&state)
+            resetAdaptiveAudioLatencyLocked(&state)
             fastStartState.withLock { $0.isAcceptingInput = false }
             return detachEngineLocked(&state, clearRingBuffer: true)
         }
@@ -310,6 +395,9 @@ public final class AudioEngine: NSObject, AVCaptureAudioDataOutputSampleBufferDe
 
     public func resetStream() {
         ringBuffer.clear()
+        engineState.withLock { state in
+            resetAdaptiveAudioLatencyLocked(&state)
+        }
         monitorState.withLock { $0.peakLevel = 0 }
     }
 
@@ -516,6 +604,9 @@ public final class AudioEngine: NSObject, AVCaptureAudioDataOutputSampleBufferDe
                     fast.activeSampleRate = sampleRate
                     fast.delayDirty = false
                 }
+                if state.adaptiveController.isEnabled {
+                    ensureAdaptiveTimerLocked(&state)
+                }
             }
             return false
         }
@@ -543,6 +634,7 @@ public final class AudioEngine: NSObject, AVCaptureAudioDataOutputSampleBufferDe
                     fast.delayDirty = true
                 }
                 ringBuffer.clear()
+                resetAdaptiveAudioLatencyLocked(&state)
                 state.startupRetryCount = 0
                 resetRebuildBackoffLocked(&state)
                 scheduleRebuildLocked(&state, delayMs: 100)

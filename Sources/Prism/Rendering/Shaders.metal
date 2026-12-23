@@ -1,64 +1,22 @@
 #include <metal_stdlib>
+#include "PrismShaderTypes.h"
 using namespace metal;
 
 // Compile-time specialization constants eliminate dead branches and reduce register pressure
 // on Apple Silicon GPUs when only a subset of display and effect stages are active.
-constant uint FC_DEINTERLACE_MODE [[function_constant(0)]];  // 0 = Off, 1 = Blend, 2 = Bob
-constant uint FC_COMPOSITE_MODE   [[function_constant(1)]];  // 0 = Off, 1 = Mild, 2 = Strong
-constant uint FC_FILTER_MODE      [[function_constant(2)]];  // 0 = Bicubic, 1 = Smooth, 2 = Pixel
-constant bool FC_HAS_COLOR_CONV   [[function_constant(3)]];  // false = Rec.709 SDR fast path
-constant bool FC_HAS_EFFECTS      [[function_constant(4)]];  // Picture / 3D LUT / Vivid / Mono / LCD Grid
-constant bool FC_CRT_SCANLINES    [[function_constant(5)]];  // CRT electron-beam scanlines
-constant bool FC_CRT_PHOSPHOR     [[function_constant(6)]];  // CRT aperture grille + halation
-constant bool FC_HAS_TRANSFORM    [[function_constant(7)]];  // Rotate / Flip (TATE mode)
-constant bool FC_HAS_SHARPNESS    [[function_constant(8)]];  // Contrast-adaptive luma sharpness
+constant uint FC_DEINTERLACE_MODE [[function_constant(PRISM_FC_DEINTERLACE_MODE)]];  // 0 = Off, 1 = Blend, 2 = Bob
+constant uint FC_COMPOSITE_MODE   [[function_constant(PRISM_FC_COMPOSITE_MODE)]];    // 0 = Off, 1 = Mild, 2 = Strong
+constant uint FC_FILTER_MODE      [[function_constant(PRISM_FC_FILTER_MODE)]];       // 0 = Bicubic, 1 = Smooth, 2 = Pixel
+constant bool FC_HAS_COLOR_CONV   [[function_constant(PRISM_FC_HAS_COLOR_CONV)]];    // false = Rec.709 SDR fast path
+constant bool FC_HAS_EFFECTS      [[function_constant(PRISM_FC_HAS_EFFECTS)]];       // Picture / 3D LUT / Vivid / Mono / LCD Grid
+constant bool FC_CRT_SCANLINES    [[function_constant(PRISM_FC_CRT_SCANLINES)]];     // CRT electron-beam scanlines
+constant bool FC_CRT_PHOSPHOR     [[function_constant(PRISM_FC_CRT_PHOSPHOR)]];      // CRT aperture grille + halation
+constant bool FC_HAS_TRANSFORM    [[function_constant(PRISM_FC_HAS_TRANSFORM)]];     // Rotate / Flip (TATE mode)
+constant bool FC_HAS_SHARPNESS    [[function_constant(PRISM_FC_HAS_SHARPNESS)]];     // Contrast-adaptive luma sharpness
 
 struct VertexOut {
     float4 position [[position]];
     float2 texCoord;
-};
-
-struct RenderUniforms {
-    float2 scale;               // Aspect-ratio scaling in NDC
-    float2 uvOrigin;            // Source UV crop origin (0,0 = uncropped)
-    float2 uvSize;              // Source UV crop extent (1,1 = uncropped)
-    float2 chromaOffset;        // Normalized UV offset from luma pixel center to chroma sample site
-    uint32_t videoWidth;        // Source pixel width
-    uint32_t videoHeight;       // Source pixel height
-    uint32_t targetWidth;       // Destination drawable/texture width
-    uint32_t targetHeight;      // Destination drawable/texture height
-    uint32_t ycbcrRangeMode;    // 0 = 8-bit video, 1 = 8-bit full, 2 = 10-bit MSB video, 3 = 10-bit MSB full
-    uint32_t ycbcrMatrixMode;   // 0 = BT.709, 1 = BT.601, 2 = BT.2020
-    uint32_t effectFlags;       // Bitmask: 1=Scanlines, 2=CRTPhosphor, 4=LCDGrid, 8=Mono, 16=Vivid, 32=CubeLUT, 64=Picture
-    uint32_t transformFlags;    // Bits 0-1: quarter turns CW (0..3), Bit 2: flipH, Bit 3: flipV
-    uint32_t colorPrimariesMode;// 0 = Rec.709/sRGB, 1 = Display P3, 2 = Rec.2020
-    uint32_t transferMode;      // 0 = SDR, 1 = HDR10 (PQ ST.2084), 2 = HLG (Rec.2100)
-    uint32_t outputMode;        // 0 = SDR sRGB, 1 = SDR Display P3, 2 = Extended Linear Display P3 (HDR),
-                                // 3 = BT.2020 PQ code values (HDR10 recordings; linear BT.2020 internally)
-    float edrHeadroom;          // Display EDR headroom (>= 1.0)
-    float scanlineIntensity;
-    float scanlineWeight;
-    float phosphorIntensity;
-    float phosphorGlow;
-    float lcdGridIntensity;
-    float monochromeIntensity;
-    float monochromeTint;
-    float vividIntensity;
-    float vividContrast;
-    float cubeIntensity;
-    float lutSize;              // 3D LUT dimension (e.g. 33.0)
-    float timeSeconds;          // Elapsed time for CRT raster & phosphor excitation
-    float pictureBrightness;    // -0.5 ... +0.5
-    float pictureContrast;      //  0.5 ...  1.5
-    float pictureGamma;         //  0.6 ...  1.6
-    float pictureSaturation;    //  0.0 ...  2.0
-    float lutDomainMinR;        // .cube DOMAIN_MIN (default 0.0)
-    float lutDomainMinG;
-    float lutDomainMinB;
-    float lutDomainInvRangeR;   // 1.0 / (DOMAIN_MAX - DOMAIN_MIN) (default 1.0)
-    float lutDomainInvRangeG;
-    float lutDomainInvRangeB;
-    float sharpness;            // 0.0 ... 1.0 contrast-adaptive luma sharpness
 };
 
 inline float2 applyTransformUV(float2 uv, uint32_t transformFlags) {
@@ -120,10 +78,10 @@ inline half3 ycbcrToRGBHalf(half y, half cb, half cr, uint32_t rangeMode, uint32
         cbAdj = (cbf - (32768.0 / 65535.0)) * (65535.0 / 65472.0);
         crAdj = (crf - (32768.0 / 65535.0)) * (65535.0 / 65472.0);
     } else if (rangeMode == 1u) {
-        // 8-bit full range (420f)
+        // 8-bit full range (420f): CoreVideo neutral chroma is 128/255 (~0.50196), not 0.5
         yAdj = yf;
-        cbAdj = cbf - 0.5;
-        crAdj = crf - 0.5;
+        cbAdj = cbf - (128.0 / 255.0);
+        crAdj = crf - (128.0 / 255.0);
     } else {
         // 8-bit video range (420v / 2vuy / yuvs): Y [16..235], CbCr [16..240]
         yAdj = (yf - (16.0 / 255.0)) * (255.0 / 219.0);
@@ -224,7 +182,8 @@ inline float3 convertGamut(float3 linearRGB, uint32_t srcPrimaries, uint32_t dst
         }
         return linearRGB;
     } else if (dstTarget == 3u) {
-        // Linear BT.2020 target for HDR10 PQ recordings/snapshots (avoids P3 round-trip clipping).
+        // Linear BT.2020 target for HDR10 PQ recordings/snapshots. Deferred-PQ mode 4 takes the
+        // Display P3 branch below and reaches BT.2020 in fragmentEncodePQ.
         if (srcPrimaries == 0u) {
             return float3(
                 0.627404 * linearRGB.r + 0.329283 * linearRGB.g + 0.043313 * linearRGB.b,
@@ -257,26 +216,49 @@ inline float3 convertGamut(float3 linearRGB, uint32_t srcPrimaries, uint32_t dst
     }
 }
 
-inline half3 finalizeColorSpaceHalf(half3 signalRGB, constant RenderUniforms &u) {
-    if (!FC_HAS_COLOR_CONV) {
-        return clamp(signalRGB, half(0.0), half(1.0));
-    }
+// Fast-math-safe binary16 finite check (exponent 0x7C00 iff NaN or +/-Inf).
+inline half sanitizeFiniteHalf(half v) {
+    return ((as_type<ushort>(v) & 0x7C00u) != 0x7C00u) ? v : half(0.0);
+}
 
-    float3 sig = float3(signalRGB);
+inline half3 sanitizeFiniteHalf3(half3 v) {
+    return half3(sanitizeFiniteHalf(v.x), sanitizeFiniteHalf(v.y), sanitizeFiniteHalf(v.z));
+}
+
+// Sign-preserving extended sRGB transfer (scRGB): exact sRGB on [0, 1], smooth & monotonic above 1.0,
+// odd-symmetric for negative out-of-gamut Rec.709 coordinates so BT.2020/P3 colors round-trip intact.
+inline float3 linearToSDRReferred(float3 c) {
+    float3 a = abs(c);
+    float3 low = a * 12.92;
+    float3 high = 1.055 * pow(max(a, 0.0031308), 1.0 / 2.4) - 0.055;
+    float3 mag = select(high, low, a <= 0.0031308);
+    return select(-mag, mag, c >= 0.0);
+}
+
+inline float3 sdrReferredToLinear(float3 c) {
+    float3 a = abs(c);
+    float3 low = a / 12.92;
+    float3 high = pow((max(a, 0.04045) + 0.055) / 1.055, 2.4);
+    float3 mag = select(high, low, a <= 0.04045);
+    return select(-mag, mag, c >= 0.0);
+}
+
+inline half3 finalizeLinearColorSpaceHalf(float3 linearRGB, uint32_t srcPrimaries, constant RenderUniforms &u) {
     float headroom = max(u.edrHeadroom, 1.0);
-    float3 linearRGB;
-    if (u.transferMode == 1u) {
-        linearRGB = pqToLinearEDR(sig);
-    } else if (u.transferMode == 2u) {
-        linearRGB = hlgToLinearEDR(sig);
-    } else {
-        linearRGB = srgbToLinear(clamp(sig, 0.0, 1.0));
+    linearRGB = convertGamut(linearRGB, srcPrimaries, u.outputMode);
+    if (u.outputMode == 4u) {
+        // Deferred PQ: linear Display P3, matching what custom shaders see in the preview. Signed
+        // values keep BT.2020 colors outside P3 intact until fragmentEncodePQ.
+        return half3(linearRGB);
+    }
+    // Mode 5 (EDR preview feeding a custom shader) keeps signed values too, so the shader sees the
+    // same colors as in a recording. The preview layer is extended-linear, so negatives are valid.
+    if (u.outputMode != 5u) {
+        linearRGB = max(linearRGB, 0.0);
     }
 
-    linearRGB = max(convertGamut(linearRGB, u.colorPrimariesMode, u.outputMode), 0.0);
-
-    // Smooth C1-continuous Reinhard shoulder for display/snapshot targets (modes 0-2).
-    // PQ recordings (mode 3) preserve full ST.2084 HDR headroom up to 10,000 nits unclipped.
+    // Smooth C1-continuous Reinhard shoulder for display/snapshot targets (modes 0-2 and 5).
+    // PQ recordings (mode 3) preserve full 10,000-nit headroom.
     if (u.transferMode != 0u && u.outputMode != 3u) {
         float peak = max3(linearRGB.r, linearRGB.g, linearRGB.b);
         float knee = headroom * 0.8;
@@ -289,18 +271,35 @@ inline half3 finalizeColorSpaceHalf(half3 signalRGB, constant RenderUniforms &u)
     }
 
     if (u.outputMode >= 2u) {
-        return half3(max(linearRGB, 0.0));
+        return half3(linearRGB);
     }
     return half3(linearToSRGB(linearRGB));
 }
 
-// Final output encoding, applied after effects and CRT optics. Modes 0-2 are already encoded;
-// mode 3 encodes the extended-linear BT.2020 result (1.0 = 203-nit SDR white) directly to ST.2084 PQ.
-inline half3 encodeOutputHalf(half3 color, constant RenderUniforms &u) {
-    if (u.outputMode != 3u) {
-        return color;
+inline half3 finalizeLinearColorSpaceHalf(float3 linearRGB, constant RenderUniforms &u) {
+    return finalizeLinearColorSpaceHalf(linearRGB, u.colorPrimariesMode, u);
+}
+
+inline half3 finalizeColorSpaceHalf(half3 signalRGB, constant RenderUniforms &u) {
+    if (!FC_HAS_COLOR_CONV) {
+        return clamp(signalRGB, half(0.0), half(1.0));
     }
-    float3 bt2020 = max(float3(color), 0.0);
+
+    float3 sig = float3(signalRGB);
+    float3 linearRGB;
+    if (u.transferMode == 1u) {
+        linearRGB = pqToLinearEDR(sig);
+    } else if (u.transferMode == 2u) {
+        linearRGB = hlgToLinearEDR(sig);
+    } else {
+        linearRGB = srgbToLinear(clamp(sig, 0.0, 1.0));
+    }
+    return finalizeLinearColorSpaceHalf(linearRGB, u);
+}
+
+// Callers must pass finite values (see sanitizeFiniteHalf3).
+inline half3 linearBT2020ToPQHalf(float3 linear2020) {
+    float3 bt2020 = max(linear2020, 0.0);
     const float m1 = 0.1593017578125;
     const float m2 = 78.84375;
     const float c1 = 0.8359375;
@@ -309,6 +308,15 @@ inline half3 encodeOutputHalf(half3 color, constant RenderUniforms &u) {
     float3 y = pow(clamp(bt2020 * (203.0 / 10000.0), 0.0, 1.0), m1);
     float3 pq = pow((c1 + c2 * y) / (1.0 + c3 * y), m2);
     return half3(clamp(pq, 0.0, 1.0));
+}
+
+// Final output encoding, applied after effects and CRT optics. Modes 0-2, 5 and deferred-PQ mode 4
+// pass through unchanged; mode 3 encodes extended-linear BT.2020 (1.0 = 203-nit white) to ST.2084 PQ.
+inline half3 encodeOutputHalf(half3 color, constant RenderUniforms &u) {
+    if (u.outputMode != 3u) {
+        return color;
+    }
+    return linearBT2020ToPQHalf(float3(sanitizeFiniteHalf3(color)));
 }
 
 // MARK: - Stage A: Source-Resolution Decode, Deinterlace & Composite Sharpness
@@ -820,6 +828,124 @@ inline half3 applyEffectsHalf(half3 color,
     return clamp(outColor, half(0.0), half(1.0));
 }
 
+// HDR SDR-referred effects pass in Rec.709 primaries (float3, sign-preserving so negative
+// out-of-gamut BT.2020/P3 coordinates and highlights > 203 nits round-trip intact).
+inline float3 applyEffectsHDRFloat(float3 color,
+                                   float2 texCoord,
+                                   constant RenderUniforms &uniforms,
+                                   texture3d<half, access::sample> lutTex) {
+    uint32_t flags = uniforms.effectFlags;
+    float3 outColor = color;
+
+    // 0. Picture Adjustments (identity guarded so default 0,1,1,1 is an exact no-op)
+    if ((flags & 64u) != 0u) {
+        float con = clamp(uniforms.pictureContrast, 0.25, 2.0);
+        float bri = uniforms.pictureBrightness;
+        if (abs(con - 1.0) > 0.0001 || abs(bri) > 0.0001) {
+            outColor = max((outColor - 0.5) * con + 0.5 + bri, min(outColor, 0.0));
+        }
+        float g = clamp(uniforms.pictureGamma, 0.4, 2.5);
+        if (abs(g - 1.0) > 0.001) {
+            float3 absCol = abs(outColor);
+            float3 mag = select(pow(max(absCol, 1e-12), float3(1.0 / g)), float3(0.0), absCol <= 1e-12);
+            outColor = select(-mag, mag, outColor >= 0.0);
+        }
+        float sat = clamp(uniforms.pictureSaturation, 0.0, 2.0);
+        if (abs(sat - 1.0) > 0.001) {
+            float luma = max(dot(outColor, float3(0.2126, 0.7152, 0.0722)), 0.0);
+            outColor = max(mix(float3(luma), outColor, sat), min(outColor, 0.0));
+        }
+    }
+
+    // 1. Open standard .cube 3D LUT (preserves signed out-of-gamut residual & highlights above domain max)
+    if ((flags & 32u) != 0u && uniforms.lutSize >= 2.0 && uniforms.cubeIntensity > 0.001) {
+        constexpr sampler lutS(mag_filter::linear, min_filter::linear, address::clamp_to_edge);
+        float scale = (uniforms.lutSize - 1.0) / uniforms.lutSize;
+        float offset = 0.5 / uniforms.lutSize;
+        float3 domainMin = float3(uniforms.lutDomainMinR, uniforms.lutDomainMinG, uniforms.lutDomainMinB);
+        float3 domainInvRange = float3(uniforms.lutDomainInvRangeR, uniforms.lutDomainInvRangeG, uniforms.lutDomainInvRangeB);
+        float3 negResidual = min(outColor - domainMin, 0.0);
+        float3 clampedIn = outColor - negResidual;
+        float3 normCol = (clampedIn - domainMin) * domainInvRange;
+        float headroomScale = max(max3(normCol.r, normCol.g, normCol.b), 1.0);
+        float3 lutCoord = clamp(normCol / headroomScale, 0.0, 1.0) * scale + offset;
+        float3 graded = float3(lutTex.sample(lutS, lutCoord).rgb);
+        if (headroomScale > 1.0) {
+            graded = domainMin + (graded - domainMin) * headroomScale;
+        }
+        graded += negResidual;
+        outColor = mix(outColor, graded, clamp(uniforms.cubeIntensity, 0.0, 1.0));
+    }
+
+    // 2. Vivid (saturation + contrast, sign-preserving & unclamped highlights)
+    if ((flags & 16u) != 0u && uniforms.vividIntensity > 0.001) {
+        float satAmt = clamp(uniforms.vividIntensity, 0.0, 1.0);
+        float conAmt = clamp(uniforms.vividContrast, 0.0, 1.0);
+        float3 floorBound = min(outColor, 0.0);
+        float luma = max(dot(outColor, float3(0.2126, 0.7152, 0.0722)), 0.0);
+        float3 sat = mix(float3(luma), outColor, 1.0 + 0.45 * satAmt);
+        outColor = max((sat - 0.5) * (1.0 + 0.30 * conAmt) + 0.5, floorBound);
+    }
+
+    // 3. Monochrome (Neutral -> Green P1 -> Amber P3 phosphor tint)
+    if ((flags & 8u) != 0u && uniforms.monochromeIntensity > 0.001) {
+        float luma = max(dot(outColor, float3(0.299, 0.587, 0.114)), 0.0);
+        float t = clamp(uniforms.monochromeTint, 0.0, 1.0);
+        float3 neutralTone = float3(1.0, 1.0, 1.0);
+        float3 greenP1 = float3(0.32, 1.0, 0.45);
+        float3 amberP3 = float3(1.0, 0.68, 0.18);
+        float3 tintColor = (t < 0.5)
+            ? mix(neutralTone, greenP1, t * 2.0)
+            : mix(greenP1, amberP3, (t - 0.5) * 2.0);
+        outColor = mix(outColor, luma * tintColor, clamp(uniforms.monochromeIntensity, 0.0, 1.0));
+    }
+
+    // 4. Handheld LCD Grid
+    if ((flags & 4u) != 0u && uniforms.lcdGridIntensity > 0.001) {
+        bool swapsAxes = FC_HAS_TRANSFORM && ((uniforms.transformFlags & 1u) != 0u);
+        float quadW = max(float(max(uniforms.targetWidth, 2u)) * uniforms.scale.x, 2.0);
+        float quadH = max(float(max(uniforms.targetHeight, 2u)) * uniforms.scale.y, 2.0);
+        float outAlongSrcX = swapsAxes ? quadH : quadW;
+        float outAlongSrcY = swapsAxes ? quadW : quadH;
+        float visSrcW = max(float(uniforms.videoWidth) * uniforms.uvSize.x, 1.0);
+        float visSrcH = max(float(uniforms.videoHeight) * uniforms.uvSize.y, 1.0);
+        float normSrcX = (texCoord.x - uniforms.uvOrigin.x) / max(uniforms.uvSize.x, 1e-4);
+        float normSrcY = (texCoord.y - uniforms.uvOrigin.y) / max(uniforms.uvSize.y, 1e-4);
+        float gx = (visSrcW * 2.0 <= outAlongSrcX)
+            ? (0.5 + 0.5 * sin(texCoord.x * float(uniforms.videoWidth) * 6.2831853))
+            : (0.5 + 0.5 * sin(normSrcX * outAlongSrcX * 3.14159265));
+        float gy = (visSrcH * 2.0 <= outAlongSrcY)
+            ? (0.5 + 0.5 * sin(texCoord.y * float(uniforms.videoHeight) * 6.2831853))
+            : (0.5 + 0.5 * sin(normSrcY * outAlongSrcY * 3.14159265));
+        float grid = mix(1.0, 0.65 + 0.35 * min(gx, gy), clamp(uniforms.lcdGridIntensity, 0.0, 1.0));
+        outColor = outColor * grid;
+    }
+
+    return outColor;
+}
+
+inline half3 applyEffectsAndFinalizeColorSpaceHalf(half3 signalRGB,
+                                                   float2 texCoord,
+                                                   constant RenderUniforms &u,
+                                                   texture3d<half, access::sample> lutTex) {
+    if (!FC_HAS_EFFECTS) {
+        return finalizeColorSpaceHalf(signalRGB, u);
+    }
+    if (!FC_HAS_COLOR_CONV || u.transferMode == 0u) {
+        return finalizeColorSpaceHalf(applyEffectsHalf(signalRGB, texCoord, u, lutTex), u);
+    }
+    float3 linearRGB = (u.transferMode == 1u)
+        ? pqToLinearEDR(float3(signalRGB))
+        : hlgToLinearEDR(float3(signalRGB));
+    // Run SDR-referred effects in Rec.709 primaries while preserving signed out-of-gamut coordinates.
+    float3 linear709 = convertGamut(linearRGB, u.colorPrimariesMode, 0u);
+    float3 sdrReferred = linearToSDRReferred(linear709);
+    float3 graded = applyEffectsHDRFloat(sdrReferred, texCoord, u, lutTex);
+    // Clamp before pow(..., 2.4) and in linear space so extreme adjustments never overflow or yield Inf.
+    float3 gradedLinear709 = clamp(sdrReferredToLinear(clamp(graded, -20.0, 20.0)), -1000.0, 1000.0);
+    return finalizeLinearColorSpaceHalf(gradedLinear709, 0u, u);
+}
+
 // Quarter-resolution optical faceplate halation prepass (runs at W/4 x H/4, ~0.04 ms on M1).
 // Computes the two-ring phosphor scatter + color effects + linear-light energy once in source
 // space so the 4.5K/5K display pass only needs 1 hardware-linear texture tap instead of 8 + 3x pow.
@@ -845,7 +971,7 @@ fragment half4 fragmentCRTHalation(VertexOut in [[stage_in]],
         srcTex.sample(linearS, uv + float2( 0.0, -r2.y)).rgb
     );
     half3 halationSignal = half(0.62) * inner + half(0.38) * outer;
-    half3 gradedHalo = finalizeColorSpaceHalf(applyEffectsHalf(halationSignal, uv, uniforms, lutTex), uniforms);
+    half3 gradedHalo = applyEffectsAndFinalizeColorSpaceHalf(halationSignal, uv, uniforms, lutTex);
     bool isLinearHDR = FC_HAS_COLOR_CONV && (uniforms.outputMode >= 2u);
     half3 haloLin = isLinearHDR ? max(gradedHalo, half(0.0)) : srgbToLinearHalf(clamp(gradedHalo, half(0.0), half(1.0)));
     half pGlow = half(clamp(uniforms.phosphorGlow, 0.0, 1.0));
@@ -1013,7 +1139,7 @@ fragment half4 fragmentDisplayRGB(VertexOut in [[stage_in]],
         halationEnergy = halationTex.sample(linearS, sampleUV).rgb;
     }
 
-    half3 base = finalizeColorSpaceHalf(applyEffectsHalf(rgb, sampleUV, uniforms, lutTex), uniforms);
+    half3 base = applyEffectsAndFinalizeColorSpaceHalf(rgb, sampleUV, uniforms, lutTex);
     return half4(encodeOutputHalf(applyCRTOpticsHalf(base, halationEnergy, in.texCoord, sampleUV, uniforms), uniforms), half(1.0));
 }
 
@@ -1120,7 +1246,7 @@ fragment half4 fragmentDisplayNV12(VertexOut in [[stage_in]],
         halationEnergy = halationTex.sample(linearS, sampleUV).rgb;
     }
 
-    half3 base = finalizeColorSpaceHalf(applyEffectsHalf(rgb, sampleUV, uniforms, lutTex), uniforms);
+    half3 base = applyEffectsAndFinalizeColorSpaceHalf(rgb, sampleUV, uniforms, lutTex);
     return half4(encodeOutputHalf(applyCRTOpticsHalf(base, halationEnergy, in.texCoord, sampleUV, uniforms), uniforms), half(1.0));
 }
 
@@ -1135,13 +1261,22 @@ fragment GhostBlendOut fragmentGhostBlend(VertexOut in [[stage_in]],
                                           texture2d<half, access::sample> currTex [[texture(0)]],
                                           texture2d<half, access::sample> prevTex [[texture(1)]],
                                           constant float &intensity [[buffer(0)]]) {
-    constexpr sampler s(mag_filter::linear, min_filter::linear, address::clamp_to_edge);
-    half3 c = currTex.sample(s, in.texCoord).rgb;
-    half3 p = prevTex.sample(s, in.texCoord).rgb;
+    constexpr sampler s(mag_filter::nearest, min_filter::nearest, address::clamp_to_edge);
+    half3 c = sanitizeFiniteHalf3(currTex.sample(s, in.texCoord).rgb);
+    half3 p = sanitizeFiniteHalf3(prevTex.sample(s, in.texCoord).rgb);
     half decay = (intensity > 0.001) ? half(mix(0.28, 0.90, clamp(intensity, 0.0, 1.0))) : half(0.0);
     half4 blended = half4(mix(c, p, decay), half(1.0));
     GhostBlendOut out;
     out.display = blended;
     out.history = blended;
     return out;
+}
+
+// Deferred ST.2084 PQ encode stage used when a custom .metal shader runs on an HDR10 PQ target.
+// The input is extended-linear Display P3 (mode 4); convert it to BT.2020 before the PQ curve.
+fragment half4 fragmentEncodePQ(VertexOut in [[stage_in]],
+                                texture2d<half, access::sample> srcTex [[texture(0)]]) {
+    constexpr sampler s(mag_filter::nearest, min_filter::nearest, address::clamp_to_edge);
+    float3 linearP3 = float3(sanitizeFiniteHalf3(srcTex.sample(s, in.texCoord).rgb));
+    return half4(linearBT2020ToPQHalf(convertGamut(linearP3, 1u, 3u)), half(1.0));
 }

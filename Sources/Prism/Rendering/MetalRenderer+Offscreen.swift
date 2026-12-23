@@ -34,7 +34,23 @@ extension MetalRenderer {
     }
 
     /// Renders a processed offscreen CGImage matching the active aspect override, color pipeline, and GPU filters/LUTs.
-    public func renderSnapshotCGImage(pixelBuffer: CVPixelBuffer) -> CGImage? {
+    /// - Parameters:
+    ///   - forceSDR: Forces 8-bit SDR output with `edrHeadroom = 1.0` tone-mapping for clipboard compatibility.
+    ///   - bypassEffects: Disables filters/LUTs/custom shaders while preserving color-space conversion and SDR tone-mapping.
+    /// Returns the resolved HDR transfer (0 = SDR, 1 = PQ, 2 = HLG) for `pixelBuffer` using the
+    /// renderer's active `colorSpaceMode` (forced `.hdr10PQ`/`.hlg` or buffer attachment in `.auto`).
+    func resolvedSnapshotHDRTransfer(for pixelBuffer: CVPixelBuffer) -> UInt32 {
+        let mode = configState.withLock { $0.display.colorSpaceMode }
+        let width = CVPixelBufferGetWidth(pixelBuffer)
+        let height = CVPixelBufferGetHeight(pixelBuffer)
+        return resolveColorPipeline(pixelBuffer: pixelBuffer, width: width, height: height, mode: mode).transfer
+    }
+
+    public func renderSnapshotCGImage(
+        pixelBuffer: CVPixelBuffer,
+        forceSDR: Bool = false,
+        bypassEffects: Bool = false
+    ) -> CGImage? {
         snapshotPath.withLock { pathState in
             let width = CVPixelBufferGetWidth(pixelBuffer)
             let height = CVPixelBufferGetHeight(pixelBuffer)
@@ -44,7 +60,17 @@ extension MetalRenderer {
                 return nil
             }
 
-            let config = captureFrameConfig()
+            var config = captureFrameConfig()
+            if bypassEffects {
+                config.display = DisplaySettings(
+                    colorRangeOverride: config.display.colorRangeOverride,
+                    colorSpaceMode: config.display.colorSpaceMode
+                )
+                config.lutTexture = nil
+                config.customPipeline = nil
+                config.customOffscreenPipeline = nil
+                config.customHDRPipeline = nil
+            }
             var outHeight = height
             var outWidth: Int
             if let ratio = config.display.aspectRatioOverride.numericRatio, ratio > 0 {
@@ -62,7 +88,10 @@ extension MetalRenderer {
                 height: height,
                 mode: config.display.colorSpaceMode
             )
-            let useHDR = config.display.colorSpaceMode.isHDR || (config.display.colorSpaceMode == .auto && resolvedColor.isHDR)
+            let useHDR = !forceSDR && (config.display.colorSpaceMode.isHDR || (config.display.colorSpaceMode == .auto && resolvedColor.isHDR))
+            if forceSDR {
+                config.edrHeadroom = 1.0
+            }
             let targetPixelFormat: MTLPixelFormat = useHDR ? .rgba16Float : .bgra8Unorm
 
             // Upscale 2x (capped at 4K) when pixel-grid filters are active so CRT scanlines, aperture grilles,
@@ -136,7 +165,12 @@ extension MetalRenderer {
                     colorSpace: colorSpace
                 )
             }
-            return snapshotCIContext.createCGImage(ciImage, from: ciImage.extent)
+            return snapshotCIContext.createCGImage(
+                ciImage,
+                from: ciImage.extent,
+                format: .RGBA8,
+                colorSpace: colorSpace
+            )
         }
     }
 
@@ -290,7 +324,7 @@ extension MetalRenderer {
             Self.tagProcessedRecordingBuffer(destination, isHDR: isHDRBuffer, isDisplayP3: isDisplayP3Buffer)
 
             let boxedDst = UncheckedSendableBox(destination)
-            let boxedTex = UncheckedSendableBox(dstCVTex)
+            let boxedTex = UncheckedSendableBox(InFlightTextures([dstCVTex], cache: textureCache))
             commandBuffer.addCompletedHandler { buffer in
                 _ = (boxedDst.value, boxedTex.value)
                 completion(buffer.status == .completed)

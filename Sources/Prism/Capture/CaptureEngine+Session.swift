@@ -138,6 +138,9 @@ extension CaptureEngine {
 
         sessionQueue.async { [weak self] in
             var inConfiguration = true
+            // The old source keeps running until the new configuration is committed. Its late frames
+            // would undo the resets above, so stop delivery until then.
+            VideoSampleDelegate.detach(from: videoOutput)
             session.beginConfiguration()
 
             // Remove existing inputs (video session stays 100% video-only)
@@ -172,7 +175,6 @@ extension CaptureEngine {
                 videoOutput.videoSettings = [
                     kCVPixelBufferPixelFormatTypeKey as String: preferredFmt
                 ]
-                videoOutput.setSampleBufferDelegate(videoDelegate, queue: videoQueue)
 
                 if !session.outputs.contains(videoOutput) {
                     guard session.canAddOutput(videoOutput) else {
@@ -187,6 +189,7 @@ extension CaptureEngine {
 
                 session.commitConfiguration()
                 inConfiguration = false
+                videoDelegate.attachForNewSource(to: videoOutput, queue: videoQueue)
 
                 if !session.isRunning {
                     session.startRunning()
@@ -232,12 +235,15 @@ extension CaptureEngine {
                     }
                     self.isRunning = running
                     if running {
+                        // Frame counters restarted with the new source, so measure drops from here.
+                        self.bandwidthMonitor.resetWindow()
                         self.syncReplayBufferState()
                     }
                 }
             } catch {
                 if inConfiguration {
                     session.commitConfiguration()
+                    videoDelegate.attachForNewSource(to: videoOutput, queue: videoQueue)
                 }
                 let msg = error.localizedDescription
                 let deviceName = videoDevice.localizedName
@@ -248,6 +254,8 @@ extension CaptureEngine {
                     guard let self, self.sessionGeneration == activeGen else { return }
                     self.postNotice("Capture setup failed: \(msg)", source: .capture, severity: .error)
                     self.isRunning = false
+                    // No frame will arrive to answer these; don't let a later source do it.
+                    self.videoDelegate.cancelPendingScreenshots()
                 }
             }
         }

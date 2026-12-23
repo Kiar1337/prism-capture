@@ -10,6 +10,7 @@ struct LatencyHUDView: View {
     let scalingFilter: ScalingFilter
     let vsyncEnabled: Bool
     let showDebugInfo: Bool
+    var onOpenDiagnostics: (() -> Void)? = nil
     @Environment(\.prismAccent) private var prismAccent
 
     var body: some View {
@@ -20,6 +21,7 @@ struct LatencyHUDView: View {
         let isThrottled = s.targetFPS > 0 && s.fps > 0 && s.fps < (s.targetFPS * 0.85)
         let captureElevated = s.deliveryLatencyMs > 22.0
         let gpuElevated = s.renderTimeMs > 12.0
+        let screenElevated = s.screenLatencyMs > 30.0
 
         VStack(alignment: .leading, spacing: 5) {
             // Row 1: Stream rate, format, bandwidth, USB link, color mode
@@ -69,6 +71,13 @@ struct LatencyHUDView: View {
                 .help("Smoothed USB/AVFoundation capture ingest latency (frame arrival minus PTS)")
 
                 metricLabel(
+                    title: "Screen",
+                    value: s.screenLatencyMs > 0 ? String(format: "%.1f ms", s.screenLatencyMs) : "—",
+                    valueColor: screenElevated ? .orange : .white.opacity(0.92)
+                )
+                .help("Smoothed time from capture arrival until the frame reaches the display (excludes the monitor's own processing)")
+
+                metricLabel(
                     title: "Drops",
                     value: "\(s.droppedFrames)",
                     valueColor: s.droppedFrames > 0 ? .orange : .white.opacity(0.88)
@@ -104,6 +113,17 @@ struct LatencyHUDView: View {
                         tint: engine.bottleneckStatusMessage != nil ? .orange : prismAccent
                     )
                 }
+                if engine.adaptiveAudioLatencyEnabled {
+                    let targetFrames = engine.audioDiagnostics.targetClampFrames
+                    let rate = max(engine.audioSampleRate, 8_000)
+                    let targetMs = Double(targetFrames) / rate * 1000.0
+                    hudPill(
+                        icon: "waveform",
+                        label: String(format: "Audio Target %.1f ms", targetMs),
+                        tint: prismAccent
+                    )
+                    .help("Adaptive audio ring buffer target: \(targetFrames) frames at \(Int(rate)) Hz")
+                }
             }
             .font(.system(.caption2, design: .monospaced))
 
@@ -131,6 +151,11 @@ struct LatencyHUDView: View {
                             value: String(format: "%.2f ms", s.peakRenderTimeMs),
                             valueColor: s.peakRenderTimeMs > 12.0 ? .orange : .white.opacity(0.86)
                         )
+                        metricLabel(
+                            title: "Screen 3s Peak",
+                            value: s.peakScreenLatencyMs > 0 ? String(format: "%.1f ms", s.peakScreenLatencyMs) : "—",
+                            valueColor: s.peakScreenLatencyMs > 30.0 ? .orange : .white.opacity(0.86)
+                        )
                     }
 
                     HStack(spacing: 10) {
@@ -153,6 +178,12 @@ struct LatencyHUDView: View {
                         )
                         .help("Preview frames the renderer could not draw because the GPU was still busy with earlier frames or no display buffer was free. Does not affect recording.")
                         metricLabel(
+                            title: "Not Shown",
+                            value: "\(s.notShownFrames)",
+                            valueColor: s.notShownFrames > 0 ? .yellow : .white.opacity(0.82)
+                        )
+                        .help("Presented frames whose drawable reported presentedTime == 0 (never displayed)")
+                        metricLabel(
                             title: "Frames",
                             value: "\(s.totalFrames)",
                             valueColor: .white.opacity(0.75)
@@ -168,6 +199,12 @@ struct LatencyHUDView: View {
                         )
                         .help("Number of times the audio output buffer ran short of captured frames before the ring buffer re-primed.")
                         metricLabel(
+                            title: "Overflow",
+                            value: "\(audioDiag.overflows)",
+                            valueColor: audioDiag.overflows > 0 ? .orange : .white.opacity(0.82)
+                        )
+                        .help("Number of incoming audio writes that dropped oldest samples because the ring buffer was full.")
+                        metricLabel(
                             title: "Drift Drop",
                             value: "\(audioDiag.driftDrops)",
                             valueColor: .white.opacity(0.82)
@@ -179,6 +216,24 @@ struct LatencyHUDView: View {
                             valueColor: .white.opacity(0.82)
                         )
                         .help("Crossfaded 512-frame concealment rewinds applied when the capture clock drifted slightly behind the output clock.")
+                        let bufRate = max(engine.audioSampleRate, 8_000)
+                        let bufferedMs = Double(audioDiag.bufferedFrames) / bufRate * 1000.0
+                        let bufMs = Double(audioDiag.targetClampFrames) / bufRate * 1000.0
+                        metricLabel(
+                            title: "Audio Buf",
+                            value: String(format: "%.1f / %.1f ms", bufferedMs, bufMs),
+                            valueColor: engine.adaptiveAudioLatencyEnabled ? prismAccent : .white.opacity(0.82)
+                        )
+                        .help("Currently buffered audio vs. ring buffer target: \(audioDiag.bufferedFrames) buffered / \(audioDiag.targetClampFrames) target / \(audioDiag.maxClampFrames) max frames (device quantum: \(audioDiag.observedDeviceQuantum) frames)")
+                        if let onOpenDiagnostics {
+                            Button("Diagnostics…") {
+                                onOpenDiagnostics()
+                            }
+                            .buttonStyle(.plain)
+                            .foregroundStyle(prismAccent)
+                            .accessibilityLabel("Open diagnostics report")
+                            .help("Review and copy a privacy-scrubbed diagnostics report")
+                        }
                     }
                 }
                 .font(.system(.caption2, design: .monospaced))

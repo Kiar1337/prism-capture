@@ -34,6 +34,11 @@ extension CaptureEngine {
                 }
                 if let renderer = self.renderer {
                     let hdrDetected = renderer.isHDRSignalDetected
+                    let p3Detected = renderer.isDisplayP3SignalDetected
+                    let p3Changed = p3Detected != self.isDisplayP3SignalDetected
+                    if p3Changed {
+                        self.isDisplayP3SignalDetected = p3Detected
+                    }
                     if hdrDetected != self.isHDRSignalDetected {
                         self.isHDRSignalDetected = hdrDetected
                         if self.recordingConfig.colorSpaceMode == .auto && self.isReplayBufferActive {
@@ -42,10 +47,13 @@ extension CaptureEngine {
                         if hdrDetected && self.recordingConfig.colorSpaceMode == .auto {
                             self.handleHDRTransitionDuringRecording(isManualOverride: false)
                         }
-                    }
-                    let p3Detected = renderer.isDisplayP3SignalDetected
-                    if p3Detected != self.isDisplayP3SignalDetected {
-                        self.isDisplayP3SignalDetected = p3Detected
+                    } else if p3Changed, !hdrDetected,
+                              self.recordingConfig.colorSpaceMode == .auto,
+                              self.recordingConfig.includeEffectsInRecordings,
+                              self.isReplayBufferActive {
+                        // Processed replay segments are tagged when the buffer starts, which is before
+                        // the first frame reveals a Display P3 source. Raw segments use frame tags.
+                        self.syncReplayBufferState(forceRestart: true)
                     }
                 }
                 if self.isRecording, let start = self.recordingStartDate {
@@ -66,6 +74,10 @@ extension CaptureEngine {
                     let ringDiag = self.audioEngine.ringBufferDiagnostics
                     if ringDiag != self.audioDiagnostics {
                         self.audioDiagnostics = ringDiag
+                    }
+                    let rate = self.audioEngine.activeSampleRate
+                    if abs(rate - self.audioSampleRate) >= 1.0 {
+                        self.audioSampleRate = rate
                     }
                 }
                 if self.runtimeErrorRetryCount > 0,

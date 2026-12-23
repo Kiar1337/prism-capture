@@ -394,6 +394,16 @@ extension PrismTests {
         #expect(engine.selectedAudioDeviceID == cardAudio.id)
         #expect(engine.userSelectedNoAudio == false)
 
+        // 1c. Picking the format that is already running notes the choice but doesn't restart capture.
+        engine.isRunning = true
+        engine.isFormatManuallyOverridden = false
+        engine.isVideoFrozen = true
+        engine.selectFormat(id: cardFormatAlt.id)
+        #expect(engine.isFormatManuallyOverridden == true)
+        #expect(engine.isVideoFrozen, "Restarting capture would have unfrozen the picture")
+        engine.isVideoFrozen = false
+        engine.isRunning = false
+
         clockOffset = .seconds(12)
         engine.applyDiscoveredDevices(video: [], audio: [], presentVideoIDs: [], presentAudioIDs: [], autoSelectIfNeeded: false)
         clockOffset = .seconds(17)

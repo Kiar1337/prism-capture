@@ -38,5 +38,5 @@ Run [verify_build.sh](./scripts/verify_build.sh) (with `BypassSandbox: true`) to
 
 1. Update `CFBundleShortVersionString` and increment `CFBundleVersion` in `Info.plist`.
 2. Update the version string in `Resources/Help/index.html` (and `USER_GUIDE.md` if user-facing controls changed).
-3. Run `./.agents/skills/prism-workflow/scripts/verify_build.sh --build` and confirm `100+` tests pass and `codesign --verify --deep --strict "build/Prism Capture.app"` succeeds.
+3. Run `./.agents/skills/prism-workflow/scripts/verify_build.sh --build` and confirm `130+` tests pass and `codesign --verify --deep --strict "build/Prism Capture.app"` succeeds.
 4. Only commit, tag, push, or run `/opt/homebrew/bin/gh release create` when explicitly instructed by the user.

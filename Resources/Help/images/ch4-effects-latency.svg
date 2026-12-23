@@ -91,9 +91,9 @@
   <rect x="596" y="210" width="70" height="30" rx="6" fill="#1b263b" stroke="#38bdf8"/>
   <text x="631" y="229" text-anchor="middle" font-size="10" font-weight="600" fill="#bae6fd">Display</text>
 
-  <!-- Row 3: HDR Watch-out Strip -->
-  <rect x="20" y="264" width="660" height="40" rx="8" fill="#291c12" stroke="#fb923c" stroke-opacity="0.7"/>
-  <rect x="34" y="274" width="84" height="20" rx="10" fill="#3b2310" stroke="#fb923c"/>
-  <text x="76" y="287.5" text-anchor="middle" font-size="9.5" font-weight="700" fill="#fb923c">HDR Watch-Out</text>
-  <text x="132" y="288" font-size="10" fill="#fed7aa">Custom <tspan class="mono" fill="#fde68a">.metal</tspan> shaders auto-bypass in HDR10/HLG. Switch to Rec. 709 or Display P3 to run them.</text>
+  <!-- Row 3: HDR Support Strip -->
+  <rect x="20" y="264" width="660" height="40" rx="8" fill="#0f2419" stroke="#34d399" stroke-opacity="0.7"/>
+  <rect x="34" y="274" width="84" height="20" rx="10" fill="#133322" stroke="#34d399"/>
+  <text x="76" y="287.5" text-anchor="middle" font-size="9.5" font-weight="700" fill="#34d399">HDR Ready</text>
+  <text x="132" y="288" font-size="10" fill="#d1fae5">Built-in effects, <tspan class="mono" fill="#a7f3d0">.cube</tspan> LUTs, and custom <tspan class="mono" fill="#a7f3d0">.metal</tspan> shaders run in HDR10/HLG with unclipped highlights.</text>
 </svg>

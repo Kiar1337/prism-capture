@@ -139,14 +139,15 @@ extension MetalRenderer {
     /// A consistent copy of everything a frame needs, taken under `configState` once per frame.
     struct FrameConfig {
         let layer: CAMetalLayer?
-        let display: DisplaySettings
-        let edrHeadroom: Float
-        let lutTexture: MTLTexture?
+        var display: DisplaySettings
+        var edrHeadroom: Float
+        var lutTexture: MTLTexture?
         let lutSize: Float
         let lutDomainMin: SIMD3<Float>
         let lutDomainInvRange: SIMD3<Float>
-        let customPipeline: MTLRenderPipelineState?
-        let customOffscreenPipeline: MTLRenderPipelineState?
+        var customPipeline: MTLRenderPipelineState?
+        var customOffscreenPipeline: MTLRenderPipelineState?
+        var customHDRPipeline: MTLRenderPipelineState?
         let ghostingGen: UInt64
         let colorResetGen: UInt64
         let prevDetectedHDR: Bool
@@ -166,6 +167,7 @@ extension MetalRenderer {
             lutDomainInvRange: state.customLUTDomainInvRange,
             customPipeline: state.customEffectPipeline?.value,
             customOffscreenPipeline: state.customEffectOffscreenPipeline?.value,
+            customHDRPipeline: state.customEffectHDRPipeline?.value,
             ghostingGen: state.ghostingResetGeneration,
             colorResetGen: state.colorResetGeneration,
             prevDetectedHDR: state.detectedHDRSignal,
@@ -183,7 +185,10 @@ extension MetalRenderer {
     @discardableResult
     public func render(
         pixelBuffer: CVPixelBuffer,
-        onGPUCompleted: (@Sendable (Double) -> Void)? = nil
+        arrivalMediaTime: Double? = nil,
+        preacquiredDrawable: CAMetalDrawable? = nil,
+        onGPUCompleted: (@Sendable (Double) -> Void)? = nil,
+        onPresented: (@Sendable (_ presentedTime: Double, _ arrivalTime: Double) -> Void)? = nil
     ) -> Double? {
         // Non-blocking in-flight cap: if 2 GPU frames are still executing, drop this frame
         // immediately rather than piling up command buffers and building GPU latency.
@@ -200,9 +205,11 @@ extension MetalRenderer {
 
         let startTime = CFAbsoluteTimeGetCurrent()
         let startMediaTime = CACurrentMediaTime()
+        let frameArrival = arrivalMediaTime ?? startMediaTime
         let config = captureFrameConfig()
 
-        guard let layer = config.layer else {
+        let layer = config.layer
+        if preacquiredDrawable == nil && layer == nil {
             return nil
         }
 
@@ -210,8 +217,9 @@ extension MetalRenderer {
         // VSync (~80 ppm = 1 extra frame every ~3 minutes), a FIFO swapchain fills all 3 drawables
         // and blocks nextDrawable() for ~14-17 ms on every frame. Skipping that 1 excess drift frame
         // drains the swapchain immediately while preserving smooth 60 FPS output.
-        let isVSyncActive = layer.displaySyncEnabled
-        if isVSyncActive {
+        // CAMetalDisplayLink already paces commits to <=1 per VSync and supplies its own drawable.
+        let trackVSyncBuildup = (preacquiredDrawable == nil) && (layer?.displaySyncEnabled ?? false)
+        if trackVSyncBuildup {
             let shouldSkipForVSyncBuildup = presentStateLock.withLock { st -> Bool in
                 if st.pending >= 3 && (startMediaTime - st.lastCommit) > 0.25 {
                     st.pending = 0
@@ -227,7 +235,17 @@ extension MetalRenderer {
             }
         }
 
-        let drawableSize = layer.drawableSize
+        let targetPixelFormat: MTLPixelFormat
+        let drawableSize: CGSize
+        if let preacquired = preacquiredDrawable {
+            targetPixelFormat = preacquired.texture.pixelFormat
+            drawableSize = CGSize(width: preacquired.texture.width, height: preacquired.texture.height)
+        } else if let layer {
+            targetPixelFormat = layer.pixelFormat
+            drawableSize = layer.drawableSize
+        } else {
+            return nil
+        }
         guard drawableSize.width > 0, drawableSize.height > 0 else {
             return nil
         }
@@ -294,11 +312,15 @@ extension MetalRenderer {
             guard let commandBuffer = encodeFrame(
                 source: FrameSource(pixelBuffer),
                 target: FrameTarget(
-                    pixelFormat: layer.pixelFormat,
+                    pixelFormat: targetPixelFormat,
                     width: Int(drawableSize.width),
                     height: Int(drawableSize.height),
                     acquire: {
-                        guard let drawable = layer.nextDrawable() else { return nil }
+                        if let preacquired = preacquiredDrawable {
+                            acquiredDrawable = preacquired
+                            return preacquired.texture
+                        }
+                        guard let layer, let drawable = layer.nextDrawable() else { return nil }
                         acquiredDrawable = drawable
                         return drawable.texture
                     }
@@ -330,16 +352,21 @@ extension MetalRenderer {
             }
             semaphoreTransferred = true
 
-            if isVSyncActive {
-                let presentLock = presentStateLock
-                presentLock.withLock { st in
+            if trackVSyncBuildup {
+                presentStateLock.withLock { st in
                     st.pending += 1
                     st.lastCommit = startMediaTime
                 }
-                drawable.addPresentedHandler { _ in
-                    presentLock.withLock { st in
-                        st.pending = max(0, st.pending - 1)
+            }
+            if trackVSyncBuildup || onPresented != nil {
+                let presentLock = presentStateLock
+                drawable.addPresentedHandler { presentedDrawable in
+                    if trackVSyncBuildup {
+                        presentLock.withLock { st in
+                            st.pending = max(0, st.pending - 1)
+                        }
                     }
+                    onPresented?(presentedDrawable.presentedTime, frameArrival)
                 }
             }
 
@@ -350,7 +377,18 @@ extension MetalRenderer {
             // to AVCaptureVideoDataOutput's IOSurface pool (active frame stays pinned until GPU completes).
             CVMetalTextureCacheFlush(pathState.textureCache, 0)
 
-            return CFAbsoluteTimeGetCurrent() - startTime
+            let encodeElapsed = CFAbsoluteTimeGetCurrent() - startTime
+            let shouldLogFirst = hasLoggedFirstPreviewFrame.withLock { logged -> Bool in
+                guard !logged else { return false }
+                logged = true
+                return true
+            }
+            if shouldLogFirst {
+                PrismLog.render.info(
+                    "First preview frame encoded in \(encodeElapsed * 1000.0, format: .fixed(precision: 2)) ms"
+                )
+            }
+            return encodeElapsed
         }
     }
 }

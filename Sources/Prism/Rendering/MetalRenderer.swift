@@ -4,6 +4,7 @@ import Foundation
 import Metal
 import MetalFX
 import os
+import PrismShaderTypes
 import QuartzCore
 
 /// Zero-copy Metal capture renderer supporting 10-bit HDR/EDR, multi-pass GPU effects,
@@ -23,47 +24,6 @@ public final class MetalRenderer: Sendable {
     public enum OffscreenOutputKind: Sendable {
         case recording
         case replay
-    }
-    struct RenderUniforms {
-        var scale: SIMD2<Float>
-        var uvOrigin: SIMD2<Float>
-        var uvSize: SIMD2<Float>
-        var chromaOffset: SIMD2<Float>
-        var videoWidth: UInt32
-        var videoHeight: UInt32
-        var targetWidth: UInt32
-        var targetHeight: UInt32
-        var ycbcrRangeMode: UInt32
-        var ycbcrMatrixMode: UInt32
-        var effectFlags: UInt32
-        var transformFlags: UInt32
-        var colorPrimariesMode: UInt32
-        var transferMode: UInt32
-        var outputMode: UInt32
-        var edrHeadroom: Float
-        var scanlineIntensity: Float
-        var scanlineWeight: Float
-        var phosphorIntensity: Float
-        var phosphorGlow: Float
-        var lcdGridIntensity: Float
-        var monochromeIntensity: Float
-        var monochromeTint: Float
-        var vividIntensity: Float
-        var vividContrast: Float
-        var cubeIntensity: Float
-        var lutSize: Float
-        var timeSeconds: Float
-        var pictureBrightness: Float
-        var pictureContrast: Float
-        var pictureGamma: Float
-        var pictureSaturation: Float
-        var lutDomainMinR: Float
-        var lutDomainMinG: Float
-        var lutDomainMinB: Float
-        var lutDomainInvRangeR: Float
-        var lutDomainInvRangeG: Float
-        var lutDomainInvRangeB: Float
-        var sharpness: Float
     }
 
     enum UnpackSourceKind: Hashable {
@@ -129,17 +89,68 @@ public final class MetalRenderer: Sendable {
         let sdrGhostBlendPipeline: MTLRenderPipelineState
         let offscreenGhostBlendPipeline: MTLRenderPipelineState
         let hdrGhostBlendPipeline: MTLRenderPipelineState
+        let pqEncodePipeline: MTLRenderPipelineState
         let dummyLUTTexture: MTLTexture
         let dummyHalationTexture: MTLTexture
         let snapshotCIContext: CIContext
     }
 
-    struct PipelineCacheState {
-        var unpack: [UnpackPipelineKey: MTLRenderPipelineState] = [:]
-        var display: [DisplayPipelineKey: MTLRenderPipelineState] = [:]
-        var halation: [HalationPipelineKey: MTLRenderPipelineState] = [:]
-        var loggedFailures: Set<String> = []
+    /// Deduplicates concurrent work per key so unrelated keys compile in parallel while
+    /// duplicate misses for the same key share a single compile and wait for its result.
+    final class KeyedSingleFlight<Key: Hashable & Sendable, Value: Sendable>: Sendable {
+        private struct State {
+            var cache: [Key: Value] = [:]
+            var inFlight: [Key: UncheckedSendableBox<DispatchGroup>] = [:]
+        }
+
+        private let state = MutexBox(State())
+
+        func getOrBuild(for key: Key, build: () -> Value?) -> Value? {
+            while true {
+                let decision: (cached: Value?, waitGroup: UncheckedSendableBox<DispatchGroup>?, ownerGroup: UncheckedSendableBox<DispatchGroup>?) =
+                    state.withLock { st in
+                        if let cached = st.cache[key] {
+                            return (cached, nil, nil)
+                        }
+                        if let existing = st.inFlight[key] {
+                            return (nil, existing, nil)
+                        }
+                        let group = UncheckedSendableBox(DispatchGroup())
+                        group.value.enter()
+                        st.inFlight[key] = group
+                        return (nil, nil, group)
+                    }
+
+                if let cached = decision.cached {
+                    return cached
+                }
+                if let waitGroup = decision.waitGroup {
+                    waitGroup.value.wait()
+                    // Re-check cache after owner finishes (if owner returned nil, we may retry).
+                    if let cached = state.withLock({ $0.cache[key] }) {
+                        return cached
+                    }
+                    return nil
+                }
+                if let ownerGroup = decision.ownerGroup {
+                    let built = build()
+                    state.withLock { st in
+                        if let built {
+                            st.cache[key] = built
+                        }
+                        st.inFlight.removeValue(forKey: key)
+                    }
+                    ownerGroup.value.leave()
+                    return built
+                }
+            }
+        }
     }
+
+    private let unpackPipelines = KeyedSingleFlight<UnpackPipelineKey, UncheckedSendableBox<MTLRenderPipelineState>>()
+    private let displayPipelines = KeyedSingleFlight<DisplayPipelineKey, UncheckedSendableBox<MTLRenderPipelineState>>()
+    private let halationPipelines = KeyedSingleFlight<HalationPipelineKey, UncheckedSendableBox<MTLRenderPipelineState>>()
+    private let loggedPipelineFailures = MutexBox(Set<String>())
 
     struct ColorDetectionCache {
         var renderedColorResetGeneration: UInt64 = 0
@@ -168,6 +179,7 @@ public final class MetalRenderer: Sendable {
         var customLUTDomainInvRange = SIMD3<Float>(1, 1, 1)
         var customEffectPipeline: UncheckedSendableBox<MTLRenderPipelineState>?
         var customEffectOffscreenPipeline: UncheckedSendableBox<MTLRenderPipelineState>?
+        var customEffectHDRPipeline: UncheckedSendableBox<MTLRenderPipelineState>?
         var ghostingResetGeneration: UInt64 = 0
         var colorResetGeneration: UInt64 = 0
     }
@@ -176,6 +188,7 @@ public final class MetalRenderer: Sendable {
         let width: Int
         let height: Int
         let pixelFormat: MTLPixelFormat
+        var deferredPQ: Bool = false
     }
 
     struct SpatialScalerKey: Equatable {
@@ -243,16 +256,14 @@ public final class MetalRenderer: Sendable {
     var sdrGhostBlendPipeline: MTLRenderPipelineState { metal.value.sdrGhostBlendPipeline }
     var offscreenGhostBlendPipeline: MTLRenderPipelineState { metal.value.offscreenGhostBlendPipeline }
     var hdrGhostBlendPipeline: MTLRenderPipelineState { metal.value.hdrGhostBlendPipeline }
+    var pqEncodePipeline: MTLRenderPipelineState { metal.value.pqEncodePipeline }
     var dummyLUTTexture: MTLTexture { metal.value.dummyLUTTexture }
     var dummyHalationTexture: MTLTexture { metal.value.dummyHalationTexture }
     var snapshotCIContext: CIContext { metal.value.snapshotCIContext }
 
     /// Whether this GPU supports Apple MetalFX spatial upscaling (`MTLFXSpatialScaler`).
     public let isMetalFXSupported: Bool
-    private let pipelineCache = MutexBox(PipelineCacheState())
-    /// Serializes cold-start pipeline compilation on cache misses so background pre-warm and live
-    /// rendering never compile the same specialization key concurrently. Cache hits stay fast.
-    private let pipelineCompileLock = UncheckedSendableBox(NSLock())
+    let archiveStore: PipelineArchiveStore?
     /// One context per output: live preview, processed snapshots, processed recordings, and Instant Replay.
     let previewPath: RenderPath
     let snapshotPath: RenderPath
@@ -262,10 +273,14 @@ public final class MetalRenderer: Sendable {
     let presentStateLock = OSAllocatedUnfairLock(
         initialState: (pending: 0, lastCommit: 0.0, vsyncSkips: 0, renderSkips: 0, pathLabel: "—", metalFXActive: false)
     )
+    let hasLoggedFirstPreviewFrame = OSAllocatedUnfairLock(initialState: false)
     let renderStartTime = CFAbsoluteTimeGetCurrent()
     let configState = OSAllocatedUnfairLock(initialState: ConfigState())
 
-    public init?() {
+    public init?(
+        archiveStore customArchiveStore: PipelineArchiveStore? = nil,
+        useDefaultArchive: Bool = !PipelineArchiveStore.isRunningUnderTests
+    ) {
         guard let device = MTLCreateSystemDefaultDevice(),
               let commandQueue = device.makeCommandQueue(),
               let offscreenCommandQueue = device.makeCommandQueue() else {
@@ -274,6 +289,7 @@ public final class MetalRenderer: Sendable {
         commandQueue.label = "com.prism.metal.preview"
         offscreenCommandQueue.label = "com.prism.metal.offscreen"
         self.isMetalFXSupported = MTLFXSpatialScalerDescriptor.supportsDevice(device)
+        self.archiveStore = customArchiveStore ?? (useDefaultArchive ? PipelineArchiveStore(device: device) : nil)
         let snapshotCIContext = CIContext(mtlDevice: device, options: [.cacheIntermediates: false])
 
         func makeTextureCache() -> CVMetalTextureCache? {
@@ -298,6 +314,7 @@ public final class MetalRenderer: Sendable {
         let sdrGhostBlendPipeline: MTLRenderPipelineState
         let offscreenGhostBlendPipeline: MTLRenderPipelineState
         let hdrGhostBlendPipeline: MTLRenderPipelineState
+        let pqEncodePipeline: MTLRenderPipelineState
         do {
             sdrGhostBlendPipeline = try Self.makePipeline(
                 device: device, library: library, vertexFunction: vFunc,
@@ -311,13 +328,17 @@ public final class MetalRenderer: Sendable {
                 device: device, library: library, vertexFunction: vFunc,
                 fragmentName: "fragmentGhostBlend", pixelFormat: .rgba16Float, secondaryPixelFormat: .rgba16Float
             )
+            pqEncodePipeline = try Self.makePipeline(
+                device: device, library: library, vertexFunction: vFunc,
+                fragmentName: "fragmentEncodePQ", pixelFormat: .rgba16Float
+            )
         } catch {
             return nil
         }
 
         let dummyDesc = MTLTextureDescriptor()
         dummyDesc.textureType = .type3D
-        dummyDesc.pixelFormat = .rgba8Unorm
+        dummyDesc.pixelFormat = .rgba16Float
         dummyDesc.width = 1
         dummyDesc.height = 1
         dummyDesc.depth = 1
@@ -325,8 +346,8 @@ public final class MetalRenderer: Sendable {
         guard let dummy = device.makeTexture(descriptor: dummyDesc) else {
             return nil
         }
-        var whitePixel: [UInt8] = [255, 255, 255, 255]
-        dummy.replace(region: MTLRegionMake3D(0, 0, 0, 1, 1, 1), mipmapLevel: 0, slice: 0, withBytes: &whitePixel, bytesPerRow: 4, bytesPerImage: 4)
+        var whitePixel: [Float16] = [1, 1, 1, 1]
+        dummy.replace(region: MTLRegionMake3D(0, 0, 0, 1, 1, 1), mipmapLevel: 0, slice: 0, withBytes: &whitePixel, bytesPerRow: 8, bytesPerImage: 8)
 
         let dummyHaloDesc = MTLTextureDescriptor.texture2DDescriptor(
             pixelFormat: .rgba16Float, width: 1, height: 1, mipmapped: false
@@ -347,6 +368,7 @@ public final class MetalRenderer: Sendable {
             sdrGhostBlendPipeline: sdrGhostBlendPipeline,
             offscreenGhostBlendPipeline: offscreenGhostBlendPipeline,
             hdrGhostBlendPipeline: hdrGhostBlendPipeline,
+            pqEncodePipeline: pqEncodePipeline,
             dummyLUTTexture: dummy,
             dummyHalationTexture: dummyHalo,
             snapshotCIContext: snapshotCIContext
@@ -437,17 +459,36 @@ public final class MetalRenderer: Sendable {
         if let lib = try? device.makeDefaultLibrary(bundle: Bundle.module) {
             return lib
         }
-        // 2. Fallback: compile Shaders.metal from bundle resources at runtime.
+        // 2. Fallback: compile Shaders.metal from bundle resources at runtime, inlining PrismShaderTypes.h
+        //    so `swift test` and `swift run` resolve the shared header without needing `-I` flags.
         if let url = Bundle.module.url(forResource: "Shaders", withExtension: "metal"),
-           let source = try? String(contentsOf: url, encoding: .utf8),
-           let lib = try? device.makeLibrary(source: source, options: nil) {
-            return lib
+           var source = try? String(contentsOf: url, encoding: .utf8) {
+            var headerCandidates: [URL?] = [
+                Bundle.main.url(forResource: "PrismShaderTypes", withExtension: "h"),
+                Bundle.module.url(forResource: "PrismShaderTypes", withExtension: "h")
+            ]
+            #if DEBUG
+            headerCandidates.append(
+                URL(fileURLWithPath: #filePath)
+                    .deletingLastPathComponent()
+                    .deletingLastPathComponent()
+                    .deletingLastPathComponent()
+                    .appendingPathComponent("PrismShaderTypes/include/PrismShaderTypes.h")
+            )
+            #endif
+            if let headerURL = headerCandidates.compactMap({ $0 }).first(where: { FileManager.default.fileExists(atPath: $0.path) }),
+               let headerText = try? String(contentsOf: headerURL, encoding: .utf8) {
+                source = source.replacingOccurrences(of: "#include \"PrismShaderTypes.h\"", with: headerText)
+            }
+            if let lib = try? device.makeLibrary(source: source, options: nil) {
+                return lib
+            }
         }
         return device.makeDefaultLibrary()
     }
 
     private func logPipelineFailureOnce(key: String, stage: String, name: String, error: Error) {
-        let isFirst = pipelineCache.withLock { $0.loggedFailures.insert(key).inserted }
+        let isFirst = loggedPipelineFailures.withLock { $0.insert(key).inserted }
         guard isFirst else { return }
         PrismLog.render.error(
             "\(stage, privacy: .public) failed (\(name, privacy: .public)): \(error.localizedDescription, privacy: .private)"
@@ -455,182 +496,309 @@ public final class MetalRenderer: Sendable {
     }
 
     func unpackPipeline(for key: UnpackPipelineKey) -> MTLRenderPipelineState? {
-        if let cached = pipelineCache.withLock({ $0.unpack[key] }) {
-            return cached
-        }
-        pipelineCompileLock.value.lock()
-        defer { pipelineCompileLock.value.unlock() }
-        if let cached = pipelineCache.withLock({ $0.unpack[key] }) {
-            return cached
-        }
+        unpackPipelines.getOrBuild(for: key) {
+            let constants = MTLFunctionConstantValues()
+            var deinterlace = key.deinterlaceMode
+            var composite = key.compositeMode
+            var filter = key.filterMode
+            var falseBool = false
+            constants.setConstantValue(&deinterlace, type: .uint, index: Int(PRISM_FC_DEINTERLACE_MODE))
+            constants.setConstantValue(&composite, type: .uint, index: Int(PRISM_FC_COMPOSITE_MODE))
+            constants.setConstantValue(&filter, type: .uint, index: Int(PRISM_FC_FILTER_MODE))
+            constants.setConstantValue(&falseBool, type: .bool, index: Int(PRISM_FC_HAS_COLOR_CONV))
+            constants.setConstantValue(&falseBool, type: .bool, index: Int(PRISM_FC_HAS_EFFECTS))
+            constants.setConstantValue(&falseBool, type: .bool, index: Int(PRISM_FC_CRT_SCANLINES))
+            constants.setConstantValue(&falseBool, type: .bool, index: Int(PRISM_FC_CRT_PHOSPHOR))
+            constants.setConstantValue(&falseBool, type: .bool, index: Int(PRISM_FC_HAS_TRANSFORM))
+            constants.setConstantValue(&falseBool, type: .bool, index: Int(PRISM_FC_HAS_SHARPNESS))
 
-        let constants = MTLFunctionConstantValues()
-        var deinterlace = key.deinterlaceMode
-        var composite = key.compositeMode
-        var filter = key.filterMode
-        var falseBool = false
-        constants.setConstantValue(&deinterlace, type: .uint, index: 0)
-        constants.setConstantValue(&composite, type: .uint, index: 1)
-        constants.setConstantValue(&filter, type: .uint, index: 2)
-        constants.setConstantValue(&falseBool, type: .bool, index: 3)
-        constants.setConstantValue(&falseBool, type: .bool, index: 4)
-        constants.setConstantValue(&falseBool, type: .bool, index: 5)
-        constants.setConstantValue(&falseBool, type: .bool, index: 6)
-        constants.setConstantValue(&falseBool, type: .bool, index: 7)
-        constants.setConstantValue(&falseBool, type: .bool, index: 8)
-
-        let fragFn: MTLFunction
-        do {
-            fragFn = try shaderLibrary.makeFunction(name: key.sourceKind.fragmentName, constantValues: constants)
-        } catch {
-            logPipelineFailureOnce(
-                key: "unpack-fn:\(key)",
-                stage: "Unpack shader function build",
-                name: key.sourceKind.fragmentName,
-                error: error
-            )
-            return nil
-        }
-        let desc = MTLRenderPipelineDescriptor()
-        desc.vertexFunction = vertexFunction
-        desc.fragmentFunction = fragFn
-        desc.colorAttachments[0].pixelFormat = key.pixelFormat
-        let built: MTLRenderPipelineState
-        do {
-            built = try device.makeRenderPipelineState(descriptor: desc)
-        } catch {
-            logPipelineFailureOnce(
-                key: "unpack-pso:\(key)",
-                stage: "Unpack pipeline compile",
-                name: key.sourceKind.fragmentName,
-                error: error
-            )
-            return nil
-        }
-
-        pipelineCache.withLock { $0.unpack[key] = built }
-        return built
+            let fragFn: MTLFunction
+            do {
+                fragFn = try shaderLibrary.makeFunction(name: key.sourceKind.fragmentName, constantValues: constants)
+            } catch {
+                logPipelineFailureOnce(
+                    key: "unpack-fn:\(key)",
+                    stage: "Unpack shader function build",
+                    name: key.sourceKind.fragmentName,
+                    error: error
+                )
+                return nil
+            }
+            let desc = MTLRenderPipelineDescriptor()
+            desc.vertexFunction = vertexFunction
+            desc.fragmentFunction = fragFn
+            desc.colorAttachments[0].pixelFormat = key.pixelFormat
+            do {
+                let built = try compilePipeline(descriptor: desc)
+                return UncheckedSendableBox(built)
+            } catch {
+                logPipelineFailureOnce(
+                    key: "unpack-pso:\(key)",
+                    stage: "Unpack pipeline compile",
+                    name: key.sourceKind.fragmentName,
+                    error: error
+                )
+                return nil
+            }
+        }?.value
     }
 
     func displayPipeline(for key: DisplayPipelineKey) -> MTLRenderPipelineState? {
-        if let cached = pipelineCache.withLock({ $0.display[key] }) {
-            return cached
-        }
-        pipelineCompileLock.value.lock()
-        defer { pipelineCompileLock.value.unlock() }
-        if let cached = pipelineCache.withLock({ $0.display[key] }) {
-            return cached
-        }
+        displayPipelines.getOrBuild(for: key) {
+            let constants = MTLFunctionConstantValues()
+            var zeroUint: UInt32 = 0
+            var filter = key.filterMode
+            var hasColorConv = key.hasColorConv
+            var hasEffects = key.hasEffects
+            var crtScanlines = key.crtScanlines
+            var crtPhosphor = key.crtPhosphor
+            var hasTransform = key.hasTransform
+            var hasSharpness = key.hasSharpness
+            constants.setConstantValue(&zeroUint, type: .uint, index: Int(PRISM_FC_DEINTERLACE_MODE))
+            constants.setConstantValue(&zeroUint, type: .uint, index: Int(PRISM_FC_COMPOSITE_MODE))
+            constants.setConstantValue(&filter, type: .uint, index: Int(PRISM_FC_FILTER_MODE))
+            constants.setConstantValue(&hasColorConv, type: .bool, index: Int(PRISM_FC_HAS_COLOR_CONV))
+            constants.setConstantValue(&hasEffects, type: .bool, index: Int(PRISM_FC_HAS_EFFECTS))
+            constants.setConstantValue(&crtScanlines, type: .bool, index: Int(PRISM_FC_CRT_SCANLINES))
+            constants.setConstantValue(&crtPhosphor, type: .bool, index: Int(PRISM_FC_CRT_PHOSPHOR))
+            constants.setConstantValue(&hasTransform, type: .bool, index: Int(PRISM_FC_HAS_TRANSFORM))
+            constants.setConstantValue(&hasSharpness, type: .bool, index: Int(PRISM_FC_HAS_SHARPNESS))
 
-        let constants = MTLFunctionConstantValues()
-        var zeroUint: UInt32 = 0
-        var filter = key.filterMode
-        var hasColorConv = key.hasColorConv
-        var hasEffects = key.hasEffects
-        var crtScanlines = key.crtScanlines
-        var crtPhosphor = key.crtPhosphor
-        var hasTransform = key.hasTransform
-        var hasSharpness = key.hasSharpness
-        constants.setConstantValue(&zeroUint, type: .uint, index: 0)
-        constants.setConstantValue(&zeroUint, type: .uint, index: 1)
-        constants.setConstantValue(&filter, type: .uint, index: 2)
-        constants.setConstantValue(&hasColorConv, type: .bool, index: 3)
-        constants.setConstantValue(&hasEffects, type: .bool, index: 4)
-        constants.setConstantValue(&crtScanlines, type: .bool, index: 5)
-        constants.setConstantValue(&crtPhosphor, type: .bool, index: 6)
-        constants.setConstantValue(&hasTransform, type: .bool, index: 7)
-        constants.setConstantValue(&hasSharpness, type: .bool, index: 8)
-
-        let fragmentName = key.directYUV ? "fragmentDisplayNV12" : "fragmentDisplayRGB"
-        let fragFn: MTLFunction
-        do {
-            fragFn = try shaderLibrary.makeFunction(name: fragmentName, constantValues: constants)
-        } catch {
-            logPipelineFailureOnce(
-                key: "display-fn:\(key)",
-                stage: "Display shader function build",
-                name: fragmentName,
-                error: error
-            )
-            return nil
-        }
-        let desc = MTLRenderPipelineDescriptor()
-        desc.vertexFunction = vertexFunction
-        desc.fragmentFunction = fragFn
-        desc.colorAttachments[0].pixelFormat = key.pixelFormat
-        let built: MTLRenderPipelineState
-        do {
-            built = try device.makeRenderPipelineState(descriptor: desc)
-        } catch {
-            logPipelineFailureOnce(
-                key: "display-pso:\(key)",
-                stage: "Display pipeline compile",
-                name: fragmentName,
-                error: error
-            )
-            return nil
-        }
-
-        pipelineCache.withLock { $0.display[key] = built }
-        return built
+            let fragmentName = key.directYUV ? "fragmentDisplayNV12" : "fragmentDisplayRGB"
+            let fragFn: MTLFunction
+            do {
+                fragFn = try shaderLibrary.makeFunction(name: fragmentName, constantValues: constants)
+            } catch {
+                logPipelineFailureOnce(
+                    key: "display-fn:\(key)",
+                    stage: "Display shader function build",
+                    name: fragmentName,
+                    error: error
+                )
+                return nil
+            }
+            let desc = MTLRenderPipelineDescriptor()
+            desc.vertexFunction = vertexFunction
+            desc.fragmentFunction = fragFn
+            desc.colorAttachments[0].pixelFormat = key.pixelFormat
+            do {
+                let built = try compilePipeline(descriptor: desc)
+                return UncheckedSendableBox(built)
+            } catch {
+                logPipelineFailureOnce(
+                    key: "display-pso:\(key)",
+                    stage: "Display pipeline compile",
+                    name: fragmentName,
+                    error: error
+                )
+                return nil
+            }
+        }?.value
     }
 
     func halationPipeline(for key: HalationPipelineKey) -> MTLRenderPipelineState? {
-        if let cached = pipelineCache.withLock({ $0.halation[key] }) {
-            return cached
-        }
-        pipelineCompileLock.value.lock()
-        defer { pipelineCompileLock.value.unlock() }
-        if let cached = pipelineCache.withLock({ $0.halation[key] }) {
-            return cached
-        }
+        halationPipelines.getOrBuild(for: key) {
+            let constants = MTLFunctionConstantValues()
+            var zeroUint: UInt32 = 0
+            var hasColorConv = key.hasColorConv
+            var hasEffects = key.hasEffects
+            var falseBool = false
+            constants.setConstantValue(&zeroUint, type: .uint, index: Int(PRISM_FC_DEINTERLACE_MODE))
+            constants.setConstantValue(&zeroUint, type: .uint, index: Int(PRISM_FC_COMPOSITE_MODE))
+            constants.setConstantValue(&zeroUint, type: .uint, index: Int(PRISM_FC_FILTER_MODE))
+            constants.setConstantValue(&hasColorConv, type: .bool, index: Int(PRISM_FC_HAS_COLOR_CONV))
+            constants.setConstantValue(&hasEffects, type: .bool, index: Int(PRISM_FC_HAS_EFFECTS))
+            constants.setConstantValue(&falseBool, type: .bool, index: Int(PRISM_FC_CRT_SCANLINES))
+            constants.setConstantValue(&falseBool, type: .bool, index: Int(PRISM_FC_CRT_PHOSPHOR))
+            constants.setConstantValue(&falseBool, type: .bool, index: Int(PRISM_FC_HAS_TRANSFORM))
+            constants.setConstantValue(&falseBool, type: .bool, index: Int(PRISM_FC_HAS_SHARPNESS))
 
-        let constants = MTLFunctionConstantValues()
-        var zeroUint: UInt32 = 0
-        var hasColorConv = key.hasColorConv
-        var hasEffects = key.hasEffects
-        var falseBool = false
-        constants.setConstantValue(&zeroUint, type: .uint, index: 0)
-        constants.setConstantValue(&zeroUint, type: .uint, index: 1)
-        constants.setConstantValue(&zeroUint, type: .uint, index: 2)
-        constants.setConstantValue(&hasColorConv, type: .bool, index: 3)
-        constants.setConstantValue(&hasEffects, type: .bool, index: 4)
-        constants.setConstantValue(&falseBool, type: .bool, index: 5)
-        constants.setConstantValue(&falseBool, type: .bool, index: 6)
-        constants.setConstantValue(&falseBool, type: .bool, index: 7)
-        constants.setConstantValue(&falseBool, type: .bool, index: 8)
+            let fragFn: MTLFunction
+            do {
+                fragFn = try shaderLibrary.makeFunction(name: "fragmentCRTHalation", constantValues: constants)
+            } catch {
+                logPipelineFailureOnce(
+                    key: "halation-fn:\(key)",
+                    stage: "Halation shader function build",
+                    name: "fragmentCRTHalation",
+                    error: error
+                )
+                return nil
+            }
+            let desc = MTLRenderPipelineDescriptor()
+            desc.vertexFunction = vertexFunction
+            desc.fragmentFunction = fragFn
+            desc.colorAttachments[0].pixelFormat = key.pixelFormat
+            do {
+                let built = try compilePipeline(descriptor: desc)
+                return UncheckedSendableBox(built)
+            } catch {
+                logPipelineFailureOnce(
+                    key: "halation-pso:\(key)",
+                    stage: "Halation pipeline compile",
+                    name: "fragmentCRTHalation",
+                    error: error
+                )
+                return nil
+            }
+        }?.value
+    }
 
-        let fragFn: MTLFunction
-        do {
-            fragFn = try shaderLibrary.makeFunction(name: "fragmentCRTHalation", constantValues: constants)
-        } catch {
-            logPipelineFailureOnce(
-                key: "halation-fn:\(key)",
-                stage: "Halation shader function build",
-                name: "fragmentCRTHalation",
-                error: error
+    func compilePipeline(descriptor: MTLRenderPipelineDescriptor) throws -> MTLRenderPipelineState {
+        if let archiveStore {
+            return try archiveStore.makeRenderPipelineState(device: device, descriptor: descriptor)
+        }
+        return try device.makeRenderPipelineState(descriptor: descriptor)
+    }
+
+    public func flushPipelineArchive(timeout: TimeInterval = 2.0) {
+        archiveStore?.flushSync(timeout: timeout)
+    }
+
+    static func needsHalationPass(for effects: EffectSettings) -> Bool {
+        let crtPhosphor = effects.crtPhosphorEnabled
+            && (effects.phosphorIntensity > 0.001 || effects.phosphorGlow > 0.001)
+        return crtPhosphor && effects.phosphorGlow > 0.001
+    }
+
+    /// Single source of truth for `DisplayPipelineKey`, shared by `makeFramePlan` and `prewarmDisplayKeys`.
+    static func makeDisplayPipelineKey(
+        for display: DisplaySettings,
+        targetPixelFormat: MTLPixelFormat,
+        hasColorConv: Bool,
+        hasCustomLUT: Bool,
+        useMetalFX: Bool,
+        directYUV: Bool
+    ) -> DisplayPipelineKey {
+        let effects = display.effects
+        let hasEffects = effects.pictureEnabled
+            || (effects.customCubeEnabled && hasCustomLUT)
+            || effects.vividEnabled
+            || effects.monochromeEnabled
+            || effects.lcdGridEnabled
+        let crtScanlines = effects.crtScanlinesEnabled && effects.scanlineIntensity > 0.001
+        let crtPhosphor = effects.crtPhosphorEnabled
+            && (effects.phosphorIntensity > 0.001 || effects.phosphorGlow > 0.001)
+        let stageBFilterMode: UInt32 = if useMetalFX {
+            ScalingFilter.smooth.rawValue
+        } else if display.scalingFilter == .metalFX {
+            ScalingFilter.bicubic.rawValue
+        } else {
+            display.scalingFilter.rawValue
+        }
+        let hasSharpness = display.sharpness > 0.001 && stageBFilterMode != ScalingFilter.pixel.rawValue
+        return DisplayPipelineKey(
+            pixelFormat: targetPixelFormat,
+            filterMode: stageBFilterMode,
+            hasColorConv: hasColorConv,
+            hasEffects: hasEffects,
+            crtScanlines: crtScanlines,
+            crtPhosphor: crtPhosphor,
+            hasTransform: effects.transformFlags != 0,
+            hasSharpness: hasSharpness,
+            directYUV: directYUV
+        )
+    }
+
+    static func prewarmColorConvVariants(
+        for colorSpaceMode: ColorSpaceMode,
+        targetPixelFormat: MTLPixelFormat
+    ) -> [Bool] {
+        if targetPixelFormat == .rgba16Float {
+            return [true]
+        }
+        switch colorSpaceMode {
+        case .auto:
+            return [false, true]
+        case .rec709, .rec601:
+            return [false]
+        case .displayP3, .rec2020, .hdr10PQ, .hlg:
+            return [true]
+        }
+    }
+
+    static func prewarmDisplayKeys(
+        for display: DisplaySettings,
+        includeEffectsInRecordings: Bool,
+        isMetalFXSupported: Bool
+    ) -> [DisplayPipelineKey] {
+        var targetFormats: [MTLPixelFormat] = [.bgr10a2Unorm, .rgba16Float]
+        if includeEffectsInRecordings {
+            targetFormats.append(.bgra8Unorm)
+        }
+        let effects = display.effects
+        let needsHalation = needsHalationPass(for: effects)
+        let canUseDirectYUV = display.deinterlaceMode == .off
+            && display.compositeFilter == .off
+            && !needsHalation
+        let metalFXModes: [Bool] = (display.scalingFilter == .metalFX && isMetalFXSupported)
+            ? [true, false]
+            : [false]
+
+        var keys: [DisplayPipelineKey] = []
+        var seen = Set<DisplayPipelineKey>()
+        for format in targetFormats {
+            let colorConvVariants = prewarmColorConvVariants(for: display.colorSpaceMode, targetPixelFormat: format)
+            for useMetalFX in metalFXModes {
+                let directVariants: [Bool] = (canUseDirectYUV && !useMetalFX) ? [false, true] : [false]
+                for hasColorConv in colorConvVariants {
+                    for direct in directVariants {
+                        let key = makeDisplayPipelineKey(
+                            for: display,
+                            targetPixelFormat: format,
+                            hasColorConv: hasColorConv,
+                            hasCustomLUT: effects.customCubeEnabled,
+                            useMetalFX: useMetalFX,
+                            directYUV: direct
+                        )
+                        if seen.insert(key).inserted {
+                            keys.append(key)
+                        }
+                    }
+                }
+            }
+        }
+        return keys
+    }
+
+    /// Pre-warms pipelines matching the user's saved display and recording settings off the main thread.
+    public func prewarm(for display: DisplaySettings, includeEffectsInRecordings: Bool) {
+        let metalFXSupported = isMetalFXSupported
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            guard let self else { return }
+            let keys = Self.prewarmDisplayKeys(
+                for: display,
+                includeEffectsInRecordings: includeEffectsInRecordings,
+                isMetalFXSupported: metalFXSupported
             )
-            return nil
+            for key in keys {
+                _ = self.displayPipeline(for: key)
+            }
+            if Self.needsHalationPass(for: display.effects) {
+                let hasEffects = keys.first?.hasEffects ?? false
+                for hasColorConv in Set(keys.map(\.hasColorConv)) {
+                    _ = self.halationPipeline(for: HalationPipelineKey(
+                        pixelFormat: .rgba16Float,
+                        hasColorConv: hasColorConv,
+                        hasEffects: hasEffects
+                    ))
+                }
+            }
+            if display.deinterlaceMode != .off || display.compositeFilter != .off {
+                let unpackFilter = display.scalingFilter == .metalFX
+                    ? ScalingFilter.bicubic.rawValue
+                    : display.scalingFilter.rawValue
+                for kind in [UnpackSourceKind.nv12, .yuy2, .uyvy] {
+                    _ = self.unpackPipeline(for: UnpackPipelineKey(
+                        sourceKind: kind,
+                        pixelFormat: .bgr10a2Unorm,
+                        deinterlaceMode: display.deinterlaceMode.rawValue,
+                        compositeMode: display.compositeFilter.rawValue,
+                        filterMode: (kind == .nv12 && display.compositeFilter == .off) ? unpackFilter : 0
+                    ))
+                }
+            }
         }
-        let desc = MTLRenderPipelineDescriptor()
-        desc.vertexFunction = vertexFunction
-        desc.fragmentFunction = fragFn
-        desc.colorAttachments[0].pixelFormat = key.pixelFormat
-        let built: MTLRenderPipelineState
-        do {
-            built = try device.makeRenderPipelineState(descriptor: desc)
-        } catch {
-            logPipelineFailureOnce(
-                key: "halation-pso:\(key)",
-                stage: "Halation pipeline compile",
-                name: "fragmentCRTHalation",
-                error: error
-            )
-            return nil
-        }
-
-        pipelineCache.withLock { $0.halation[key] = built }
-        return built
     }
 
     private static func makePipeline(

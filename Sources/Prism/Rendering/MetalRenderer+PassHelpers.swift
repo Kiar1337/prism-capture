@@ -1,6 +1,7 @@
 import CoreVideo
 import Foundation
 import Metal
+import PrismShaderTypes
 
 extension MetalRenderer {
     // MARK: - Display, Post-Processing & Texture Helpers
@@ -76,18 +77,13 @@ extension MetalRenderer {
         return true
     }
 
-    private struct CustomEffectUniforms {
-        var intensity: Float
-        var time: Float
-        var resolution: SIMD2<Float>
-    }
-
     /// Stage 4: the user's `fragmentCustomEffect` shader over the finished display image.
     func encodeCustomShaderStage(
         _ pipeline: MTLRenderPipelineState,
         from input: MTLTexture,
         into destination: MTLTexture,
         intensity: Float,
+        plan: FramePlan,
         postPass: MTLRenderPassDescriptor,
         frame: inout FrameEncoding
     ) {
@@ -104,9 +100,39 @@ extension MetalRenderer {
             time: frame.uniforms.timeSeconds,
             resolution: SIMD2<Float>(Float(destination.width), Float(destination.height))
         )
+        var hdrExt = CustomEffectHDRExtension(
+            isLinearHDR: plan.isLinearHDROutput ? 1 : 0,
+            // Shaders see the documented modes: internal modes 4 and 5 are reported as 3 and 2.
+            outputMode: plan.encodesPQ ? 3 : (plan.isLinearHDROutput ? 2 : plan.outputMode),
+            edrHeadroom: frame.uniforms.edrHeadroom,
+            _reserved: 0
+        )
         encoder.setRenderPipelineState(pipeline)
         encoder.setVertexBytes(&uniforms, length: MemoryLayout<RenderUniforms>.stride, index: 0)
         encoder.setFragmentBytes(&customUniforms, length: MemoryLayout<CustomEffectUniforms>.stride, index: 0)
+        encoder.setFragmentBytes(&hdrExt, length: MemoryLayout<CustomEffectHDRExtension>.stride, index: 1)
+        encoder.setFragmentTexture(input, index: 0)
+        encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
+        encoder.endEncoding()
+    }
+
+    /// Stage 6: deferred ST.2084 PQ encode when a custom shader runs on an HDR10 PQ target.
+    func encodePQStage(
+        from input: MTLTexture,
+        into destination: MTLTexture,
+        postPass: MTLRenderPassDescriptor,
+        frame: inout FrameEncoding
+    ) {
+        postPass.colorAttachments[0].loadAction = .dontCare
+        postPass.colorAttachments[0].texture = destination
+        postPass.colorAttachments[1].texture = nil
+        guard let encoder = frame.commandBuffer.makeRenderCommandEncoder(descriptor: postPass) else {
+            return
+        }
+        frame.pinnedObjects.append(pqEncodePipeline)
+        var uniforms = frame.fullFrameUniforms
+        encoder.setRenderPipelineState(pqEncodePipeline)
+        encoder.setVertexBytes(&uniforms, length: MemoryLayout<RenderUniforms>.stride, index: 0)
         encoder.setFragmentTexture(input, index: 0)
         encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
         encoder.endEncoding()

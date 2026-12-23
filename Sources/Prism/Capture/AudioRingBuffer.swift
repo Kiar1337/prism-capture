@@ -14,7 +14,38 @@ public final class AudioRingBuffer: @unchecked Sendable {
         public let underruns: UInt64
         public let driftDrops: UInt64
         public let rewindCount: UInt64
+        public let overflows: UInt64
+        public let targetClampFrames: Int
+        public let maxClampFrames: Int
+        public let observedDeviceQuantum: Int
+        public let bufferedFrames: Int
+
+        public init(
+            trylockMisses: UInt64 = 0,
+            underruns: UInt64 = 0,
+            driftDrops: UInt64 = 0,
+            rewindCount: UInt64 = 0,
+            overflows: UInt64 = 0,
+            targetClampFrames: Int = AudioRingBuffer.defaultTargetClampFrames,
+            maxClampFrames: Int = AudioRingBuffer.defaultMaxBufferedFrames,
+            observedDeviceQuantum: Int = 0,
+            bufferedFrames: Int = 0
+        ) {
+            self.trylockMisses = trylockMisses
+            self.underruns = underruns
+            self.driftDrops = driftDrops
+            self.rewindCount = rewindCount
+            self.overflows = overflows
+            self.targetClampFrames = targetClampFrames
+            self.maxClampFrames = maxClampFrames
+            self.observedDeviceQuantum = observedDeviceQuantum
+            self.bufferedFrames = bufferedFrames
+        }
     }
+
+    public static let defaultMaxBufferedFrames = 1920
+    public static let defaultTargetClampFrames = 1536
+    public static let defaultClampHeadroomFrames = defaultMaxBufferedFrames - defaultTargetClampFrames
 
     private struct ActiveLimits {
         let prebuffer: Int
@@ -52,9 +83,11 @@ public final class AudioRingBuffer: @unchecked Sendable {
     private var underrunTotalPtr: UnsafeMutablePointer<PrismAtomicUInt64> { atomics.pointer(to: \.underrunTotal)! }
     private var driftDropTotalPtr: UnsafeMutablePointer<PrismAtomicUInt64> { atomics.pointer(to: \.driftDropTotal)! }
     private var rewindTotalPtr: UnsafeMutablePointer<PrismAtomicUInt64> { atomics.pointer(to: \.rewindTotal)! }
+    private var overflowTotalPtr: UnsafeMutablePointer<PrismAtomicUInt64> { atomics.pointer(to: \.overflowTotal)! }
     private var underrunBasePtr: UnsafeMutablePointer<PrismAtomicUInt64> { atomics.pointer(to: \.underrunBase)! }
     private var driftDropBasePtr: UnsafeMutablePointer<PrismAtomicUInt64> { atomics.pointer(to: \.driftDropBase)! }
     private var rewindBasePtr: UnsafeMutablePointer<PrismAtomicUInt64> { atomics.pointer(to: \.rewindBase)! }
+    private var overflowBasePtr: UnsafeMutablePointer<PrismAtomicUInt64> { atomics.pointer(to: \.overflowBase)! }
 
     // Consumer-only state (accessed exclusively by the CoreAudio real-time reader thread).
     private var consumerClearEpoch: UInt64 = 0
@@ -101,6 +134,8 @@ public final class AudioRingBuffer: @unchecked Sendable {
         self.storage.initialize(repeating: 0, count: self.storageCapacity * 2)
 
         self.atomics = prism_ring_atomics_alloc()
+        prism_ring_store_max_clamp_release(self.atomics, Int64(self.maxBufferedFrames))
+        prism_ring_store_target_clamp_release(self.atomics, Int64(self.targetClampFrames))
     }
 
     deinit {
@@ -109,17 +144,56 @@ public final class AudioRingBuffer: @unchecked Sendable {
         prism_ring_atomics_free(atomics)
     }
 
+    public var observedDeviceQuantum: Int {
+        Int(prism_atomic_i64_load_acquire(maxObservedQuantumPtr))
+    }
+
+    public var currentTargetClampFrames: Int {
+        let v = Int(prism_ring_load_target_clamp_acquire(atomics))
+        return v > 0 ? v : targetClampFrames
+    }
+
+    public var currentMaxClampFrames: Int {
+        let v = Int(prism_ring_load_max_clamp_acquire(atomics))
+        return v > 0 ? v : maxBufferedFrames
+    }
+
+    public func setAdaptiveTargets(targetClamp: Int, maxClamp: Int) {
+        controlLock.lock()
+        defer { controlLock.unlock() }
+        let clampedMax = min(max(maxClamp, prebufferFrames), capacityFrames)
+        let clampedTarget = min(max(targetClamp, prebufferFrames), clampedMax)
+        let prevTarget = Int(prism_ring_load_target_clamp_acquire(atomics))
+        if clampedTarget >= prevTarget {
+            prism_ring_store_max_clamp_release(atomics, Int64(clampedMax))
+            prism_ring_store_target_clamp_release(atomics, Int64(clampedTarget))
+        } else {
+            prism_ring_store_target_clamp_release(atomics, Int64(clampedTarget))
+            prism_ring_store_max_clamp_release(atomics, Int64(clampedMax))
+        }
+    }
+
+    public func resetAdaptiveTargets() {
+        setAdaptiveTargets(targetClamp: targetClampFrames, maxClamp: maxBufferedFrames)
+    }
+
     @inline(__always)
     private func activeLimits(extraDelay: Int) -> ActiveLimits {
+        let rawMax = Int(prism_ring_load_max_clamp_acquire(atomics))
+        let rawTarget = Int(prism_ring_load_target_clamp_acquire(atomics))
+        let baseMax = rawMax > 0 ? min(max(rawMax, prebufferFrames), capacityFrames) : maxBufferedFrames
+        let baseTarget = rawTarget > 0 ? min(max(rawTarget, 0), baseMax) : min(targetClampFrames, baseMax)
+        let basePrebuffer = min(prebufferFrames, baseTarget)
+
         let q = Int(prism_atomic_i64_load_acquire(maxObservedQuantumPtr))
-        if q > maxBufferedFrames {
-            let maxHeadroom = max(maxBufferedFrames, capacityFrames - extraDelay)
+        if q > baseMax {
+            let maxHeadroom = max(baseMax, capacityFrames - extraDelay)
             let scaledMax = min(maxHeadroom, max(q * 2, q + 512))
-            let scaledTarget = min(scaledMax, max(targetClampFrames, (q * 3) / 2))
-            let scaledPrebuffer = min(scaledTarget, max(prebufferFrames, q))
+            let scaledTarget = min(scaledMax, max(baseTarget, (q * 3) / 2))
+            let scaledPrebuffer = min(scaledTarget, max(basePrebuffer, q))
             return ActiveLimits(prebuffer: scaledPrebuffer, maxBuffered: scaledMax, targetClamp: scaledTarget)
         }
-        return ActiveLimits(prebuffer: prebufferFrames, maxBuffered: maxBufferedFrames, targetClamp: targetClampFrames)
+        return ActiveLimits(prebuffer: basePrebuffer, maxBuffered: baseMax, targetClamp: baseTarget)
     }
 
     public var bufferedFrames: Int {
@@ -138,11 +212,18 @@ public final class AudioRingBuffer: @unchecked Sendable {
         let driftDropTotal = prism_atomic_u64_load_acquire(driftDropTotalPtr)
         let rewindBase = prism_atomic_u64_load_acquire(rewindBasePtr)
         let rewindTotal = prism_atomic_u64_load_acquire(rewindTotalPtr)
+        let overflowBase = prism_atomic_u64_load_acquire(overflowBasePtr)
+        let overflowTotal = prism_atomic_u64_load_acquire(overflowTotalPtr)
         return Diagnostics(
             trylockMisses: 0,
             underruns: underrunTotal >= underrunBase ? underrunTotal - underrunBase : 0,
             driftDrops: driftDropTotal >= driftDropBase ? driftDropTotal - driftDropBase : 0,
-            rewindCount: rewindTotal >= rewindBase ? rewindTotal - rewindBase : 0
+            rewindCount: rewindTotal >= rewindBase ? rewindTotal - rewindBase : 0,
+            overflows: overflowTotal >= overflowBase ? overflowTotal - overflowBase : 0,
+            targetClampFrames: currentTargetClampFrames,
+            maxClampFrames: currentMaxClampFrames,
+            observedDeviceQuantum: observedDeviceQuantum,
+            bufferedFrames: bufferedFrames
         )
     }
 
@@ -185,6 +266,7 @@ public final class AudioRingBuffer: @unchecked Sendable {
         prism_atomic_u64_store_release(underrunBasePtr, prism_atomic_u64_load_acquire(underrunTotalPtr))
         prism_atomic_u64_store_release(driftDropBasePtr, prism_atomic_u64_load_acquire(driftDropTotalPtr))
         prism_atomic_u64_store_release(rewindBasePtr, prism_atomic_u64_load_acquire(rewindTotalPtr))
+        prism_atomic_u64_store_release(overflowBasePtr, prism_atomic_u64_load_acquire(overflowTotalPtr))
         _ = prism_atomic_u64_fetch_add_acq_rel(clearEpochPtr, 1)
     }
 
@@ -212,11 +294,17 @@ public final class AudioRingBuffer: @unchecked Sendable {
         let safeFloor = min(baseSafeFloor, activeFloor)
         let used = max(Int64(0), w - safeFloor)
         let freeSpace = max(0, storageCapacity - Int(min(used, Int64(storageCapacity))))
-        guard freeSpace > 0 else { return }
+        guard freeSpace > 0 else {
+            _ = prism_atomic_u64_fetch_add_acq_rel(overflowTotalPtr, 1)
+            return
+        }
 
         let initialSkip = max(0, frameCount - freeSpace)
         var count = frameCount - initialSkip
-        guard count > 0 else { return }
+        guard count > 0 else {
+            _ = prism_atomic_u64_fetch_add_acq_rel(overflowTotalPtr, 1)
+            return
+        }
 
         // Publish our intended write horizon before re-reading the reader's active floor (seq_cst Dekker pair).
         prism_atomic_i64_store_seq_cst(writeReserveHeadPtr, w + Int64(count))
@@ -233,10 +321,14 @@ public final class AudioRingBuffer: @unchecked Sendable {
             }
             if count <= 0 {
                 prism_atomic_i64_store_release(writeReserveHeadPtr, w)
+                _ = prism_atomic_u64_fetch_add_acq_rel(overflowTotalPtr, 1)
                 return
             }
         }
         let skip = frameCount - count
+        if skip > 0 {
+            _ = prism_atomic_u64_fetch_add_acq_rel(overflowTotalPtr, 1)
+        }
         let source = src.advanced(by: skip * 2)
 
         let startSlot = Int(w & storageMask)
@@ -311,7 +403,7 @@ public final class AudioRingBuffer: @unchecked Sendable {
             isPrimed = false
         }
 
-        if frameCount > maxBufferedFrames {
+        if Int64(frameCount) > prism_atomic_i64_load_relaxed(maxObservedQuantumPtr) {
             _ = prism_atomic_i64_fetch_max_acq_rel(maxObservedQuantumPtr, Int64(frameCount))
         }
 

@@ -23,6 +23,11 @@ public struct DisplaySettings: Equatable, Codable, Sendable {
     public var compositeFilter: CompositeFilterMode = .off
     public var effects: EffectSettings = EffectSettings()
     public var vsyncEnabled: Bool = false
+    public var useMetalDisplayLink: Bool = false
+
+    public var isMetalDisplayLinkActive: Bool {
+        vsyncEnabled && useMetalDisplayLink
+    }
 
     public init(
         scalingMode: ScalingMode = .fit,
@@ -36,7 +41,8 @@ public struct DisplaySettings: Equatable, Codable, Sendable {
         colorSpaceMode: ColorSpaceMode = .auto,
         compositeFilter: CompositeFilterMode = .off,
         effects: EffectSettings = EffectSettings(),
-        vsyncEnabled: Bool = false
+        vsyncEnabled: Bool = false,
+        useMetalDisplayLink: Bool = false
     ) {
         self.scalingMode = scalingMode
         self.aspectRatioOverride = aspectRatioOverride
@@ -50,6 +56,7 @@ public struct DisplaySettings: Equatable, Codable, Sendable {
         self.compositeFilter = compositeFilter
         self.effects = effects
         self.vsyncEnabled = vsyncEnabled
+        self.useMetalDisplayLink = useMetalDisplayLink
     }
 
     enum CodingKeys: String, CodingKey {
@@ -65,6 +72,7 @@ public struct DisplaySettings: Equatable, Codable, Sendable {
         case compositeFilter
         case effects = "effectSettings"
         case vsyncEnabled
+        case useMetalDisplayLink
     }
 
     /// Validates a decoded `Float`, falling back to `fallback` for missing or non-finite values
@@ -91,6 +99,7 @@ public struct DisplaySettings: Equatable, Codable, Sendable {
         compositeFilter = (try? c.decodeIfPresent(CompositeFilterMode.self, forKey: .compositeFilter)) ?? defaults.compositeFilter
         effects = (try? c.decodeIfPresent(EffectSettings.self, forKey: .effects)) ?? defaults.effects
         vsyncEnabled = (try? c.decodeIfPresent(Bool.self, forKey: .vsyncEnabled)) ?? defaults.vsyncEnabled
+        useMetalDisplayLink = (try? c.decodeIfPresent(Bool.self, forKey: .useMetalDisplayLink)) ?? defaults.useMetalDisplayLink
     }
 
     public func encode(to encoder: Encoder) throws {
@@ -107,6 +116,7 @@ public struct DisplaySettings: Equatable, Codable, Sendable {
         try c.encode(compositeFilter, forKey: .compositeFilter)
         try c.encode(effects, forKey: .effects)
         try c.encode(vsyncEnabled, forKey: .vsyncEnabled)
+        try c.encode(useMetalDisplayLink, forKey: .useMetalDisplayLink)
     }
 
     /// Scaling modes in the order the View menu's "Cycle Scaling Mode" steps through them.
@@ -129,6 +139,7 @@ public final class SettingsModel {
     public var showDebugHUD: Bool
     public var alwaysOnTop: Bool
     public var hiddenVideoSources: [HiddenVideoSource]
+    public var showDiagnosticsSheet = false
 
     @ObservationIgnored private var saveTask: Task<Void, Never>?
     @ObservationIgnored public var onPersistenceError: ((String) -> Void)?
@@ -190,6 +201,7 @@ public final class SettingsModel {
         prefs.alwaysOnTop = alwaysOnTop
         prefs.preventDisplaySleep = engine.preventDisplaySleep
         prefs.autoBandwidthAdaptation = engine.autoBandwidthAdaptation
+        prefs.adaptiveAudioLatencyEnabled = engine.adaptiveAudioLatencyEnabled
         prefs.volume = engine.volume
         prefs.isMuted = engine.isMuted
         prefs.audioDelayMs = engine.audioDelayMs

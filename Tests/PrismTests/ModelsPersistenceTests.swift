@@ -109,7 +109,7 @@ extension PrismTests {
         """
         let parsed = try CubeLUTParser.parse(string: cubeText)
         #expect(parsed.size == 2)
-        #expect(parsed.rgba8Data.count == 8 * 4)
+        #expect(parsed.rgba16FloatData.count == 8 * 4)
 
         #expect(!EffectKind.crtScanlines.hasAddedLatency)
         #expect(EffectKind.crtScanlines.frameLatencyDescription == "Frame Latency: 0 frames")
@@ -369,7 +369,7 @@ extension PrismTests {
             "1.0 1.0 1.0\r\n"
         let parsed = try CubeLUTParser.parse(string: bomAndComments)
         #expect(parsed.size == 2)
-        #expect(parsed.rgba8Data.count == 32)
+        #expect(parsed.rgba16FloatData.count == 32)
 
         let nanLUT = "LUT_3D_SIZE 2\n0 0 0\nNaN 0 0\n0 1 0\n1 1 0\n0 0 1\n1 0 1\n0 1 1\n1 1 1\n"
         #expect(throws: CubeLUTError.self) {
@@ -794,5 +794,41 @@ extension PrismTests {
         let decoded = try JSONDecoder().decode(RecordingConfig.self, from: json)
         #expect(decoded.customDirectory == nil)
         #expect(decoded.effectiveDirectory == RecordingManager.defaultCaptureDirectory)
+    }
+
+    @Test("P3 regression: useMetalDisplayLink persists flat, defaults false, and obeys VSync gate")
+    func useMetalDisplayLinkPersistenceAndGate() throws {
+        // Legacy JSON missing key
+        let legacy = try JSONDecoder().decode(AppPreferences.self, from: Data("{}".utf8))
+        #expect(!legacy.display.useMetalDisplayLink)
+        #expect(!legacy.display.isMetalDisplayLinkActive)
+
+        // Corrupt type falls back to false
+        let corrupt = try JSONDecoder().decode(
+            AppPreferences.self,
+            from: Data(#"{"useMetalDisplayLink":"invalid","vsyncEnabled":true}"#.utf8)
+        )
+        #expect(!corrupt.display.useMetalDisplayLink)
+        #expect(!corrupt.display.isMetalDisplayLinkActive)
+
+        // Flat top-level round-trip
+        var prefs = AppPreferences()
+        prefs.display.vsyncEnabled = true
+        prefs.display.useMetalDisplayLink = true
+        let encoded = try JSONEncoder().encode(prefs)
+        let dict = try #require(JSONSerialization.jsonObject(with: encoded) as? [String: Any])
+        #expect(dict["useMetalDisplayLink"] as? Bool == true)
+        #expect(dict["display"] == nil)
+
+        let roundTripped = try JSONDecoder().decode(AppPreferences.self, from: encoded)
+        #expect(roundTripped.display.useMetalDisplayLink)
+        #expect(roundTripped.display.isMetalDisplayLinkActive)
+
+        // Gate truth table
+        var d = DisplaySettings()
+        d.vsyncEnabled = false; d.useMetalDisplayLink = false; #expect(!d.isMetalDisplayLinkActive)
+        d.vsyncEnabled = false; d.useMetalDisplayLink = true;  #expect(!d.isMetalDisplayLinkActive)
+        d.vsyncEnabled = true;  d.useMetalDisplayLink = false; #expect(!d.isMetalDisplayLinkActive)
+        d.vsyncEnabled = true;  d.useMetalDisplayLink = true;  #expect(d.isMetalDisplayLinkActive)
     }
 }

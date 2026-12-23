@@ -1,6 +1,6 @@
 # Prism Capture — macOS User Guide
 
-**Version 0.6.2 • Native macOS 14+ Zero-Copy Metal & CoreAudio Capture**
+**Version 0.6.3 • Native macOS 14+ Zero-Copy Metal & CoreAudio Capture**
 
 > **Quick Start:** Plug a USB-C / UVC capture card into a USB 3.0+ (5 Gbps+) port, select it under **Sources**, and click **Launch Capture**. Press `⌘I` for telemetry, `⌘S` for screenshots, `⌘⇧R` to record, or `⌘,` for Settings.
 
@@ -64,7 +64,7 @@ Open **Effects** to stack GPU shaders. The header displays total added latency (
   - **Picture:** Brightness, Contrast, Gamma, and Saturation with one-click Reset.
   - **Rotate / Flip:** `0°` / `90°` / `180°` / `270°` rotation plus horizontal mirror and vertical flip.
   - **Custom `.cube` LUT:** Supports `2³–128³` 3D LUTs (`DOMAIN_MIN`/`DOMAIN_MAX`, UTF-8, Latin-1) with *LUT Mix*.
-  - **Custom `.metal` Shader:** Runs custom `fragmentCustomEffect` shaders in SDR modes with *Shader Mix* (auto-bypassed in HDR10/HLG).
+  - **Custom `.metal` Shader:** Runs custom `fragmentCustomEffect` shaders in both SDR and HDR modes with *Shader Mix* (with optional `[[buffer(1)]]` HDR metadata).
 - **Temporal Effect (`+1 frame`):**
   - **LCD Ghosting:** Classic handheld persistence trails; stacks cleanly with other filters and custom shaders.
 
@@ -87,7 +87,7 @@ Audio runs in its own capture session, decoupled from video so USB clock drift n
 
 Encoding runs asynchronously on dedicated queues so live preview stays responsive.
 
-- **Screenshots (`⌘S`) & Copy Frame (`⌘⇧C`):** Save **PNG**, **JPEG**, or **HEIC** stills, or copy the current frame (including frozen frames via `⌘P`). HDR stills keep full range (16-bit BT.2100 PQ PNG, 10-bit HDR HEIC, or Display P3 + ISO HDR Gain Map JPEG on macOS 15+). **Apply Filters & Color** (on by default) bakes in effects, LUTs, Rotate/Flip, and crop.
+- **Screenshots (`⌘S`) & Copy Frame (`⌘⇧C`):** Save **PNG**, **JPEG**, or **HEIC** stills, or copy the current frame (including frozen frames via `⌘P`). HDR stills keep full range (16-bit BT.2100 PQ PNG, 10-bit HDR HEIC, or Display P3 + ISO HDR Gain Map JPEG on macOS 15+). **Copy Frame** automatically places a tone-mapped 8-bit SDR image on the clipboard so pasted images never look washed out (plus 16-bit HDR PNG data on `com.prism.capture.hdr-png` when capturing HDR). **Apply Filters & Color** (on by default) bakes in effects, LUTs, Rotate/Flip, and crop.
 - **Hardware Recording (`⌘⇧R`):**
   - **H.264** (`.mp4`, AAC 320 kbps) — universal compatibility; auto-upgrades to 10-bit HEVC Main10 in HDR.
   - **HEVC** (`.mp4`, AAC 320 kbps) — high efficiency; automatic 10-bit Main10 in HDR.
@@ -103,9 +103,9 @@ Encoding runs asynchronously on dedicated queues so live preview stays responsiv
 
 ## Chapter 7: Telemetry HUD, Settings & Shortcuts
 
-- **Telemetry HUD (`⌘I`):** Hover any metric for an explanatory tooltip. Shows FPS vs. target, resolution/FourCC, bandwidth, USB tier, HDR badge, GPU render time, delivery latency, drops, `Rec Drops`, and status pills (`VSync`, `MetalFX` when upscaling or `MetalFX (1:1)` when idle, `Replay`, `Auto Comp`).
-- **Debug Telemetry:** Toggle under *View* or Settings for frame interval deltas, 3-second peaks, active GPU render path, mailbox skips, VSync trim, and `Render Skips`.
-- **Settings (`⌘,`):** Theme (*Auto / Dark / Light*), **Accent Color**, **Animated Home Backdrop**, **Keep Display Awake** (`⌥⌘K`), Automatic Latency Compensator, HUD/Debug/Float defaults, **Sources** visibility tab, Instant Replay, and Screenshot/Recording defaults.
+- **Telemetry HUD (`⌘I`):** Hover any metric for an explanatory tooltip. Shows FPS vs. target, resolution/FourCC, bandwidth, USB tier, HDR badge, GPU render time, capture delivery latency, **Screen** presentation latency (arrival → display), drops, `Rec Drops`, and status pills (`VSync`, `MetalFX` when upscaling or `MetalFX (1:1)` when idle, `Replay`, `Auto Comp`).
+- **Debug Telemetry:** Toggle under *View* or Settings for frame interval deltas, 3-second peaks (including **Screen 3s Peak**), active GPU render path, mailbox skips, VSync trim, `Render Skips`, and `Not Shown` (`presentedTime == 0`).
+- **Settings (`⌘,`):** Theme (*Auto / Dark / Light*), **Accent Color**, **Animated Home Backdrop**, **Keep Display Awake** (`⌥⌘K`), Automatic Latency Compensator, HUD/Debug/Float defaults, **Sources** visibility tab, Instant Replay, Screenshot/Recording defaults, and **Advanced** (**VSync DisplayLink Presenter** experimental toggle, **Adaptive Audio Ring Buffer** experimental toggle, **Measure Latency…** loopback test — flashes black/white at 2 Hz for ~10 s; press `Esc` anytime to stop — / slow-mo camera clock, and **Copy Diagnostics…**).
 
 ### Keyboard Shortcuts
 
@@ -133,4 +133,3 @@ Encoding runs asynchronously on dedicated queues so live preview stays responsiv
 - **Washed-out grays or crushed blacks:** Switch **Color Range** between *Limited* and *Full* in **Display**.
 - **Audio ahead of video:** Increase **Audio Sync Delay** (`0–250 ms`) in **Audio**.
 - **No audio:** Check Microphone permission, verify **Input Device** isn't *None*, and unmute (`⌘⇧M`).
-- **Custom `.metal` shader missing in HDR:** Custom shaders are bypassed in HDR10/HLG; switch to an SDR color space (e.g. *Rec. 709* or *Display P3*).

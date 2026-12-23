@@ -90,7 +90,10 @@ public enum USBLinkInspector {
         }
         defer { IOObjectRelease(iterator) }
 
-        var bestMatch: USBLinkInfo?
+        var vidPidMatch: USBLinkInfo?
+        var exactNameMatch: USBLinkInfo?
+        var substringMatch: USBLinkInfo?
+        var ambiguousSubstring = false
         var service = IOIteratorNext(iterator)
 
         while service != 0 {
@@ -123,12 +126,22 @@ public enum USBLinkInspector {
             if let parsed,
                let regVendor, let regProduct,
                regVendor == parsed.vendorID, regProduct == parsed.productID {
-                bestMatch = USBLinkInfo.from(rawSpeed: rawSpeed)
+                if vidPidMatch == nil {
+                    vidPidMatch = USBLinkInfo.from(rawSpeed: rawSpeed)
+                }
+            } else if !regName.isEmpty && localizedName.caseInsensitiveCompare(regName) == .orderedSame {
+                if exactNameMatch == nil {
+                    exactNameMatch = USBLinkInfo.from(rawSpeed: rawSpeed)
+                }
             } else if !regName.isEmpty && localizedName.localizedCaseInsensitiveContains(regName) {
-                bestMatch = USBLinkInfo.from(rawSpeed: rawSpeed)
+                if substringMatch == nil {
+                    substringMatch = USBLinkInfo.from(rawSpeed: rawSpeed)
+                } else {
+                    ambiguousSubstring = true
+                }
             }
         }
 
-        return bestMatch
+        return vidPidMatch ?? exactNameMatch ?? (ambiguousSubstring ? nil : substringMatch)
     }
 }

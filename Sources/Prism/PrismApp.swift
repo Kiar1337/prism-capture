@@ -51,10 +51,17 @@ final class PrismAppDelegate: NSObject, NSApplicationDelegate {
         }
         guard engine.hasPendingMediaFinalization else {
             engine.stopSession()
+            engine.renderer?.flushPipelineArchive(timeout: 0.5)
             return .terminateNow
         }
+        let renderer = engine.renderer
         engine.prepareForTermination {
-            NSApp.reply(toApplicationShouldTerminate: true)
+            DispatchQueue.global(qos: .utility).async {
+                renderer?.flushPipelineArchive(timeout: 0.5)
+                DispatchQueue.main.async {
+                    NSApp.reply(toApplicationShouldTerminate: true)
+                }
+            }
         }
         return .terminateLater
     }
@@ -117,6 +124,7 @@ struct PrismApp: App {
         let captureEngine = CaptureEngine()
         captureEngine.preventDisplaySleep = prefs.preventDisplaySleep
         captureEngine.autoBandwidthAdaptation = prefs.autoBandwidthAdaptation
+        captureEngine.adaptiveAudioLatencyEnabled = prefs.adaptiveAudioLatencyEnabled
         captureEngine.volume = prefs.volume
         captureEngine.isMuted = prefs.isMuted
         captureEngine.audioDelayMs = prefs.audioDelayMs
@@ -125,11 +133,16 @@ struct PrismApp: App {
         captureEngine.replayBufferEnabled = prefs.replayBufferEnabled
         captureEngine.replayBufferSeconds = prefs.replayBufferSeconds
         let settingsModel = SettingsModel(preferences: prefs)
+        captureEngine.renderer?.prewarm(
+            for: prefs.display,
+            includeEffectsInRecordings: prefs.recordingConfig.includeEffectsInRecordings
+        )
         #if PRISM_DEMO
         if let demo = DemoModeConfig.active {
             captureEngine.volume = 1.0
             captureEngine.isMuted = false
             captureEngine.audioDelayMs = 0
+            captureEngine.adaptiveAudioLatencyEnabled = false
             captureEngine.recordingConfig = RecordingConfig()
             settingsModel.display = DisplaySettings()
             settingsModel.showHUD = demo.scene.showHUD
@@ -261,6 +274,12 @@ struct PrismApp: App {
                     openHelpGuide()
                 }
                 .keyboardShortcut("?", modifiers: .command)
+
+                Divider()
+
+                Button("Copy Diagnostics…") {
+                    settings.showDiagnosticsSheet = true
+                }
             }
         }
 

@@ -15,9 +15,14 @@ let package = Package(
             path: "Sources/PrismAtomics",
             publicHeadersPath: "include"
         ),
+        .target(
+            name: "PrismShaderTypes",
+            path: "Sources/PrismShaderTypes",
+            publicHeadersPath: "include"
+        ),
         .executableTarget(
             name: "Prism",
-            dependencies: ["PrismAtomics"],
+            dependencies: ["PrismAtomics", "PrismShaderTypes"],
             path: "Sources/Prism",
             resources: [
                 .copy("Rendering/Shaders.metal")
@@ -28,7 +33,7 @@ let package = Package(
         ),
         .testTarget(
             name: "PrismTests",
-            dependencies: ["Prism"],
+            dependencies: ["Prism", "PrismShaderTypes"],
             path: "Tests/PrismTests",
             swiftSettings: [
                 .swiftLanguageMode(.v6)

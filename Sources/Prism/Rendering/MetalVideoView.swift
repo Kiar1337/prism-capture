@@ -45,10 +45,13 @@ public final class MetalCaptureNSView: NSView {
     }
 
     public weak var renderer: MetalRenderer?
+    nonisolated(unsafe) var frameSource: (any PreviewDisplayLinkSource)?
+    private nonisolated(unsafe) var displayLinkPresenter: MetalDisplayLinkPresenter?
     private nonisolated(unsafe) var windowScreenObserver: NSObjectProtocol?
     private nonisolated(unsafe) var screenParamsObserver: NSObjectProtocol?
     private var edrRefreshTask: Task<Void, Never>?
     private var isHDRActive = false
+    private var wantsDisplayLink = false
 
     deinit {
         if let observer = windowScreenObserver {
@@ -58,6 +61,8 @@ public final class MetalCaptureNSView: NSView {
             NotificationCenter.default.removeObserver(observer)
         }
         edrRefreshTask?.cancel()
+        displayLinkPresenter?.stop()
+        frameSource?.setDisplayLinkDriven(false)
     }
 
     public override func viewDidMoveToWindow() {
@@ -71,6 +76,7 @@ public final class MetalCaptureNSView: NSView {
             ) { [weak self] _ in
                 MainActor.assumeIsolated {
                     self?.refreshEDRHeadroom()
+                    self?.refreshDisplayLinkRate()
                 }
             }
             screenParamsObserver = NotificationCenter.default.addObserver(
@@ -80,11 +86,53 @@ public final class MetalCaptureNSView: NSView {
             ) { [weak self] _ in
                 MainActor.assumeIsolated {
                     self?.refreshEDRHeadroom()
+                    self?.refreshDisplayLinkRate()
                 }
             }
             refreshEDRHeadroom()
         }
         updateEDRRefreshTimer()
+        syncDisplayLinkState()
+    }
+
+    func setDisplayLinkActive(_ active: Bool) {
+        wantsDisplayLink = active
+        syncDisplayLinkState()
+    }
+
+    func teardownDisplayLink() {
+        wantsDisplayLink = false
+        syncDisplayLinkState()
+    }
+
+    private func currentMaxRefreshHz() -> Float {
+        if #available(macOS 12.0, *) {
+            let hz = window?.screen?.maximumFramesPerSecond ?? NSScreen.main?.maximumFramesPerSecond ?? 60
+            return max(60, Float(hz))
+        }
+        return 60
+    }
+
+    private func refreshDisplayLinkRate() {
+        displayLinkPresenter?.updatePreferredMaxRefreshRate(currentMaxRefreshHz())
+    }
+
+    private func syncDisplayLinkState() {
+        let shouldRun = wantsDisplayLink && window != nil && frameSource != nil && metalLayer != nil
+        if shouldRun {
+            guard displayLinkPresenter == nil, let layer = metalLayer, let source = frameSource else { return }
+            layer.displaySyncEnabled = true
+            source.setDisplayLinkDriven(true)
+            displayLinkPresenter = MetalDisplayLinkPresenter(
+                layer: layer,
+                frameSource: source,
+                maxRefreshHz: currentMaxRefreshHz()
+            )
+        } else if displayLinkPresenter != nil {
+            displayLinkPresenter?.stop()
+            displayLinkPresenter = nil
+            frameSource?.setDisplayLinkDriven(false)
+        }
     }
 
     public func setHDRActive(_ active: Bool) {
@@ -162,33 +210,39 @@ public struct MetalVideoView: NSViewRepresentable {
     public let display: DisplaySettings
     public let hdrSignalDetected: Bool
     public let displayP3SignalDetected: Bool
+    public let frameSource: (any PreviewDisplayLinkSource)?
 
     public init(
         renderer: MetalRenderer?,
         display: DisplaySettings,
         hdrSignalDetected: Bool = false,
-        displayP3SignalDetected: Bool = false
+        displayP3SignalDetected: Bool = false,
+        frameSource: (any PreviewDisplayLinkSource)? = nil
     ) {
         self.renderer = renderer
         self.display = display
         self.hdrSignalDetected = hdrSignalDetected
         self.displayP3SignalDetected = displayP3SignalDetected
+        self.frameSource = frameSource
     }
 
     public func makeNSView(context: Context) -> MetalCaptureNSView {
         let view = MetalCaptureNSView()
         view.renderer = renderer
+        view.frameSource = frameSource
         if let layer = view.metalLayer {
             layer.displaySyncEnabled = display.vsyncEnabled
             renderer?.attach(metalLayer: layer)
             configureColorLayer(layer, in: view)
         }
         applyRendererConfig(for: view)
+        view.setDisplayLinkActive(display.isMetalDisplayLinkActive)
         return view
     }
 
     public func updateNSView(_ nsView: MetalCaptureNSView, context: Context) {
         nsView.renderer = renderer
+        nsView.frameSource = frameSource
         if let layer = nsView.metalLayer {
             if layer.displaySyncEnabled != display.vsyncEnabled {
                 layer.displaySyncEnabled = display.vsyncEnabled
@@ -196,7 +250,12 @@ public struct MetalVideoView: NSViewRepresentable {
             configureColorLayer(layer, in: nsView)
         }
         applyRendererConfig(for: nsView)
+        nsView.setDisplayLinkActive(display.isMetalDisplayLinkActive)
         nsView.updateDrawableSize()
+    }
+
+    public static func dismantleNSView(_ nsView: MetalCaptureNSView, coordinator: ()) {
+        nsView.teardownDisplayLink()
     }
 
     private func applyRendererConfig(for view: MetalCaptureNSView) {

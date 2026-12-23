@@ -41,6 +41,7 @@ extension PrismTests {
 
         // Since 600 > maxBufferedFrames (512), it should clamp down to 128 frames
         #expect(ring.bufferedFrames == 128)
+        #expect(ring.diagnostics.bufferedFrames == ring.bufferedFrames)
 
         var left = [Float](repeating: 0, count: 64)
         var right = [Float](repeating: 0, count: 64)
@@ -855,7 +856,7 @@ extension PrismTests {
             group.addTask {
                 for _ in 0..<2000 {
                     let d = ring.diagnostics
-                    if d.underruns > 1_000_000 || d.driftDrops > 1_000_000 || d.rewindCount > 1_000_000 {
+                    if d.underruns > 1_000_000 || d.driftDrops > 1_000_000 || d.rewindCount > 1_000_000 || d.overflows > 1_000_000 {
                         return false
                     }
                 }
@@ -865,5 +866,226 @@ extension PrismTests {
                 #expect(ok)
             }
         }
+    }
+
+    @Test("N1 regression: AudioRingBuffer counts writer overflows when dropping samples and resets on clear()")
+    func audioRingBufferCountsOverflows() {
+        let ring = AudioRingBuffer(capacityFrames: 1024, prebufferFrames: 128, maxBufferedFrames: 512, targetClampFrames: 256)
+        #expect(ring.diagnostics.overflows == 0)
+
+        let normalChunk = [Float](repeating: 0.25, count: 256 * 2)
+        normalChunk.withUnsafeBufferPointer { ptr in
+            ring.writeInterleavedStereo(from: ptr.baseAddress!, frameCount: 256)
+        }
+        #expect(ring.diagnostics.overflows == 0)
+
+        // Write larger than storageCapacity (8192 frames) so the writer drops oldest frames.
+        let hugeChunk = [Float](repeating: 0.25, count: 10_000 * 2)
+        hugeChunk.withUnsafeBufferPointer { ptr in
+            ring.writeInterleavedStereo(from: ptr.baseAddress!, frameCount: 10_000)
+        }
+        #expect(ring.diagnostics.overflows >= 1)
+
+        ring.clear()
+        #expect(ring.diagnostics.overflows == 0)
+    }
+
+    @Test("N3 regression: CaptureEngine clamps unsupported replayBufferSeconds cleanly")
+    @MainActor
+    func captureEngineClampsUnsupportedReplayDuration() {
+        let engine = CaptureEngine()
+        engine.replayBufferSeconds = 15
+        #expect(engine.replayBufferSeconds == 15)
+        engine.replayBufferSeconds = 99
+        #expect(engine.replayBufferSeconds == 30)
+        engine.replayBufferSeconds = -5
+        #expect(engine.replayBufferSeconds == 30)
+    }
+
+    @Test("P4 regression: Adaptive audio preference defaults false and round-trips flat")
+    func adaptiveAudioPreferencePersistence() throws {
+        #expect(!AppPreferences().adaptiveAudioLatencyEnabled)
+        let legacy = try JSONDecoder().decode(AppPreferences.self, from: Data("{}".utf8))
+        #expect(!legacy.adaptiveAudioLatencyEnabled)
+
+        var prefs = AppPreferences()
+        prefs.adaptiveAudioLatencyEnabled = true
+        let data = try JSONEncoder().encode(prefs)
+        let decoded = try JSONDecoder().decode(AppPreferences.self, from: data)
+        #expect(decoded.adaptiveAudioLatencyEnabled)
+    }
+
+    @Test("P4 regression: AudioRingBuffer tracks observedDeviceQuantum and adjusts adaptive targets safely")
+    func audioRingBufferQuantumAndAdaptiveTargets() {
+        let ring = AudioRingBuffer()
+        #expect(ring.diagnostics.targetClampFrames == 1536)
+        #expect(ring.diagnostics.maxClampFrames == 1920)
+        #expect(ring.diagnostics.observedDeviceQuantum == 0)
+
+        var l = [Float](repeating: 0, count: 512)
+        var r = [Float](repeating: 0, count: 512)
+        _ = ring.readNonInterleaved(left: &l, right: &r, frameCount: 256, gain: 1.0)
+        #expect(ring.observedDeviceQuantum == 256)
+        _ = ring.readNonInterleaved(left: &l, right: &r, frameCount: 512, gain: 1.0)
+        #expect(ring.observedDeviceQuantum == 512)
+        ring.clear()
+        #expect(ring.observedDeviceQuantum == 0)
+
+        // Adaptive target clamping & restore
+        ring.setAdaptiveTargets(targetClamp: 1024, maxClamp: 1408)
+        #expect(ring.currentTargetClampFrames == 1024)
+        #expect(ring.currentMaxClampFrames == 1408)
+
+        let burst = [Float](repeating: 0.25, count: 1600 * 2)
+        burst.withUnsafeBufferPointer { ptr in
+            ring.writeInterleavedStereo(from: ptr.baseAddress!, frameCount: 1600)
+        }
+        #expect(ring.bufferedFrames <= 1024)
+
+        ring.resetAdaptiveTargets()
+        #expect(ring.currentTargetClampFrames == 1536)
+        #expect(ring.currentMaxClampFrames == 1920)
+    }
+
+    @Test("P4 regression: AdaptiveAudioLatencyController steps down, enforces aggressive floor, and restores default on underrun with 5-min cooldown")
+    func adaptiveAudioControllerBehaviorAndCooldown() {
+        var controller = AdaptiveAudioLatencyController()
+        let q256 = AudioRingBuffer.Diagnostics(observedDeviceQuantum: 256)
+        #expect(AdaptiveAudioLatencyController.floorFrames(observedDeviceQuantum: 256) == 512)
+        #expect(AdaptiveAudioLatencyController.floorFrames(observedDeviceQuantum: 512) == 1024)
+
+        // Disabled -> no-op
+        #expect(controller.tick(diagnostics: q256, isRunning: true) == nil)
+
+        // Enable & establish baseline
+        _ = controller.setEnabled(true, currentDiagnostics: q256)
+        for _ in 0..<59 {
+            #expect(controller.tick(diagnostics: q256, isRunning: true) == nil)
+        }
+        // Tick 60 lowers by 128: 1536/1920 -> 1408/1792
+        let step1 = controller.tick(diagnostics: q256, isRunning: true)
+        #expect(step1 == .updateTargets(.init(targetClampFrames: 1408, maxClampFrames: 1792)))
+
+        // Rewind resets clean streak without cooldown
+        for _ in 0..<20 {
+            _ = controller.tick(diagnostics: q256, isRunning: true)
+        }
+        let withRewind = AudioRingBuffer.Diagnostics(rewindCount: 1, observedDeviceQuantum: 256)
+        #expect(controller.tick(diagnostics: withRewind, isRunning: true) == nil)
+        #expect(controller.cleanSeconds == 0)
+        #expect(controller.cooldownRemainingSeconds == 0)
+
+        // Forced underrun restores 1536/1920 within 1 tick and enters 300s cooldown
+        let withUnderrun = AudioRingBuffer.Diagnostics(underruns: 1, rewindCount: 1, observedDeviceQuantum: 256)
+        let restored = controller.tick(diagnostics: withUnderrun, isRunning: true)
+        #expect(restored == .restoreDefaultDueToUnderrun(.init(targetClampFrames: 1536, maxClampFrames: 1920)))
+        #expect(controller.cooldownRemainingSeconds == 300)
+
+        // 300 clean ticks remain at default
+        for _ in 0..<300 {
+            #expect(controller.tick(diagnostics: withUnderrun, isRunning: true) == nil)
+        }
+        #expect(controller.cooldownRemainingSeconds == 0)
+
+        // 60 more clean ticks step down again
+        for _ in 0..<59 {
+            #expect(controller.tick(diagnostics: withUnderrun, isRunning: true) == nil)
+        }
+        #expect(controller.tick(diagnostics: withUnderrun, isRunning: true) == .updateTargets(.init(targetClampFrames: 1408, maxClampFrames: 1792)))
+
+        // Floor enforcement with quantum 512 -> never drops below 1024
+        let q512 = AudioRingBuffer.Diagnostics(underruns: 1, rewindCount: 1, observedDeviceQuantum: 512)
+        for _ in 0..<1000 {
+            if case .updateTargets(let t) = controller.tick(diagnostics: q512, isRunning: true) {
+                #expect(t.targetClampFrames >= 1024)
+            }
+        }
+        #expect(controller.currentTargetFrames == 1024)
+        #expect(controller.currentMaxFrames == 1408)
+
+        // Disabling restores default immediately
+        let offTargets = controller.setEnabled(false, currentDiagnostics: q512)
+        #expect(offTargets == .init(targetClampFrames: 1536, maxClampFrames: 1920))
+    }
+}
+
+extension AudioSimulationTests {
+    @Test("P4 regression: Adaptive audio drift simulations (-100/-300/0 ppm) stay click-free >= floor and recover on underrun")
+    func adaptiveAudioDriftSimulations() {
+        func runSim(ppm: Double, seconds: Double, quantum: Int) -> (ring: AudioRingBuffer, controller: AdaptiveAudioLatencyController, maxStep: Float) {
+            let ring = AudioRingBuffer()
+            var controller = AdaptiveAudioLatencyController()
+            _ = controller.setEnabled(true, currentDiagnostics: ring.diagnostics)
+            let sampleRate = 48_000.0
+            let readRate = sampleRate * (1.0 + ppm / 1_000_000.0)
+            let writeFrames = 480
+            var writeBuf = [Float](repeating: 0, count: writeFrames * 2)
+            var left = [Float](repeating: 0, count: quantum)
+            var right = [Float](repeating: 0, count: quantum)
+            var writeIdx = 0
+            var writeTime = 0.0
+            var readTime = 0.0
+            var nextTick = 1.0
+            var prevL: Float = 0
+            var hasOutput = false
+            var maxStep: Float = 0
+            let floor = AdaptiveAudioLatencyController.floorFrames(observedDeviceQuantum: quantum)
+
+            while min(writeTime, readTime) < seconds {
+                if writeTime <= readTime {
+                    for i in 0..<writeFrames {
+                        let t = Double(writeIdx + i) / sampleRate
+                        let s = Float(0.35 * sin(2.0 * .pi * 440.0 * t))
+                        writeBuf[i * 2] = s
+                        writeBuf[i * 2 + 1] = s
+                    }
+                    writeIdx += writeFrames
+                    writeBuf.withUnsafeBufferPointer { ptr in
+                        ring.writeInterleavedStereo(from: ptr.baseAddress!, frameCount: writeFrames)
+                    }
+                    writeTime += Double(writeFrames) / sampleRate
+                } else {
+                    _ = ring.readNonInterleaved(left: &left, right: &right, frameCount: quantum, gain: 1.0)
+                    for i in 0..<quantum {
+                        let cur = left[i]
+                        if hasOutput {
+                            maxStep = max(maxStep, abs(cur - prevL))
+                        } else if abs(cur) > 0.001 {
+                            hasOutput = true
+                        }
+                        prevL = cur
+                    }
+                    readTime += Double(quantum) / readRate
+                }
+                let now = max(writeTime, readTime)
+                if now >= nextTick {
+                    nextTick += 1.0
+                    if let action = controller.tick(diagnostics: ring.diagnostics, isRunning: true) {
+                        switch action {
+                        case .updateTargets(let t), .restoreDefaultDueToUnderrun(let t):
+                            #expect(t.targetClampFrames >= floor)
+                            ring.setAdaptiveTargets(targetClamp: t.targetClampFrames, maxClamp: t.maxClampFrames)
+                        }
+                    }
+                }
+            }
+            return (ring, controller, maxStep)
+        }
+
+        let sim0 = runSim(ppm: 0, seconds: 260, quantum: 512)
+        #expect(sim0.ring.diagnostics.underruns == 0)
+        #expect(sim0.maxStep <= 0.12)
+        #expect(sim0.ring.currentTargetClampFrames >= 1024)
+        #expect(sim0.ring.currentTargetClampFrames < 1536)
+
+        let sim100 = runSim(ppm: -100, seconds: 190, quantum: 512)
+        #expect(sim100.ring.diagnostics.underruns == 0)
+        #expect(sim100.maxStep <= 0.12)
+        #expect(sim100.ring.currentTargetClampFrames >= 1024)
+
+        let sim300 = runSim(ppm: -300, seconds: 120, quantum: 256)
+        #expect(sim300.ring.diagnostics.underruns == 0)
+        #expect(sim300.maxStep <= 0.12)
+        #expect(sim300.ring.currentTargetClampFrames >= 512)
     }
 }

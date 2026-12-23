@@ -6,7 +6,7 @@ on:
       runs:
         description: "Number of consecutive test runs"
         required: false
-        default: "20"
+        default: "6"
         type: string
   schedule:
     # Weekly Sunday 09:00 UTC soak run to measure test flakiness
@@ -21,9 +21,9 @@ concurrency:
 
 jobs:
   soak:
-    name: Repeat Test Suite (Xcode 27)
+    name: Repeat Test Suite & TSan (Xcode 27)
     runs-on: xcode-27
-    timeout-minutes: 45
+    timeout-minutes: 60
     steps:
       - name: Checkout repository
         uses: actions/checkout@v5
@@ -50,38 +50,72 @@ jobs:
 
       - name: Run repeated soak iterations
         env:
-          SOAK_RUNS: ${{ inputs.runs || '20' }}
+          SOAK_RUNS: ${{ inputs.runs || '6' }}
           PRISM_SOAK: "1"
+          ITER_TIMEOUT_SECONDS: "900"
         run: |
           pass=0
           fail=0
-          summary_file="soak-summary.md"
           {
             echo "### Soak Summary (\`PRISM_SOAK=1\`)"
             echo "| Run | Status | Duration |"
             echo "| :---: | :---: | ---: |"
-          } > "$summary_file"
+          } >> "$GITHUB_STEP_SUMMARY"
 
           for i in $(seq 1 "$SOAK_RUNS"); do
             echo "=== Soak run $i / $SOAK_RUNS ==="
             iter_log="soak-run-${i}.log"
             iter_start=$SECONDS
-            if swift test --skip-build >"$iter_log" 2>&1; then
+            if perl -e 'alarm shift; exec @ARGV' "$ITER_TIMEOUT_SECONDS" swift test --skip-build >"$iter_log" 2>&1; then
               elapsed=$((SECONDS - iter_start))
               pass=$((pass + 1))
               echo "PASS (${elapsed}s)"
-              echo "| $i | PASS | ${elapsed}s |" >> "$summary_file"
+              echo "| $i | PASS | ${elapsed}s |" >> "$GITHUB_STEP_SUMMARY"
             else
+              rc=$?
               elapsed=$((SECONDS - iter_start))
               fail=$((fail + 1))
-              echo "FAIL (${elapsed}s) — failing lines:"
-              grep -E "✘|Expectation failed|error:" "$iter_log" || tail -n 30 "$iter_log"
-              echo "| $i | FAIL | ${elapsed}s |" >> "$summary_file"
+              if [ "$rc" -eq 142 ]; then
+                echo "TIMEOUT (${elapsed}s after ${ITER_TIMEOUT_SECONDS}s limit)"
+                echo "| $i | TIMEOUT | ${elapsed}s |" >> "$GITHUB_STEP_SUMMARY"
+              else
+                echo "FAIL (${elapsed}s) — failing lines:"
+                grep -E "✘|Expectation failed|error:" "$iter_log" || tail -n 30 "$iter_log"
+                echo "| $i | FAIL | ${elapsed}s |" >> "$GITHUB_STEP_SUMMARY"
+              fi
             fi
           done
 
-          echo "" >> "$summary_file"
-          echo "**Result:** $pass / $SOAK_RUNS passed, $fail failed." >> "$summary_file"
-          cat "$summary_file" >> "$GITHUB_STEP_SUMMARY"
+          {
+            echo ""
+            echo "**Repeat Result:** $pass / $SOAK_RUNS passed, $fail failed."
+          } >> "$GITHUB_STEP_SUMMARY"
           echo "Soak summary: $pass/$SOAK_RUNS passed, $fail failed"
           [ "$fail" -eq 0 ]
+
+      - name: Cache SwiftPM Thread Sanitizer build
+        if: always()
+        uses: actions/cache@v4
+        with:
+          path: .build-tsan
+          key: ${{ runner.os }}-tsan-${{ steps.toolchain.outputs.key }}-${{ hashFiles('Package.swift', 'Sources/**', 'Tests/**') }}
+          restore-keys: |
+            ${{ runner.os }}-tsan-${{ steps.toolchain.outputs.key }}-${{ hashFiles('Package.swift') }}-
+            ${{ runner.os }}-tsan-${{ steps.toolchain.outputs.key }}-
+
+      - name: Run Thread Sanitizer sweep
+        if: always()
+        env:
+          TSAN_OPTIONS: "halt_on_error=1"
+        run: ./.agents/skills/prism-workflow/scripts/tsan_sweep.sh
+
+      - name: Upload soak and TSan logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: soak-logs
+          retention-days: 14
+          if-no-files-found: ignore
+          path: |
+            soak-run-*.log
+            tsan-output*.log
