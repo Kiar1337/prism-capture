@@ -1010,9 +1010,11 @@ inline half3 applyCRTOpticsHalf(half3 displayRGB,
         linearCol = pow(max(displayRGB, half(0.0)), half3(eotfGamma));
     } else {
         float3 c = clamp(float3(displayRGB), 0.0, 1.0);
-        float3 low = pow(c * (1.0 / 12.92), float3(eotfGammaF));
-        float3 high = pow((c + 0.055) * (1.0 / 1.055), float3(2.4 * eotfGammaF));
-        linearCol = half3(select(high, low, c <= 0.04045));
+        // Choosing base and exponent first needs one pow instead of two, with the same result.
+        bool3 isLow = c <= 0.04045;
+        float3 base = select((c + 0.055) * (1.0 / 1.055), c * (1.0 / 12.92), isLow);
+        float3 exponent = select(float3(2.4 * eotfGammaF), float3(eotfGammaF), isLow);
+        linearCol = half3(pow(base, exponent));
     }
 
     if (!FC_HAS_EFFECTS || (flags & 8u) == 0u || u.monochromeIntensity < 0.05) {
