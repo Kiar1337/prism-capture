@@ -20,6 +20,7 @@ extension MetalRenderer {
         presentStateLock.withLock { st in
             st.queue = VSyncQueueGuard()
             st.drawableSize = .zero
+            st.pixelFormat = .invalid
             st.vsyncSkips = 0
             st.renderSkips = 0
             st.pathLabel = "—"
@@ -71,17 +72,7 @@ extension MetalRenderer {
 
     /// Applies all display options in one step (what `MetalVideoView` calls on every update).
     public func apply(_ settings: DisplaySettings, edrHeadroom: Float) {
-        let clampedHeadroom = max(1.0, edrHeadroom)
-        configState.withLock { state in
-            let wasGhosting = state.display.effects.lcdGhostingEnabled
-            state.display = settings
-            state.display.overscanX = min(max(state.display.overscanX, 0), 0.15)
-            state.display.overscanY = min(max(state.display.overscanY, 0), 0.15)
-            if !wasGhosting && state.display.effects.lcdGhostingEnabled {
-                state.ghostingResetGeneration &+= 1
-            }
-            state.edrHeadroom = clampedHeadroom
-        }
+        updateDisplay(edrHeadroom: max(1.0, edrHeadroom)) { $0 = settings }
     }
 
     public func setAspectRatioOverride(_ ratio: AspectRatioOverride) {
@@ -122,16 +113,19 @@ extension MetalRenderer {
 
     /// Mutates the display settings under the lock, clamping overscan and noting when LCD ghosting
     /// is switched on (its history must restart rather than blend in a stale frame).
-    private func updateDisplay(_ change: @Sendable (inout DisplaySettings) -> Void) {
-        configState.withLock { state in
-            let wasGhosting = state.display.effects.lcdGhostingEnabled
+    private func updateDisplay(edrHeadroom: Float? = nil, _ change: @Sendable (inout DisplaySettings) -> Void) {
+        let didChangeEffects = configState.withLock { state in
+            let oldEffects = state.display.effects
             change(&state.display)
             state.display.overscanX = min(max(state.display.overscanX, 0), 0.15)
             state.display.overscanY = min(max(state.display.overscanY, 0), 0.15)
-            if !wasGhosting && state.display.effects.lcdGhostingEnabled {
+            if !oldEffects.lcdGhostingEnabled && state.display.effects.lcdGhostingEnabled {
                 state.ghostingResetGeneration &+= 1
             }
+            if let edrHeadroom { state.edrHeadroom = edrHeadroom }
+            return state.display.effects.changesPicture(from: oldEffects)
         }
+        if didChangeEffects { noteForDelayLog(.effectsChanged) }
     }
 
     public var isHDRSignalDetected: Bool {
@@ -251,6 +245,7 @@ extension MetalRenderer {
         // With VSync on, a source slightly faster than the display makes frames wait in line longer and
         // longer. Leaving out the frame that is one too many keeps the delay down (see VSyncQueueGuard).
         let trackVSyncBuildup = layer.displaySyncEnabled
+        let layerFormat = layer.pixelFormat
         if trackVSyncBuildup {
             let shouldTrim = presentStateLock.withLock { st -> Bool in
                 if st.drawableSize != drawableSize {
@@ -258,6 +253,10 @@ extension MetalRenderer {
                     st.drawableSize = drawableSize
                     st.queue.startOver(sameSource: true)
                     st.delayLog.restart(.sizeChanged, at: startMediaTime)
+                }
+                if st.pixelFormat != layerFormat {
+                    if st.pixelFormat != .invalid { st.queue.didSwitchFormat(at: startMediaTime) }
+                    st.pixelFormat = layerFormat
                 }
                 st.delayLog.didArrive(at: frameArrival)
                 guard st.queue.shouldTrim(arrival: frameArrival, now: startMediaTime) else { return false }

@@ -39,7 +39,11 @@ public final class CaptureEngine {
     }
     public internal(set) var stats = LatencySnapshot()
     public internal(set) var audioPeakLevel: Float = 0
-    public internal(set) var isRecording = false
+    public internal(set) var isRecording = false {
+        didSet {
+            if isRecording != oldValue { renderer?.noteForDelayLog(.recording(started: isRecording)) }
+        }
+    }
     var recordingStartedInHDR = false
     var isSplittingRecordingForHDR = false
     var cancelPendingHDRSplitRestart = false
@@ -174,7 +178,12 @@ public final class CaptureEngine {
 
     static let autoReconnectWindow: Duration = .seconds(10)
 
-    public internal(set) var isReplayBufferActive = false
+    /// Also set to `true` again when Instant Replay restarts.
+    public internal(set) var isReplayBufferActive = false {
+        didSet {
+            if isReplayBufferActive || oldValue { renderer?.noteForDelayLog(.instantReplay(started: isReplayBufferActive)) }
+        }
+    }
     var replayStartedWithAudio = false
     public internal(set) var isSavingReplay = false
     var pendingReplayRestartAfterSave = false

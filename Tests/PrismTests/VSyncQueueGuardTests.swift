@@ -1,3 +1,4 @@
+import CoreVideo
 import Foundation
 import Metal
 import QuartzCore
@@ -285,7 +286,9 @@ struct VSyncQueueGuardTests {
 
     /// macOS as measured with a small program: the app's own line, then one shared by all windows. The shared one gets
     /// longer when macOS misses a refresh and only gets shorter in a refresh for which nothing on the screen changes.
-    static func simulateSharedLine(sourceHz: Double, seconds: Double, hiccupsAt: [Double], isOtherWindowBusy: Bool) -> Result {
+    /// The other window, if any, is busy from `busyFrom` to `busyUntil`.
+    static func simulateSharedLine(sourceHz: Double, seconds: Double, hiccupsAt: [Double], isOtherWindowBusy: Bool,
+                                   busyFrom: Double = 0, busyUntil: Double = .infinity, formatSwitchesAt: [Double] = []) -> Result {
         struct Picture {
             var video: Double?
             var probe: Double?
@@ -297,10 +300,15 @@ struct VSyncQueueGuardTests {
         var shared: [Picture] = []
         var plannedProbe: Double?
         var hiccups = hiccupsAt
+        var switches = formatSwitchesAt
         var frame = 0
         var arrival = 1.0
         var tick = 1.05
         while tick < seconds {
+            if let next = switches.first, tick >= next {
+                switches.removeFirst()
+                queueGuard.didSwitchFormat(at: tick)
+            }
             while arrival <= tick - 0.018 {
                 if queueGuard.shouldTrim(arrival: arrival, now: arrival) {
                     result.trims += 1
@@ -319,7 +327,8 @@ struct VSyncQueueGuardTests {
                     picture.probe = time
                     plannedProbe = nil
                 }
-                if picture.video != nil || picture.probe != nil || isOtherWindowBusy { shared.append(picture) }
+                let isBusy = isOtherWindowBusy && tick >= busyFrom && tick < busyUntil
+                if picture.video != nil || picture.probe != nil || isBusy { shared.append(picture) }
             }
             if let next = hiccups.first, tick >= next {
                 hiccups.removeFirst()
@@ -329,6 +338,7 @@ struct VSyncQueueGuardTests {
                 if let video = picture.video {
                     if tick > 5 { result.delaysMs.append((tick - video) * 1000); result.shownTimes.append(tick) }
                     queueGuard.didShow(arrival: video, shownAt: tick)
+                    result.delayLog.didShow(arrival: video, shownAt: tick, refresh: queueGuard.refreshSeconds)
                 } else if tick > 5 {
                     result.repeats += 1
                 }
@@ -345,6 +355,61 @@ struct VSyncQueueGuardTests {
         #expect(result.middle(from: 130, to: 500) < 18 + 16.7 + 2)
         #expect(result.middle(from: 530, to: 1000) < 18 + 16.7 + 2)
         #expect(result.repeats <= 4)
+    }
+
+    /// As seen live in full screen at 60.6 Hz: macOS misses one or two refreshes when the layer switches to HDR or back.
+    static func simulateFormatSwitches(sourceHz: Double, seconds: Double, at switches: [Double], busySeconds: Double,
+                                       missedRefreshes: Int = 2, isTold: Bool = true) -> Result {
+        simulateSharedLine(
+            sourceHz: sourceHz, seconds: seconds,
+            hiccupsAt: switches.flatMap { Array(repeating: $0 + 0.05, count: missedRefreshes) }, isOtherWindowBusy: true,
+            busyFrom: switches.last ?? 0, busyUntil: (switches.last ?? 0) + busySeconds, formatSwitchesAt: isTold ? switches : []
+        )
+    }
+
+    @Test("After a switch to HDR with a menu still open, the delay is low again soon after the menu is gone", arguments: [
+        60.0, 60.005, 60.02, 60.1, 60.3, 60.6
+    ], [100.0, 103.3, 107.9])
+    func formatSwitchWithMenu(sourceHz: Double, start: Double) {
+        let result = Self.simulateFormatSwitches(sourceHz: sourceHz, seconds: start + 200, at: [start], busySeconds: 8)
+        // It stayed a refresh higher for 62 seconds in real use.
+        #expect(result.middle(from: start + 30, to: start + 60) < 18 + 16.7 + 2)
+        #expect(result.repeats <= 6)
+    }
+
+    @Test("Switching to HDR and back within a minute keeps no refresh in reserve", arguments: [60.0, 60.02, 60.3, 60.6])
+    func formatSwitchBack(sourceHz: Double) {
+        let result = Self.simulateFormatSwitches(sourceHz: sourceHz, seconds: 260, at: [100, 149.6], busySeconds: 0, missedRefreshes: 1)
+        #expect(result.middle(from: 170, to: 260) < 18 + 16.7 + 2)
+    }
+
+    @Test("If macOS stays slow after a switch to HDR, only a few more tries are made", arguments: [60.0, 60.02, 60.1, 60.6])
+    func formatSwitchWhileBusy(sourceHz: Double) {
+        let result = Self.simulateFormatSwitches(sourceHz: sourceHz, seconds: 3700, at: [100], busySeconds: 1e9)
+        let without = Self.simulateFormatSwitches(sourceHz: sourceHz, seconds: 3700, at: [100], busySeconds: 1e9, isTold: false)
+        #expect(result.repeats <= without.repeats + 4)
+    }
+
+    @Test("The renderer tells the guard when the layer switches between SDR and HDR, but not about the first frame")
+    func rendererReportsFormatSwitch() throws {
+        let renderer = try #require(MetalRenderer(useDefaultArchive: false))
+        let layer = CAMetalLayer()
+        layer.drawableSize = CGSize(width: 32, height: 32)
+        renderer.attach(metalLayer: layer)
+        var buffer: CVPixelBuffer?
+        CVPixelBufferCreate(
+            kCFAllocatorDefault, 32, 32, kCVPixelFormatType_32BGRA, [kCVPixelBufferMetalCompatibilityKey: true] as CFDictionary, &buffer
+        )
+        let frame = try #require(buffer)
+        func switchedAt() -> Double { renderer.presentStateLock.withLock { $0.queue.formatSwitchedAt } }
+        renderer.render(pixelBuffer: frame)
+        #expect(switchedAt() == -.infinity)
+        layer.pixelFormat = .rgba16Float
+        renderer.render(pixelBuffer: frame)
+        let first = switchedAt()
+        #expect(first > 0)
+        renderer.render(pixelBuffer: frame)
+        #expect(switchedAt() == first)
     }
 
     @Test("If another window keeps macOS's line full, the tries soon stop", arguments: [60.0, 60.005, 60.02, 60.1])

@@ -68,6 +68,10 @@ struct VSyncQueueGuard: Sendable {
     private static let relapseAfterClearing = 60.0
     private static let firstWaitAfterFailure = 60.0
     private static let longestWaitAfterFailure = 3600.0
+    /// Switching the layer between SDR and HDR often leaves a picture too many in macOS's line. If the first try fails
+    /// (something else may still be animating, such as the menu used for it), the next ones come soon, for this long.
+    private static let quickWaitsAfterSwitch = [4.0, 8, 16]
+    private static let quickTriesSeconds = 60.0
 
     /// Leaving out a frame that only repeats another, without a shorter delay, isn't tried again for this long. macOS then
     /// may need longer than the probes have shown so far. One failure can be bad luck, so the first wait is short, but it grows fast.
@@ -131,6 +135,7 @@ struct VSyncQueueGuard: Sendable {
     private var holdSeconds = DisplayLeadTime.window
     private var isSlow = false
     private var clearing = Clearing()
+    private(set) var formatSwitchedAt = -Double.infinity
     private var cameDownAt = -Double.infinity
 
     /// Leaving out a frame to shorten macOS's own line (see the type's description).
@@ -144,6 +149,8 @@ struct VSyncQueueGuard: Sendable {
         var notBefore = 0.0
         var isWaitingForResult = false
         var failures = 0
+        var quickTriesUntil = -Double.infinity
+        var quickFailures = 0
         var wait = 0.0
         var waitIfHelped = 0.0
         /// No probes until then, and repeated frames say nothing about macOS.
@@ -304,6 +311,9 @@ struct VSyncQueueGuard: Sendable {
             holdSeconds = DisplayLeadTime.window
             isSlow = false
             neededLonger = false
+        } else if sentAt < clearing.quickTriesUntil, clearing.quickFailures < Self.quickWaitsAfterSwitch.count {
+            clearing.wait = Self.quickWaitsAfterSwitch[clearing.quickFailures]
+            clearing.quickFailures += 1
         } else {
             clearing.wait = min(Self.firstWaitAfterFailure * pow(10, Double(clearing.failures)), Self.longestWaitAfterFailure)
             clearing.failures = min(clearing.failures + 1, 8)
@@ -336,6 +346,18 @@ struct VSyncQueueGuard: Sendable {
             fresh.clearing.failures = clearing.failures
         }
         self = fresh
+    }
+
+    /// The layer's pixel format changed (SDR to HDR or back). What was learned still holds, but macOS repeats a frame or two
+    /// meanwhile and is then often slow. Earlier tries to clear its line say nothing about that.
+    mutating func didSwitchFormat(at now: Double) {
+        formatSwitchedAt = now
+        framesToWatch = 0
+        let quietUntil = clearing.quietUntil
+        clearing = Clearing()
+        clearing.notBefore = now + 1
+        clearing.quietUntil = quietUntil
+        clearing.quickTriesUntil = now + Self.quickTriesSeconds
     }
 
     /// After VSync was switched off and on: nothing is in line any more, but what was learned still holds.
@@ -468,7 +490,8 @@ struct VSyncQueueGuard: Sendable {
             // macOS needed longer than measured; the video shows it too.
             learnLeadTime(sentAt: shownAt - delay, delay: min(delay - extraSeconds, leadTime.best + refreshSeconds + 0.002), isGuess: true)
         }
-        if missedRefresh {
+        // Frames repeated by a switch of the format aren't hiccups: they need no refresh in reserve.
+        if missedRefresh, shownAt - formatSwitchedAt > Self.settleSeconds {
             if shownAt - lastTrim < 60, leadTime.isAlwaysLate, !hasRisenSinceTrim,
                delay - refreshSeconds < floorBeforeStall + 0.002 { // Otherwise it had time to spare: a hiccup.
                 needMoreSpareTime(at: shownAt)

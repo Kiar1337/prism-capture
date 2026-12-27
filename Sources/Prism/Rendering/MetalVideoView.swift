@@ -275,7 +275,7 @@ public struct MetalVideoView: NSViewRepresentable {
         renderer?.apply(display, edrHeadroom: view.currentEDRHeadroom())
     }
 
-    private func configureColorLayer(_ layer: CAMetalLayer, in view: MetalCaptureNSView) {
+    func configureColorLayer(_ layer: CAMetalLayer, in view: MetalCaptureNSView) {
         let colorSpaceMode = display.colorSpaceMode
         let useHDR = colorSpaceMode.isHDR || (colorSpaceMode == .auto && hdrSignalDetected)
         view.setHDRActive(useHDR)
@@ -293,6 +293,8 @@ public struct MetalVideoView: NSViewRepresentable {
             PrismLog.render.info(
                 "EDR/HDR layer mode switched: edr=\(useHDR) mode=\(colorSpaceMode.rawValue, privacy: .public) colorSpace=\(String(targetColorSpaceName), privacy: .public)"
             )
+            // Not a restart: an HDR layer needs only a few ms more, so a much higher delay after the switch is worth noting.
+            view.renderer?.noteForDelayLog(.hdr(on: useHDR))
         }
         if layer.pixelFormat != targetPixelFormat {
             layer.pixelFormat = targetPixelFormat

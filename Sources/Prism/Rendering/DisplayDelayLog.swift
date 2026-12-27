@@ -1,6 +1,6 @@
 import Foundation
 
-/// Notes when the VSync delay stays about one refresh higher than it was, and what happened just before.
+/// Notes when the VSync delay stays about one refresh higher than it was, and what happened around that time.
 ///
 /// macOS sometimes holds the frames of a window one refresh longer. This only watches, for the diagnostics
 /// report; it changes nothing about how frames are shown. It keeps no names of other apps or devices.
@@ -15,6 +15,10 @@ struct DisplayDelayLog: Sendable {
         case windowVisible(Bool)
         case frameGap(seconds: Double)
         case rendererBusy
+        case hdr(on: Bool)
+        case effectsChanged
+        case recording(started: Bool)
+        case instantReplay(started: Bool)
 
         /// Only the latest event of each kind is kept.
         fileprivate var kind: Int {
@@ -28,6 +32,10 @@ struct DisplayDelayLog: Sendable {
             case .windowVisible: 6
             case .frameGap: 7
             case .rendererBusy: 8
+            case .hdr: 9
+            case .effectsChanged: 10
+            case .recording: 11
+            case .instantReplay: 12
             }
         }
 
@@ -42,6 +50,10 @@ struct DisplayDelayLog: Sendable {
             case .windowVisible(let isVisible): isVisible ? "window visible again" : "window hidden or covered"
             case .frameGap(let seconds): String(format: "no frames for %.0f ms", seconds * 1000)
             case .rendererBusy: "GPU busy, frame left out"
+            case .hdr(let isOn): isOn ? "HDR picture on" : "HDR picture off"
+            case .effectsChanged: "effects changed"
+            case .recording(let started): started ? "recording started" : "recording stopped"
+            case .instantReplay(let started): started ? "Instant Replay started" : "Instant Replay stopped"
             }
         }
     }
@@ -51,12 +63,50 @@ struct DisplayDelayLog: Sendable {
         let event: Event
     }
 
+    /// How long the frames of a rise took, in a fixed amount of memory.
+    struct Delays: Sendable, Equatable {
+        private(set) var highest = 0.0
+        private(set) var veryLateFrames = 0
+        /// Frames for each 2 ms of delay; the last one also counts everything above.
+        private var counts = SIMD64<UInt32>(repeating: 0)
+        private static let binSeconds = 0.002
+
+        var frames: Int { counts.indices.reduce(0) { $0 + Int(counts[$1]) } }
+
+        /// The middle value, to within 1 ms.
+        var typical: Double {
+            let half = (frames + 1) / 2
+            var counted = 0
+            for index in counts.indices {
+                counted += Int(counts[index])
+                if counted >= half { return min((Double(index) + 0.5) * Self.binSeconds, highest) }
+            }
+            return highest
+        }
+
+        mutating func add(_ delay: Double, isVeryLate: Bool) {
+            highest = max(highest, delay)
+            if isVeryLate { veryLateFrames += 1 }
+            counts[Int(min(delay / Self.binSeconds, 63))] &+= 1
+        }
+
+        mutating func add(_ other: Delays) {
+            highest = max(highest, other.highest)
+            veryLateFrames += other.veryLateFrames
+            counts &+= other.counts
+        }
+    }
+
     /// One stretch of time with a raised delay. Times are media times, delays are in seconds.
     struct Rise: Sendable, Equatable {
         let time: Double
         let leastBefore: Double
-        var highest: Double
+        /// Two refreshes above the least. Frames that take longer are very late.
+        let veryLateAbove: Double
+        var delays: Delays
         let notesBefore: [Note]
+        /// The latest events when the delay was normal again, also those from before the rise.
+        var notesAtEnd: [Note] = []
         var endedAt: Double?
         /// How often it went up again soon after it ended.
         var returns = 0
@@ -69,13 +119,20 @@ struct DisplayDelayLog: Sendable {
     private static let settleSeconds = VSyncQueueGuard.settleSeconds
     /// How long the delay must stay raised, or normal again, before it counts.
     private static let confirmSeconds = 1.0
-    /// The same for a delay that is only just above the normal range.
+    /// The longest time between low delays in a sweep that still counts as normal.
+    private static let sweepSeconds = 3.0
+    private static let lateFrameSeconds = 0.25
+    /// As `confirmSeconds`, for a delay that is only just above the normal range.
     private static let slightRiseSeconds = 20.0
     /// A rise this soon after the last one continues it. When frames need only part of a refresh more (a busy
     /// GPU, say), the top of every normal climb is over the limit, and each would count as a rise.
     private static let returnSeconds = 120.0
     /// A sudden step older than this did not cause the rise.
     private static let stepMemorySeconds = 90.0
+    /// The report leaves out events longer than this before a rise, and before its end.
+    private static let reportedSecondsBefore = 60.0
+    private static let reportedSecondsBeforeEnd = 10.0
+    private static let reportedNotes = 8
 
     private(set) var notes: [Note] = []
     private(set) var rises: [Rise] = []
@@ -89,7 +146,19 @@ struct DisplayDelayLog: Sendable {
     private var lastDelay = 0.0
     private var raisedSince = 0.0
     private var farRaisedSince = 0.0
+    /// Far up at least every few seconds and not low in between.
+    private var sweepRaisedSince = 0.0
+    private var hasSwept = false
+    private var lastFar = 0.0
+    /// Low ones in a row.
+    private var lowFrames = 0
+    private var lastStepUp = 0.0
     private var normalSince = 0.0
+    /// The latest frames well below and above the limit during a rise.
+    private var lastLow = 0.0
+    private var lastHigh = 0.0
+    /// Frames since `raisedSince`, for the rise they may turn out to belong to.
+    private var raisedDelays = Delays()
     /// A rise after a restart is a new one.
     private var hasRestarted = false
     private var step: (time: Double, notes: [Note])?
@@ -116,6 +185,7 @@ struct DisplayDelayLog: Sendable {
         lastDelay = 0
         raisedSince = 0
         farRaisedSince = 0
+        sweepRaisedSince = 0
         step = nil
     }
 
@@ -131,56 +201,90 @@ struct DisplayDelayLog: Sendable {
         let delay = shownAt - arrival
         guard refresh > 0, shownAt > 0, delay.isFinite, delay > 0 else { return }
         if startedAt == 0 { startedAt = shownAt }
+        // Once the delay is up, it may jump about; only the first step says when that began.
         if lastDelay > 0, delay - lastDelay > refresh * 0.6 {
-            step = (shownAt, notes)
+            if farRaisedSince == 0, sweepRaisedSince == 0, !isRaised { step = (shownAt, notes) }
+            lastStepUp = shownAt
         }
+        // Falling back right after a step up was a late frame, not a sweep.
+        let isSweepOver = lastDelay - delay > refresh * 0.6 && shownAt - lastStepUp > Self.lateFrameSeconds
         lastDelay = delay
         guard shownAt - startedAt >= Self.settleSeconds else { return }
         least = min(least, delay)
         highest = max(highest, delay)
 
         if isRaised {
-            rises[rises.count - 1].highest = max(rises[rises.count - 1].highest, delay)
+            rises[rises.count - 1].delays.add(delay, isVeryLate: delay > rises[rises.count - 1].veryLateAbove)
+            // A fast source makes the delay sweep up by a refresh and back every second or two, over the limit each time
+            // if frames now need a few ms more (an HDR picture, say). Low delays that keep coming back end the rise too.
+            if delay < least + refresh * 0.7 { lastLow = shownAt }
             guard delay < least + refresh else {
-                normalSince = 0
+                lastHigh = shownAt
+                if shownAt - lastLow > Self.sweepSeconds { normalSince = 0 }
                 return
             }
-            if normalSince == 0 { normalSince = shownAt }
-            if shownAt - normalSince >= Self.confirmSeconds { endRise(at: normalSince) }
+            if normalSince == 0 {
+                normalSince = shownAt
+                rises[rises.count - 1].notesAtEnd = notes
+            }
+            let isEnough = lastHigh < normalSince
+                ? shownAt - normalSince >= Self.confirmSeconds
+                : shownAt - normalSince >= Self.confirmSeconds * 1.5 && lastLow == shownAt
+            if isEnough { endRise(at: normalSince) }
             return
         }
 
         // With VSync on, a delay up to one refresh above the least is normal. Just above it, only time can tell.
-        guard delay > least + refresh * 1.15 else {
+        // A fast source makes it sweep up by a refresh and back all the time, so there it is raised if it goes far up again
+        // after a sweep without having been low. A few low frames in a row, because a single one says little.
+        let isFar = delay > least + refresh * 1.4
+        lowFrames = delay < least + refresh * 0.7 ? lowFrames + 1 : 0
+        if lowFrames >= 3 || shownAt - lastFar > Self.sweepSeconds { sweepRaisedSince = 0 }
+        if raisedSince == 0, sweepRaisedSince == 0 { raisedDelays = Delays() }
+        if isFar {
+            lastFar = shownAt
+            if farRaisedSince == 0 { farRaisedSince = shownAt }
+            if sweepRaisedSince == 0 {
+                sweepRaisedSince = shownAt
+                hasSwept = false
+            }
+        } else {
+            farRaisedSince = 0
+        }
+        if isSweepOver { hasSwept = true }
+        if delay <= least + refresh * 1.15 {
             raisedSince = 0
-            farRaisedSince = 0
-            return
+        } else if raisedSince == 0 {
+            raisedSince = shownAt
         }
-        if raisedSince == 0 { raisedSince = shownAt }
-        if delay <= least + refresh * 1.4 {
-            farRaisedSince = 0
-        } else if farRaisedSince == 0 {
-            farRaisedSince = shownAt
-        }
-        let isFarRaised = farRaisedSince > 0 && shownAt - farRaisedSince >= Self.confirmSeconds
-        guard isFarRaised || shownAt - raisedSince >= Self.slightRiseSeconds else { return }
+        guard raisedSince > 0 || sweepRaisedSince > 0 else { return }
+        let veryLateAbove = least + refresh * 2
+        raisedDelays.add(delay, isVeryLate: delay > veryLateAbove)
+        guard raisedSince > 0 else { return }
+        let isSweepRaised = isFar && hasSwept && shownAt - sweepRaisedSince >= Self.confirmSeconds
+        let isFarRaised = isFar && shownAt - farRaisedSince >= Self.confirmSeconds
+        guard isSweepRaised || isFarRaised || shownAt - raisedSince >= Self.slightRiseSeconds else { return }
+        let began = sweepRaisedSince > 0 ? min(raisedSince, sweepRaisedSince) : raisedSince
         farRaisedSince = 0
-        if let ended = rises.last?.endedAt, raisedSince - ended < Self.returnSeconds, !hasRestarted {
+        sweepRaisedSince = 0
+        if let ended = rises.last?.endedAt, began - ended < Self.returnSeconds, !hasRestarted {
             rises[rises.count - 1].endedAt = nil
             rises[rises.count - 1].returns += 1
-            rises[rises.count - 1].highest = max(rises[rises.count - 1].highest, delay)
+            rises[rises.count - 1].delays.add(raisedDelays)
             raisedSince = 0
             normalSince = 0
             return
         }
         hasRestarted = false
         // The step up came first; the delay may take a while to climb over the limit after it.
-        let cause = step.flatMap { raisedSince - $0.time < Self.stepMemorySeconds ? $0 : nil }
+        let cause = step.flatMap { began - $0.time < Self.stepMemorySeconds ? $0 : nil }
+        let time = cause?.time ?? began
         rises.append(Rise(
-            time: cause?.time ?? raisedSince,
+            time: time,
             leastBefore: least,
-            highest: delay,
-            notesBefore: cause?.notes ?? notes
+            veryLateAbove: veryLateAbove,
+            delays: raisedDelays,
+            notesBefore: (cause?.notes ?? notes).filter { $0.time <= time }
         ))
         if rises.count > Self.maxRises { rises.removeFirst() }
         totalRises += 1
@@ -189,7 +293,11 @@ struct DisplayDelayLog: Sendable {
     }
 
     private mutating func endRise(at time: Double) {
-        if isRaised { rises[rises.count - 1].endedAt = time }
+        if isRaised {
+            rises[rises.count - 1].endedAt = time
+            // Otherwise they were kept when the delay became normal.
+            if normalSince != time { rises[rises.count - 1].notesAtEnd = notes }
+        }
         normalSince = 0
     }
 
@@ -209,18 +317,36 @@ struct DisplayDelayLog: Sendable {
             ? String(format: "- Range since the last start, size or display change: %.1f to %.1f ms", least * 1000, highest * 1000)
             : "- Range: not measured (needs VSync on and a running source)")
         lines.append("- Raised by about a refresh: \(totalRises == 0 ? "never" : "\(totalRises)×")")
+        func list(_ notes: [Note], _ detail: (Note) -> String) -> String {
+            notes.isEmpty ? "nothing noted" : notes.map { "\($0.event.text) (\(detail($0)))" }.joined(separator: ", ")
+        }
         for rise in rises.reversed() {
             let length = rise.endedAt.map { "for \(span($0 - rise.time))" } ?? "still raised after \(span(now - rise.time))"
             let returns = rise.returns > 0 ? ", on and off (\(rise.returns)× back)" : ""
+            let late = rise.delays.veryLateFrames
             lines.append("  - \(clock(rise.time)): " + String(
-                format: "up to %.1f ms, least before %.1f ms, ", rise.highest * 1000, rise.leastBefore * 1000
-            ) + length + returns)
-            for note in rise.notesBefore.reversed() {
-                lines.append("    - \(span(rise.time - note.time)) before: \(note.event.text)")
+                format: "up to %.1f ms, typically %.0f ms, ", rise.delays.highest * 1000, rise.delays.typical * 1000
+            ) + (late == 0 ? "" : String(
+                format: "%d of %d frames above %.0f ms, ", late, rise.delays.frames, rise.veryLateAbove * 1000
+            )) + String(format: "least before %.1f ms, ", rise.leastBefore * 1000) + length + returns)
+
+            let before = rise.notesBefore.filter { rise.time - $0.time <= Self.reportedSecondsBefore }
+            lines.append("    - Before: " + list(before) { span(rise.time - $0.time) })
+            var during = (rise.endedAt == nil ? notes : rise.notesAtEnd).filter { $0.time > rise.time }
+            var atEnd: [Note] = []
+            if let end = rise.endedAt {
+                atEnd = during.filter { $0.time <= end && end - $0.time <= Self.reportedSecondsBeforeEnd }
+                during.removeAll { $0.time > end || end - $0.time <= Self.reportedSecondsBeforeEnd }
+            }
+            if !during.isEmpty {
+                lines.append("    - During: " + list(during) { "after \(span($0.time - rise.time))" })
+            }
+            if let end = rise.endedAt {
+                lines.append("    - Just before the end: " + list(atEnd) { span(end - $0.time) })
             }
         }
         if !notes.isEmpty {
-            lines.append("- Latest events: " + notes.reversed().map { "\(clock($0.time)) \($0.event.text)" }.joined(separator: ", "))
+            lines.append("- Latest events: " + notes.suffix(Self.reportedNotes).reversed().map { "\(clock($0.time)) \($0.event.text)" }.joined(separator: ", "))
         }
         return lines
     }

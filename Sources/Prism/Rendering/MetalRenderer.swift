@@ -271,7 +271,7 @@ public final class MetalRenderer: Sendable {
     let replayPath: RenderPath
     let previewInFlightSemaphore = DispatchSemaphore(value: 2)
     let presentStateLock = OSAllocatedUnfairLock(
-        initialState: (queue: VSyncQueueGuard(), delayLog: DisplayDelayLog(), drawableSize: CGSize.zero, vsyncSkips: 0, renderSkips: 0, pathLabel: "—", metalFXActive: false)
+        initialState: (queue: VSyncQueueGuard(), delayLog: DisplayDelayLog(), drawableSize: CGSize.zero, pixelFormat: MTLPixelFormat.invalid, vsyncSkips: 0, renderSkips: 0, pathLabel: "—", metalFXActive: false)
     )
     /// Shows macOS's current delay to `presentStateLock`'s queue guard; its layer is added by `MetalCaptureNSView`.
     let presentProbe: PresentProbe?

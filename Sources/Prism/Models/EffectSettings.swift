@@ -313,6 +313,36 @@ public struct EffectSettings: Equatable, Codable, Sendable {
         !activeKinds.isEmpty
     }
 
+    /// Settings of effects that are off don't count, and neither do refreshed bookmarks of the same files.
+    func changesPicture(from old: EffectSettings) -> Bool {
+        self != old && inUse != old.inUse
+    }
+
+    /// Only what the effects that are on use; the rest has its default value.
+    private var inUse: EffectSettings {
+        var used = EffectSettings()
+        for kind in activeKinds {
+            used.setEnabled(kind, true)
+            switch kind {
+            case .crtScanlines: (used.scanlineIntensity, used.scanlineWeight) = (scanlineIntensity, scanlineWeight)
+            case .crtPhosphor: (used.phosphorIntensity, used.phosphorGlow) = (phosphorIntensity, phosphorGlow)
+            case .lcdGrid: used.lcdGridIntensity = lcdGridIntensity
+            case .monochrome: (used.monochromeIntensity, used.monochromeTint) = (monochromeIntensity, monochromeTint)
+            case .vivid: (used.vividIntensity, used.vividContrast) = (vividIntensity, vividContrast)
+            case .picture:
+                (used.pictureBrightness, used.pictureContrast) = (pictureBrightness, pictureContrast)
+                (used.pictureGamma, used.pictureSaturation) = (pictureGamma, pictureSaturation)
+            case .transform:
+                (used.rotationQuarterTurns, used.flipHorizontal, used.flipVertical) = (rotationQuarterTurns, flipHorizontal, flipVertical)
+            case .lcdGhosting: used.ghostingIntensity = ghostingIntensity
+            case .customCubeLUT: (used.customCubeIntensity, used.customCubeLUTPath) = (customCubeIntensity, customCubeLUTPath)
+            case .customMetalShader:
+                (used.customMetalIntensity, used.customMetalShaderPath) = (customMetalIntensity, customMetalShaderPath)
+            }
+        }
+        return used
+    }
+
     public var isQuarterTurnRotated: Bool {
         transformEnabled && ((rotationQuarterTurns & 3) % 2 == 1)
     }
