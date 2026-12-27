@@ -271,8 +271,10 @@ public final class MetalRenderer: Sendable {
     let replayPath: RenderPath
     let previewInFlightSemaphore = DispatchSemaphore(value: 2)
     let presentStateLock = OSAllocatedUnfairLock(
-        initialState: (queue: VSyncQueueGuard(), drawableSize: CGSize.zero, vsyncSkips: 0, renderSkips: 0, pathLabel: "—", metalFXActive: false)
+        initialState: (queue: VSyncQueueGuard(), delayLog: DisplayDelayLog(), drawableSize: CGSize.zero, vsyncSkips: 0, renderSkips: 0, pathLabel: "—", metalFXActive: false)
     )
+    /// Shows macOS's current delay to `presentStateLock`'s queue guard; its layer is added by `MetalCaptureNSView`.
+    let presentProbe: PresentProbe?
     let hasLoggedFirstPreviewFrame = OSAllocatedUnfairLock(initialState: false)
     let renderStartTime = CFAbsoluteTimeGetCurrent()
     let configState = OSAllocatedUnfairLock(initialState: ConfigState())
@@ -288,6 +290,7 @@ public final class MetalRenderer: Sendable {
         }
         commandQueue.label = "com.prism.metal.preview"
         offscreenCommandQueue.label = "com.prism.metal.offscreen"
+        self.presentProbe = PresentProbe(device: device)
         self.isMetalFXSupported = MTLFXSpatialScalerDescriptor.supportsDevice(device)
         self.archiveStore = customArchiveStore ?? (useDefaultArchive ? PipelineArchiveStore(device: device) : nil)
         let snapshotCIContext = CIContext(mtlDevice: device, options: [.cacheIntermediates: false])

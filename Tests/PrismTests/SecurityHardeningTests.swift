@@ -209,7 +209,8 @@ struct SecurityHardeningTests {
             replaySuspendedForMemory: false,
             nonDefaultSettings: ["scalingFilter=MetalFX"],
             isFullScreen: true,
-            vsyncEnabled: false
+            vsyncEnabled: false,
+            displayDelayLines: ["- Raised by about a refresh: never"]
         )
 
         let pb = NSPasteboard.withUniqueName()
@@ -222,6 +223,7 @@ struct SecurityHardeningTests {
         #expect(maskedReport.contains("## Active Source & Signal"))
         #expect(maskedReport.contains("## Telemetry & Audio"))
         #expect(maskedReport.contains("## Recording & Replay"))
+        #expect(maskedReport.contains("## Screen Delay with VSync\n- Raised by about a refresh: never"))
         #expect(maskedReport.contains("## Non-Default Settings"))
         #expect(maskedReport.contains("## Recent Logs (Last 15 min)"))
         #expect(pb.string(forType: .string) == nil)

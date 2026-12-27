@@ -187,6 +187,7 @@ public enum DiagnosticsReportBuilder {
         public let isFullScreen: Bool
         public let vsyncEnabled: Bool
         public let soundLatency: SoundLatency
+        public let displayDelayLines: [String]
 
         public init(
             appVersion: String,
@@ -229,7 +230,8 @@ public enum DiagnosticsReportBuilder {
             nonDefaultSettings: [String],
             isFullScreen: Bool = false,
             vsyncEnabled: Bool = false,
-            soundLatency: SoundLatency = SoundLatency()
+            soundLatency: SoundLatency = SoundLatency(),
+            displayDelayLines: [String] = []
         ) {
             self.appVersion = appVersion
             self.buildNumber = buildNumber
@@ -272,6 +274,7 @@ public enum DiagnosticsReportBuilder {
             self.isFullScreen = isFullScreen
             self.vsyncEnabled = vsyncEnabled
             self.soundLatency = soundLatency
+            self.displayDelayLines = displayDelayLines
         }
     }
 
@@ -335,7 +338,8 @@ public enum DiagnosticsReportBuilder {
             nonDefaultSettings: diffSettings(display: settings.display, recording: engine.recordingConfig),
             isFullScreen: NSApplication.shared.windows.contains { $0.isVisible && $0.styleMask.contains(.fullScreen) },
             vsyncEnabled: settings.display.vsyncEnabled,
-            soundLatency: engine.audioEngine.soundLatency
+            soundLatency: engine.audioEngine.soundLatency,
+            displayDelayLines: engine.renderer?.displayDelayReport() ?? []
         )
     }
 
@@ -384,6 +388,11 @@ public enum DiagnosticsReportBuilder {
         let rd = snapshot.replayDrops
         lines.append("- Replay Drops: total=\(rd.total) (backlog=\(rd.backlogCap), sparePrep=\(rd.sparePreparing), sink=\(rd.sinkNotReady), backpressure=\(rd.encoderBackpressure), mismatch=\(rd.writerMismatch), nonMonotonic=\(rd.nonMonotonicPTS), gpu=\(rd.gpuFailed))")
         lines.append("")
+        if !snapshot.displayDelayLines.isEmpty {
+            lines.append("## Screen Delay with VSync")
+            lines.append(contentsOf: snapshot.displayDelayLines)
+            lines.append("")
+        }
         lines.append("## Recording & Replay")
         lines.append("- Recording: \(snapshot.isRecording ? "Active" : "Idle") | Codec: \(snapshot.recordingCodec) | Bitrate: \(snapshot.recordingBitrateMbps) Mbps | Effects: \(snapshot.recordingIncludesEffects ? "On" : "Off") | Audio: \(snapshot.recordingIncludesAudio ? "On" : "Off")")
         lines.append("- Instant Replay: \(snapshot.replayEnabled ? "Enabled (\(snapshot.replayDurationSeconds)s)" : "Disabled")\(snapshot.replaySuspendedForMemory ? " [Paused: Memory Pressure]" : "")")

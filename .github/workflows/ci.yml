@@ -16,7 +16,7 @@ concurrency:
 jobs:
   guardrails:
     name: Static Guardrails & Hygiene
-    runs-on: xcode-27
+    runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
       - name: Checkout repository
@@ -29,7 +29,7 @@ jobs:
     name: Unit, GPU & Demo Tests (Xcode 27)
     needs: guardrails
     runs-on: xcode-27
-    timeout-minutes: 15
+    timeout-minutes: 25
     steps:
       - name: Checkout repository
         uses: actions/checkout@v5
@@ -101,7 +101,7 @@ jobs:
     name: Release App Bundle & Verify (Xcode 27)
     needs: guardrails
     runs-on: xcode-27
-    timeout-minutes: 15
+    timeout-minutes: 25
     steps:
       - name: Checkout repository
         uses: actions/checkout@v5

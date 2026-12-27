@@ -109,7 +109,7 @@ flowchart TD
 
     REND --> R1["MetalRenderer*.swift (Core, Preview, FrameEncoding, PassHelpers, Offscreen & Assets) + PipelineArchiveStore.swift"]
     REND --> R2["Shaders.metal (YUV unpack, CRT/LCD/Picture, HDR/EDR, Ghosting)"]
-    REND --> R3["MetalVideoView.swift / VSyncQueueGuard.swift (CAMetalLayer colorspace, VSync queue & EDR)"]
+    REND --> R3["MetalVideoView.swift / VSyncQueueGuard.swift / PresentProbe.swift / DisplayDelayLog.swift (CAMetalLayer colorspace, VSync queue & EDR)"]
     REND --> R4["CubeLUTParser.swift (3D .cube LUT parser & 3D texture upload)"]
 
     MODD --> M1["DisplaySettings.swift / EffectSettings.swift / RecordingConfig.swift"]

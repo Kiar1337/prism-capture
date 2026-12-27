@@ -113,7 +113,7 @@ Encoding runs asynchronously on dedicated queues so live preview stays responsiv
   - A number turns red only when it stays really bad for 5 seconds, and goes back to normal once it recovers.
 - **Notifications:** Warnings, errors, saved files, and copied frames appear in the top-right corner and leave after 8.5 seconds. Point at one to keep it, or close it with **×**. If capture failed, the reason stays in place of the picture.
 - **Debug Telemetry:** Toggle under *View* or Settings for 3-second peaks, skipped frames, the sound buffer and sample rate, and signal details. Counters appear only once they are above zero: `Mailbox Skips`, `VSync Trim`, `Render Skips`, `Not Shown` (frames macOS never displayed; counts up normally while the preview is covered), `Underruns`, `Overflows`, `Drift Trims`, and `Rewinds`.
-- **Settings (`⌘,`):** Theme (*Auto / Dark / Light*), **Accent Color**, **Animated Home Backdrop**, **Keep Display Awake** (`⌥⌘K`), Automatic Latency Compensator, HUD/Debug/Float defaults, **Start Captures in Full Screen**, **Sources** visibility tab, Instant Replay, Screenshot/Recording defaults, and **Advanced** (**Adaptive Audio Ring Buffer** experimental toggle, **Measure Latency…** — see below, and **Copy Diagnostics…**).
+- **Settings (`⌘,`):** Theme (*Auto / Dark / Light*), **Accent Color**, **Animated Home Backdrop**, **Keep Display Awake** (`⌥⌘K`), Automatic Latency Compensator, HUD/Debug/Float defaults, **Start Captures in Full Screen**, **Sources** visibility tab, Instant Replay, Screenshot/Recording defaults, and **Advanced** (**Adaptive Audio Ring Buffer** experimental toggle, **Measure Latency…** — see below, and **Copy Diagnostics…**, which also lists when the VSync delay went up by about a refresh and what happened just before).
 - **Measure Latency… (Settings → Advanced):**
   - **Prism's own delay:** shown live, no setup needed.
   - **Total delay with a cable:** connect your Mac's video output (usually through a USB-C to HDMI adapter) to the capture card's HDMI input, set that display to extend, and start the test. A gray square flashes twice a second for about 10 seconds; press `Esc` anytime to stop. The test stops early if the card doesn't see the display.
@@ -143,6 +143,6 @@ Encoding runs asynchronously on dedicated queues so live preview stays responsiv
 - **Card not listed:** Check *System Settings → Privacy & Security → Camera*, reconnect USB, and press `⌘R`.
 - **Orange `USB 2.0` badge or low FPS:** Plug directly into a USB-C / Thunderbolt port with a 5 Gbps+ data cable.
 - **Washed-out grays or crushed blacks:** Switch **Color Range** between *Limited* and *Full* in **Display**.
-- **Higher Screen delay in a window:** With VSync on, macOS sometimes shows every frame one refresh later (about 16 ms). Going to full screen and back can end it.
+- **Higher Screen delay in a window:** With VSync on, macOS sometimes shows every frame one refresh later (about 16 ms). Prism tries to end this by leaving out a single frame, which only works while nothing else on the screen is moving. If it lasts, pause other animations or videos, or go to full screen and back.
 - **Audio ahead of video:** Increase **Audio Sync Delay** (`0–250 ms`) in **Audio**.
 - **No audio:** Check Microphone permission, verify **Input Device** isn't *None*, and unmute (`⌘⇧M`).

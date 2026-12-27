@@ -44,10 +44,26 @@ public final class MetalCaptureNSView: NSView {
         return layer
     }
 
-    public weak var renderer: MetalRenderer?
+    public weak var renderer: MetalRenderer? {
+        didSet {
+            // The probe has to be on screen with the video from the first frame on (see `PresentProbe`).
+            guard let probeLayer = renderer?.presentProbe?.layer, let layer, probeLayer.superlayer !== layer else { return }
+            layer.addSublayer(probeLayer)
+            probeLayer.isHidden = metalLayer?.displaySyncEnabled == false
+        }
+    }
+
+    /// Nothing is measured without VSync, so the probe doesn't lie over the video then.
+    func setVSync(_ isOn: Bool) {
+        metalLayer?.displaySyncEnabled = isOn
+        renderer?.presentProbe?.layer.isHidden = !isOn
+    }
+
     private nonisolated(unsafe) var windowScreenObserver: NSObjectProtocol?
     private nonisolated(unsafe) var screenParamsObserver: NSObjectProtocol?
+    private nonisolated(unsafe) var delayLogObservers: [NSObjectProtocol] = []
     private var edrRefreshTask: Task<Void, Never>?
+    private var displayMode: DisplayMode?
     private var isHDRActive = false
 
     deinit {
@@ -57,6 +73,7 @@ public final class MetalCaptureNSView: NSView {
         if let observer = screenParamsObserver {
             NotificationCenter.default.removeObserver(observer)
         }
+        delayLogObservers.forEach(NotificationCenter.default.removeObserver)
         edrRefreshTask?.cancel()
     }
 
@@ -64,13 +81,14 @@ public final class MetalCaptureNSView: NSView {
         super.viewDidMoveToWindow()
         removeScreenObservers()
         if let window {
+            displayMode = window.screen.map(DisplayMode.init)
             windowScreenObserver = NotificationCenter.default.addObserver(
                 forName: NSWindow.didChangeScreenNotification,
                 object: window,
                 queue: .main
             ) { [weak self] _ in
                 MainActor.assumeIsolated {
-                    self?.renderer?.relearnVSyncTiming()
+                    self?.relearnIfDisplayChanged()
                     self?.refreshEDRHeadroom()
                 }
             }
@@ -84,8 +102,58 @@ public final class MetalCaptureNSView: NSView {
                 }
             }
             refreshEDRHeadroom()
+            observeForDelayLog(window)
         }
         updateEDRRefreshTimer()
+    }
+
+    /// macOS also posts `didChangeScreenNotification` when the window is still on the same display (seen on an iMac
+    /// without a second one). Starting over then would throw away what is known about the display.
+    private func relearnIfDisplayChanged() {
+        guard let screen = window?.screen else { return }
+        let current = DisplayMode(screen)
+        defer { displayMode = current }
+        guard let displayMode, displayMode != current else { return }
+        renderer?.relearnVSyncTiming(because: .displayChanged)
+    }
+
+    /// What the VSync timing depends on.
+    struct DisplayMode: Equatable {
+        let number: UInt32?
+        let size: CGSize
+        let scale: CGFloat
+        let framesPerSecond: Int
+
+        @MainActor init(_ screen: NSScreen) {
+            number = (screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value
+            size = screen.frame.size
+            scale = screen.backingScaleFactor
+            framesPerSecond = screen.maximumFramesPerSecond
+        }
+    }
+
+    /// Tells the delay log about changes that WindowServer reacts to.
+    private func observeForDelayLog(_ window: NSWindow) {
+        func observe(
+            _ name: Notification.Name, _ object: AnyObject?,
+            _ event: @escaping @MainActor (MetalCaptureNSView) -> DisplayDelayLog.Event
+        ) {
+            delayLogObservers.append(NotificationCenter.default.addObserver(
+                forName: name, object: object, queue: .main
+            ) { [weak self] _ in
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    self.renderer?.noteForDelayLog(event(self))
+                }
+            })
+        }
+        observe(NSWindow.didEnterFullScreenNotification, window) { _ in .fullScreen(entered: true) }
+        observe(NSWindow.didExitFullScreenNotification, window) { _ in .fullScreen(entered: false) }
+        observe(NSWindow.didChangeOcclusionStateNotification, window) {
+            .windowVisible($0.window?.occlusionState.contains(.visible) ?? false)
+        }
+        observe(NSApplication.didBecomeActiveNotification, nil) { _ in .appActive(true) }
+        observe(NSApplication.didResignActiveNotification, nil) { _ in .appActive(false) }
     }
 
     public func setHDRActive(_ active: Bool) {
@@ -107,6 +175,8 @@ public final class MetalCaptureNSView: NSView {
     }
 
     private func removeScreenObservers() {
+        delayLogObservers.forEach(NotificationCenter.default.removeObserver)
+        delayLogObservers = []
         if let observer = windowScreenObserver {
             NotificationCenter.default.removeObserver(observer)
             windowScreenObserver = nil
@@ -180,7 +250,7 @@ public struct MetalVideoView: NSViewRepresentable {
         let view = MetalCaptureNSView()
         view.renderer = renderer
         if let layer = view.metalLayer {
-            layer.displaySyncEnabled = display.vsyncEnabled
+            view.setVSync(display.vsyncEnabled)
             renderer?.attach(metalLayer: layer)
             configureColorLayer(layer, in: view)
         }
@@ -192,8 +262,8 @@ public struct MetalVideoView: NSViewRepresentable {
         nsView.renderer = renderer
         if let layer = nsView.metalLayer {
             if layer.displaySyncEnabled != display.vsyncEnabled {
-                layer.displaySyncEnabled = display.vsyncEnabled
-                nsView.renderer?.relearnVSyncTiming()
+                nsView.setVSync(display.vsyncEnabled)
+                nsView.renderer?.relearnVSyncTiming(because: .vsync(on: display.vsyncEnabled))
             }
             configureColorLayer(layer, in: nsView)
         }

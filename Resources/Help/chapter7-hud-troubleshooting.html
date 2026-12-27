@@ -44,7 +44,7 @@
         <li><strong>Behavior:</strong> <strong>Keep Display Awake</strong> (<kbd>&#8997;&#8984;K</kbd>), <strong>Automatic Latency Compensator</strong>, HUD/Debug defaults, <strong>Float on Top</strong>, and <strong>Start Captures in Full Screen</strong>.</li>
         <li><strong>Sources:</strong> Show or hide video sources from Home and the control bar without affecting presets or active capture.</li>
         <li><strong>Capture Defaults:</strong> Codec, bitrate, screenshot format, <em>Apply Filters &amp; Color</em> toggles, Replay duration, and Save Folder.</li>
-        <li><strong>Advanced:</strong> Experimental <strong>Adaptive Audio Ring Buffer</strong> (keeps only about 11&nbsp;ms of sound in reserve when the card delivers steadily; off by default), <strong>Measure Latency&hellip;</strong> (Prism's own delay live; total delay with a cable from your Mac's video output to the capture card &mdash; <em>a gray square flashes twice a second for about 10&nbsp;s; press <kbd>Esc</kbd> anytime to stop</em> &mdash; or total delay with a console by filming the passthrough TV and Prism together at 240&nbsp;fps), and <strong>Copy Diagnostics&hellip;</strong> (privacy-scrubbed support report).</li>
+        <li><strong>Advanced:</strong> Experimental <strong>Adaptive Audio Ring Buffer</strong> (keeps only about 11&nbsp;ms of sound in reserve when the card delivers steadily; off by default), <strong>Measure Latency&hellip;</strong> (Prism's own delay live; total delay with a cable from your Mac's video output to the capture card &mdash; <em>a gray square flashes twice a second for about 10&nbsp;s; press <kbd>Esc</kbd> anytime to stop</em> &mdash; or total delay with a console by filming the passthrough TV and Prism together at 240&nbsp;fps), and <strong>Copy Diagnostics&hellip;</strong> (privacy-scrubbed support report, which also lists when the VSync delay went up by about a refresh and what happened just before).</li>
     </ul>
 
     <h2>Keyboard Shortcuts</h2>
@@ -78,7 +78,7 @@
         <li><strong>Card not listed:</strong> Check <em>System Settings &rarr; Privacy &amp; Security &rarr; Camera</em>, reconnect USB, and press <kbd>&#8984;R</kbd>.</li>
         <li><strong>Orange <code>USB 2.0</code> badge or low FPS:</strong> Plug directly into a USB-C / Thunderbolt port with a 5 Gbps+ data cable.</li>
         <li><strong>Washed-out grays or crushed blacks:</strong> Switch <strong>Color Range</strong> between <em>Limited (16&ndash;235)</em> and <em>Full (0&ndash;255)</em> in <strong>Display</strong>.</li>
-        <li><strong>Higher Screen delay in a window:</strong> With VSync on, macOS sometimes shows every frame one refresh later (about 16 ms). Going to full screen and back can end it.</li>
+        <li><strong>Higher Screen delay in a window:</strong> With VSync on, macOS sometimes shows every frame one refresh later (about 16 ms). Prism tries to end this by leaving out a single frame, which only works while nothing else on the screen is moving. If it lasts, pause other animations or videos, or go to full screen and back.</li>
         <li><strong>Audio ahead of video:</strong> Increase <strong>Audio Sync Delay</strong> (<code>0&ndash;250 ms</code>) in <strong>Audio</strong>.</li>
         <li><strong>No audio:</strong> Check Microphone permission, verify <strong>Input Device</strong> isn&rsquo;t <em>None</em>, and unmute (<kbd>&#8679;&#8984;M</kbd>).</li>
     </ul>

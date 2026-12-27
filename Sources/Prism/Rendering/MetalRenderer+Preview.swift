@@ -33,15 +33,37 @@ extension MetalRenderer {
         presentStateLock.withLock { ($0.vsyncSkips, $0.renderSkips, $0.pathLabel, $0.metalFXActive) }
     }
 
-    /// Resets VSync queue timing so lead times and refresh rate are re-learned after a display change or VSync toggle.
-    func relearnVSyncTiming() {
-        presentStateLock.withLock { $0.queue = VSyncQueueGuard() }
+    /// Resets VSync queue timing so lead times and refresh rate are re-learned after a display change.
+    /// A VSync toggle only empties the queue; what is known about the display still holds.
+    func relearnVSyncTiming(because event: DisplayDelayLog.Event) {
+        let now = CACurrentMediaTime()
+        presentStateLock.withLock { st in
+            if case .vsync = event {
+                st.queue.restartQueue()
+            } else {
+                st.queue.startOver(sameSource: true)
+            }
+            st.delayLog.restart(event, at: now)
+        }
+    }
+
+    /// Something that may matter if the delay goes up soon (see `DisplayDelayLog`).
+    func noteForDelayLog(_ event: DisplayDelayLog.Event) {
+        let now = CACurrentMediaTime()
+        presentStateLock.withLock { $0.delayLog.note(event, at: now) }
+    }
+
+    func displayDelayReport() -> [String] {
+        let log = presentStateLock.withLock { $0.delayLog }
+        return log.reportLines(now: CACurrentMediaTime())
     }
 
     /// Resets the VSync Trim and Render Skips counters (called when a capture session starts).
     public func resetVSyncSkipCount() {
+        let now = CACurrentMediaTime()
         presentStateLock.withLock { st in
-            st.queue = VSyncQueueGuard()
+            st.queue.startOver(sameSource: false)
+            st.delayLog.restart(.captureStarted, at: now)
             st.vsyncSkips = 0
             st.renderSkips = 0
         }
@@ -198,7 +220,11 @@ extension MetalRenderer {
         // Non-blocking in-flight cap: if 2 GPU frames are still executing, drop this frame
         // immediately rather than piling up command buffers and building GPU latency.
         guard previewInFlightSemaphore.wait(timeout: .now()) == .success else {
-            presentStateLock.withLock { $0.renderSkips += 1 }
+            let now = CACurrentMediaTime()
+            presentStateLock.withLock { st in
+                st.renderSkips += 1
+                st.delayLog.note(.rendererBusy, at: now)
+            }
             return nil
         }
         var semaphoreTransferred = false
@@ -230,8 +256,10 @@ extension MetalRenderer {
                 if st.drawableSize != drawableSize {
                     // Full screen and windows need different lead times, so learn it again.
                     st.drawableSize = drawableSize
-                    st.queue = VSyncQueueGuard()
+                    st.queue.startOver(sameSource: true)
+                    st.delayLog.restart(.sizeChanged, at: startMediaTime)
                 }
+                st.delayLog.didArrive(at: frameArrival)
                 guard st.queue.shouldTrim(arrival: frameArrival, now: startMediaTime) else { return false }
                 st.vsyncSkips += 1
                 return true
@@ -340,8 +368,27 @@ extension MetalRenderer {
             semaphoreTransferred = true
 
             if trackVSyncBuildup {
-                presentStateLock.withLock { st in
-                    st.queue.didCommit(arrival: frameArrival, now: startMediaTime)
+                let commitNow = CACurrentMediaTime()
+                let decision = presentStateLock.withLock { st -> (isTooLate: Bool, probe: (time: Double, refresh: Double)?) in
+                    if st.queue.missesDeadline(arrival: frameArrival, now: commitNow) {
+                        st.vsyncSkips += 1
+                        return (true, nil)
+                    }
+                    st.queue.didCommit(arrival: frameArrival, now: commitNow)
+                    let probe = st.queue.nextProbe(now: commitNow).map { ($0, st.queue.refreshSeconds) }
+                    return (false, probe)
+                }
+                if decision.isTooLate {
+                    // Still rendered, because effects such as ghosting build on the previous frame; just not shown.
+                    commandBuffer.commit()
+                    CVMetalTextureCacheFlush(pathState.textureCache, 0)
+                    return nil
+                }
+                if let probe = decision.probe {
+                    let presentLock = presentStateLock
+                    presentProbe?.send(at: probe.time, refresh: probe.refresh) { sentAt, shownAt in
+                        presentLock.withLock { $0.queue.didProbe(sentAt: sentAt, shownAt: shownAt) }
+                    }
                 }
             }
             if trackVSyncBuildup || onPresented != nil {
@@ -351,6 +398,9 @@ extension MetalRenderer {
                     if trackVSyncBuildup {
                         presentLock.withLock { st in
                             st.queue.didShow(arrival: frameArrival, shownAt: shownAt)
+                            st.delayLog.didShow(
+                                arrival: frameArrival, shownAt: shownAt, refresh: st.queue.refreshSeconds
+                            )
                         }
                     }
                     onPresented?(shownAt, frameArrival)
