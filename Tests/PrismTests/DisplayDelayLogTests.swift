@@ -2,6 +2,7 @@ import Foundation
 import Testing
 @testable import Prism
 
+@SimulationActor
 @Suite("Screen delay log")
 struct DisplayDelayLogTests {
     /// Frames shown with the given delays, one per 60 Hz refresh.

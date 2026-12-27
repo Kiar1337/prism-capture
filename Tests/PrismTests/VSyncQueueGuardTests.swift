@@ -4,7 +4,17 @@ import QuartzCore
 import Testing
 @testable import Prism
 
+/// Runs long simulations on a thread of their own. On Swift's shared threads they keep all other tests waiting, on a Mac with
+/// few cores for up to a minute.
+@globalActor
+actor SimulationActor {
+    static let shared = SimulationActor()
+    private let queue = DispatchSerialQueue(label: "com.prism.tests.simulations")
+    nonisolated var unownedExecutor: UnownedSerialExecutor { queue.asUnownedSerialExecutor() }
+}
+
 // One at a time: the simulations take all cores otherwise, and tests with a time limit run at the same time.
+@SimulationActor
 @Suite("VSync frame queue", .serialized)
 struct VSyncQueueGuardTests {
     struct Result {

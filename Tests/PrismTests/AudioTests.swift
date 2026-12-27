@@ -399,6 +399,15 @@ extension PrismTests {
     }
 }
 
+/// The same as `SimulationActor`, on a second thread so that both can run at once.
+@globalActor
+actor AudioSimulationActor {
+    static let shared = AudioSimulationActor()
+    private let queue = DispatchSerialQueue(label: "com.prism.tests.audio-simulations")
+    nonisolated var unownedExecutor: UnownedSerialExecutor { queue.asUnownedSerialExecutor() }
+}
+
+@AudioSimulationActor
 @Suite("Prism Audio Long-Running Simulation Tests", .timeLimit(.minutes(5)))
 struct AudioSimulationTests {
     @Test("AudioRingBuffer defaults to 1536/1920 for lowest latency and conceals slow-clock drift without clicks")
