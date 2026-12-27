@@ -54,7 +54,13 @@ jobs:
       - name: Run standard Swift test suite
         run: |
           set -o pipefail
-          swift test | tee test-output.log
+          swift test --skip VSyncQueueGuardTests | tee test-output.log
+
+      - name: Run VSync simulations
+        if: ${{ !cancelled() }}
+        run: |
+          set -o pipefail
+          swift test --skip-build --filter VSyncQueueGuardTests | tee simulation-test-output.log
 
       - name: Cache SwiftPM PRISM_DEMO build
         uses: actions/cache@v4
@@ -77,7 +83,7 @@ jobs:
           import pathlib, re
 
           print("### Test Summary")
-          for label, filename in [("Standard Suite", "test-output.log"), ("PRISM_DEMO Suite", "demo-test-output.log")]:
+          for label, filename in [("Standard Suite", "test-output.log"), ("VSync Simulations", "simulation-test-output.log"), ("PRISM_DEMO Suite", "demo-test-output.log")]:
               p = pathlib.Path(filename)
               if not p.is_file():
                   continue
