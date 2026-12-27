@@ -2,10 +2,13 @@
 """Repository, bundle, and asset hygiene check for Project Prism.
 
 Checks tracked/staged repository files and built `.app` bundles for:
-  - Machine-specific paths (/Users/..., /home/..., C:\\Users\\...)
+  - Machine-specific paths (/Users/..., /home/..., C:\\Users\\..., per-user temp folders), also in file names, link targets and UTF-16 text
   - Local username / $HOME / workspace folder strings
+  - Words listed in $PRISM_HYGIENE_PRIVATE_WORDS (separated by commas). CI can't know your local username, so set it there as a secret
   - Email addresses, private keys, API tokens, and hardcoded signing identities
-  - PNG metadata chunks (eXIf, tEXt, iTXt, zTXt, tIME), JPEG EXIF/XMP/COM segments, and JPEG XL ISOBMFF metadata boxes (Exif, xml , jumb, brob)
+  - Files that .gitignore excludes but that were added anyway (audit notes, tool state, builds)
+  - PNG metadata chunks (eXIf, tEXt, iTXt, zTXt, tIME), JPEG EXIF/XMP/COM segments, JPEG XL ISOBMFF metadata boxes (Exif, xml , jumb, brob),
+    and metadata in HEIC, AVIF, MP4, MOV, WebP, GIF and TIFF files, whatever the file name ends with
   - SVG <metadata> blocks and local URIs
   - Swift PrismLog calls that mark file paths/device names/errors as `privacy: .public`
   - .DS_Store files, Mach-O debug-map path symbols, and Finder/capture xattrs
@@ -19,6 +22,7 @@ screen-capture extended attributes.
 from __future__ import annotations
 
 import argparse
+import codecs
 import ctypes
 import ctypes.util
 import os
@@ -70,16 +74,22 @@ ALLOWED_PLACEHOLDER_PATHS = {
 
 SELF_REL = ".agents/skills/prism-workflow/scripts/check_hygiene.py"
 
-HOME_PATH_RE = re.compile(rb"/(?:Users|home)/[A-Za-z0-9._-]+|[A-Za-z]:\\Users\\[A-Za-z0-9._-]+")
+HOME_PATH_RE = re.compile(
+    rb"/(?:Users|home)/[A-Za-z0-9._-]+|[A-Za-z]:\\Users\\[A-Za-z0-9._-]+"
+    rb"|%2F(?:Users|home)%2F[A-Za-z0-9._-]+|/var/folders/[A-Za-z0-9_+]{2}/[A-Za-z0-9_+]{6,}"
+)
 EMAIL_RE = re.compile(rb"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
 SECRET_PATTERNS = [
     ("private key", re.compile(rb"BEGIN [A-Z0-9 ]*PRIVATE KEY")),
-    ("GitHub token", re.compile(rb"\b(?:ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})\b")),
+    ("GitHub token", re.compile(rb"\b(?:gh[oprsu]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})\b")),
     ("Google API key", re.compile(rb"\bAIza[0-9A-Za-z_-]{30,}\b")),
-    ("OpenAI/Stripe-style secret key", re.compile(rb"\bsk-(?:live|test|proj)?-?[A-Za-z0-9]{20,}\b")),
-    ("AWS access key", re.compile(rb"\bAKIA[0-9A-Z]{16}\b")),
+    # OpenAI (`sk-`, `sk-proj-`) and Anthropic (`sk-ant-`). A digit is required so that hyphenated words don't match.
+    ("OpenAI/Anthropic-style secret key", re.compile(rb"\bsk-(?=[A-Za-z_-]*[0-9])[A-Za-z0-9_-]{20,}")),
+    ("Stripe secret key", re.compile(rb"\b[rs]k_(?:live|test)_[A-Za-z0-9]{20,}")),
+    ("Slack token", re.compile(rb"\bxox[abeoprs]-[A-Za-z0-9-]{10,}")),
+    ("AWS access key", re.compile(rb"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b")),
 ]
-SIGNING_ID_RE = re.compile(rb"(?:Developer ID (?:Application|Installer)|Apple Development):\s*[^\n\"']+")
+SIGNING_ID_RE = re.compile(rb"(?:Developer ID (?:Application|Installer)|Apple Development|Apple Distribution):\s*[^\n\"']+")
 
 PRISM_LOG_SENSITIVE_PUBLIC_RE = re.compile(
     r"PrismLog\.[A-Za-z0-9_]+\.[A-Za-z0-9_]+\s*\((?:[^()]|\([^()]*\))*?"
@@ -89,8 +99,8 @@ PRISM_LOG_SENSITIVE_PUBLIC_RE = re.compile(
 )
 
 
-def detect_host_identifiers(root: pathlib.Path) -> tuple[str | None, str | None, str | None]:
-    """Return (home_dir, username, parent_workspace_dir) worth checking on this host."""
+def detect_host_identifiers(root: pathlib.Path) -> tuple[str | None, list[str], str | None]:
+    """Return (home_dir, username and other private words, parent_workspace_dir) worth checking on this host."""
     home = os.environ.get("HOME") or ""
     if home and (home.startswith("/Users/") or home.startswith("/home/")):
         home_check: str | None = home
@@ -103,7 +113,9 @@ def detect_host_identifiers(root: pathlib.Path) -> tuple[str | None, str | None,
             user = pwd.getpwuid(os.getuid()).pw_name
         except Exception:
             user = ""
-    user_check = user if (len(user) >= 4 and user.lower() not in GENERIC_USERNAMES) else None
+    private_words = [w.strip() for w in os.environ.get("PRISM_HYGIENE_PRIVATE_WORDS", "").split(",") if w.strip()]
+    if len(user) >= 4 and user.lower() not in GENERIC_USERNAMES:
+        private_words.append(user)
 
     parent_name = root.parent.name
     parent_check = (
@@ -115,7 +127,7 @@ def detect_host_identifiers(root: pathlib.Path) -> tuple[str | None, str | None,
         )
         else None
     )
-    return home_check, user_check, parent_check
+    return home_check, private_words, parent_check
 
 
 def inspect_png_chunks(data: bytes) -> list[str]:
@@ -307,6 +319,46 @@ def clear_sensitive_xattrs(path: pathlib.Path) -> list[str]:
     return removed
 
 
+def inspect_other_media(data: bytes) -> list[str]:
+    """Check HEIC, AVIF, MP4, MOV, WebP, GIF and TIFF bytes for EXIF, XMP or location metadata."""
+    if data[4:8] == b"ftyp":
+        markers = (b"Exif", b"xmpmeta", b"\xa9xyz", b"com.apple.quicktime.")
+    elif data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        markers = (b"EXIF", b"XMP ")
+    elif data[:6] in (b"GIF87a", b"GIF89a"):
+        markers = (b"XMP DataXMP", b"xmpmeta")
+    elif data[:4] in (b"II*\x00", b"MM\x00*"):
+        return ["TIFF tags can't be checked, use PNG or JPEG XL"]
+    else:
+        return []
+    return [m.decode("latin-1").strip() for m in markers if m in data]
+
+
+def inspect_media(data: bytes) -> list[str]:
+    """Metadata of any known media file. Goes by the content, because the file name can say something else."""
+    found = [
+        ("PNG metadata chunks", inspect_png_chunks(data)),
+        ("JPEG metadata segments", inspect_jpeg_segments(data)),
+        ("JPEG XL metadata boxes", inspect_jxl_boxes(data)),
+        ("photo or video metadata", inspect_other_media(data)),
+    ]
+    return [f"{kind} present ({', '.join(items)})" for kind, items in found if items]
+
+
+def utf16_to_utf8(data: bytes) -> bytes:
+    """UTF-16 text as UTF-8, so the patterns can match it. Everything else is returned as it is."""
+    head = data[:4096]
+    if data[:2] in (codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE):
+        encoding = "utf-16"
+    elif len(head) >= 8 and head[1::2].count(0) > len(head) * 0.4 and head[::2].count(0) == 0:
+        encoding = "utf-16-le"
+    elif len(head) >= 8 and head[::2].count(0) > len(head) * 0.4 and head[1::2].count(0) == 0:
+        encoding = "utf-16-be"
+    else:
+        return data
+    return data.decode(encoding, errors="ignore").encode("utf-8", errors="ignore")
+
+
 def scan_bytes_for_privacy(
     data: bytes,
     label: str,
@@ -314,12 +366,13 @@ def scan_bytes_for_privacy(
     *,
     is_bundle: bool,
     home_check: str | None,
-    user_check: str | None,
+    private_words: list[str],
     parent_check: str | None,
     allow_signing_id: bool = False,
 ) -> list[str]:
     errors: list[str] = []
     is_self = (not is_bundle) and (rel_key == SELF_REL)
+    data = utf16_to_utf8(data)
 
     # 1. Home directory paths (/Users/..., /home/..., C:\Users\...)
     if not is_self:
@@ -338,11 +391,13 @@ def scan_bytes_for_privacy(
     if not is_self and parent_check and parent_check.encode("utf-8") in data:
         errors.append(f"{label}: parent workspace directory name leaked")
 
-    # 3. Current machine username (word/path bounded to avoid spurious substring matches)
-    if not is_self and user_check:
-        user_rx = re.compile(rb"(?:^|[^A-Za-z0-9_])" + re.escape(user_check.encode("utf-8")) + rb"(?:$|[^A-Za-z0-9_])", re.I)
-        if user_rx.search(data):
-            errors.append(f"{label}: current host username leaked")
+    # 3. Local username and other private words (word/path bounded to avoid spurious substring matches).
+    # The word itself is never printed: CI logs are public.
+    for word in [] if is_self else private_words:
+        word_rx = re.compile(rb"(?:^|[^A-Za-z0-9_])" + re.escape(word.encode("utf-8")) + rb"(?:$|[^A-Za-z0-9_])", re.I)
+        if word_rx.search(data):
+            errors.append(f"{label}: local username or other private word leaked")
+            break
 
     # 4. Real email addresses (text files only; skip binary files to avoid noise)
     if not is_bundle and not is_self and b"\x00" not in data[:4096]:
@@ -351,6 +406,8 @@ def scan_bytes_for_privacy(
             addr = m.group(0).decode("utf-8", errors="replace")
             lower = addr.lower()
             if lower.endswith("@users.noreply.github.com") or lower.endswith("@example.com"):
+                continue
+            if re.search(r"@[1-3]x\.[a-z]+$", lower):  # Retina image names such as icon@2x.png
                 continue
             bad_emails.append(addr)
         if bad_emails:
@@ -388,7 +445,7 @@ def git_rel_paths(root: pathlib.Path, staged_only: bool) -> list[str]:
         if not raw:
             continue
         rel = raw.decode("utf-8")
-        if (root / rel).is_file():
+        if (root / rel).is_file() or (root / rel).is_symlink():
             rels.add(rel)
     return sorted(rels)
 
@@ -400,15 +457,27 @@ def read_repo_bytes(root: pathlib.Path, rel: str, staged_only: bool) -> bytes | 
         except subprocess.CalledProcessError:
             return None
     path = root / rel
+    if path.is_symlink():
+        return os.fsencode(os.readlink(path))  # What git stores for a link.
     if not path.is_file():
         return None
     return path.read_bytes()
 
 
+def ignored_but_tracked(root: pathlib.Path) -> list[str]:
+    """Files that .gitignore excludes but that are tracked or staged anyway (`git add -f`)."""
+    out = subprocess.check_output(["git", "ls-files", "-ci", "--exclude-per-directory=.gitignore", "-z"], cwd=root)
+    return [p.decode("utf-8") for p in out.split(b"\x00") if p]
+
+
 def scan_repo(root: pathlib.Path, staged_only: bool) -> list[str]:
     errors: list[str] = []
-    home_check, user_check, parent_check = detect_host_identifiers(root)
+    home_check, private_words, parent_check = detect_host_identifiers(root)
     rels = git_rel_paths(root, staged_only=staged_only)
+
+    for rel in ignored_but_tracked(root):
+        if pathlib.PurePosixPath(rel).name != ".DS_Store":
+            errors.append(f"{rel}: excluded by .gitignore, must not be tracked or staged")
 
     for rel in rels:
         pure_path = pathlib.PurePosixPath(rel)
@@ -420,38 +489,26 @@ def scan_repo(root: pathlib.Path, staged_only: bool) -> list[str]:
         if data is None:
             continue
 
-        errors.extend(
-            scan_bytes_for_privacy(
-                data,
-                rel,
-                rel,
-                is_bundle=False,
-                home_check=home_check,
-                user_check=user_check,
-                parent_check=parent_check,
+        # "_" becomes "-" in the name so that it separates words there.
+        for content, label, key in ((data, rel, rel), (rel.replace("_", "-").encode("utf-8"), f"{rel} (file name)", "")):
+            errors.extend(
+                scan_bytes_for_privacy(
+                    content,
+                    label,
+                    key,
+                    is_bundle=False,
+                    home_check=home_check,
+                    private_words=private_words,
+                    parent_check=parent_check,
+                )
             )
-        )
+
+        for issue in inspect_media(data):
+            hint = f". Run: python3 {SELF_REL} --scrub-assets {rel}" if pure_path.suffix.lower() in (".png", ".jxl") else ""
+            errors.append(f"{rel}: {issue}{hint}")
 
         suffix = pure_path.suffix.lower()
-        if suffix == ".png":
-            bad_chunks = inspect_png_chunks(data)
-            if bad_chunks:
-                errors.append(
-                    f"{rel}: PNG metadata chunks present ({', '.join(bad_chunks)}). "
-                    f"Run: python3 {SELF_REL} --scrub-assets {rel}"
-                )
-        elif suffix in (".jpg", ".jpeg"):
-            bad_segs = inspect_jpeg_segments(data)
-            if bad_segs:
-                errors.append(f"{rel}: JPEG metadata segments present ({', '.join(bad_segs)})")
-        elif suffix == ".jxl":
-            bad_boxes = inspect_jxl_boxes(data)
-            if bad_boxes:
-                errors.append(
-                    f"{rel}: JPEG XL metadata boxes present ({', '.join(bad_boxes)}). "
-                    f"Run: python3 {SELF_REL} --scrub-assets {rel}"
-                )
-        elif suffix == ".svg":
+        if suffix == ".svg":
             txt = data.decode("utf-8", errors="ignore")
             if "<metadata" in txt.lower():
                 errors.append(f"{rel}: SVG contains <metadata> block")
@@ -470,11 +527,14 @@ def scan_bundle(root: pathlib.Path, bundle_path: pathlib.Path) -> list[str]:
     if not bundle_path.is_dir():
         return [f"Bundle not found: {bundle_path}"]
 
-    home_check, user_check, parent_check = detect_host_identifiers(root)
+    home_check, private_words, parent_check = detect_host_identifiers(root)
     allow_signing_id = bool(os.environ.get("PRISM_SIGN_IDENTITY"))
 
     for dirpath, dirnames, filenames in os.walk(bundle_path):
         dpath = pathlib.Path(dirpath)
+        for name in dirnames + filenames:
+            if (dpath / name).is_symlink() and HOME_PATH_RE.search(os.fsencode(os.readlink(dpath / name))):
+                errors.append(f"{bundle_path.name}/{(dpath / name).relative_to(bundle_path).as_posix()}: link to a local path")
         bad_dir_xattrs = list_sensitive_xattrs(dpath)
         if bad_dir_xattrs:
             rel = dpath.relative_to(bundle_path).as_posix()
@@ -504,25 +564,13 @@ def scan_bundle(root: pathlib.Path, bundle_path: pathlib.Path) -> list[str]:
                     rel,
                     is_bundle=True,
                     home_check=home_check,
-                    user_check=user_check,
+                    private_words=private_words,
                     parent_check=parent_check,
                     allow_signing_id=allow_signing_id,
                 )
             )
 
-            suffix = fpath.suffix.lower()
-            if suffix == ".png":
-                bad_chunks = inspect_png_chunks(data)
-                if bad_chunks:
-                    errors.append(f"{label}: PNG metadata chunks present ({', '.join(bad_chunks)})")
-            elif suffix in (".jpg", ".jpeg"):
-                bad_segs = inspect_jpeg_segments(data)
-                if bad_segs:
-                    errors.append(f"{label}: JPEG metadata segments present ({', '.join(bad_segs)})")
-            elif suffix == ".jxl":
-                bad_boxes = inspect_jxl_boxes(data)
-                if bad_boxes:
-                    errors.append(f"{label}: JPEG XL metadata boxes present ({', '.join(bad_boxes)})")
+            errors.extend(f"{label}: {issue}" for issue in inspect_media(data))
 
     # Verify Mach-O binary contains no residual N_OSO / local-path debug symbols
     main_bin = bundle_path / "Contents/MacOS/Prism"

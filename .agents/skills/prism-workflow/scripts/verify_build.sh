@@ -101,6 +101,7 @@ if errors:
     sys.exit(1)
 print("    Static guardrails passed (RenderUniforms parity, function constants, Help HTML).")
 PY
+    python3 "${HYGIENE_SCRIPT%/*}/test_check_hygiene.py"
     python3 "$HYGIENE_SCRIPT"
     echo "    (guardrails + repo hygiene completed in $((SECONDS - start_s))s)"
 }

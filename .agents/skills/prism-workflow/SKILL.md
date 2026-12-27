@@ -19,6 +19,8 @@ Run [verify_build.sh](./scripts/verify_build.sh) (with `BypassSandbox: true`) to
   `./.agents/skills/prism-workflow/scripts/verify_build.sh --build`
 - **Fast Repo & Bundle Hygiene Check Only:**
   `./.agents/skills/prism-workflow/scripts/verify_build.sh --hygiene-only`
+- **Test the Hygiene Check Itself (part of the guardrails; add a case there for every new rule):**
+  `python3 ./.agents/skills/prism-workflow/scripts/test_check_hygiene.py`
 - **Clean New Screenshots / Icons Before Committing:**
   `python3 ./.agents/skills/prism-workflow/scripts/check_hygiene.py --scrub-assets docs/Screenshots Resources/prismcapture.icon`
 - **Enable Local Pre-Commit Hygiene Hook (Opt-In):**
