@@ -195,22 +195,15 @@ public enum EffectKind: String, CaseIterable, Identifiable, Codable, Sendable {
         case .monochrome: return "Monochrome"
         case .vivid: return "Vivid"
         case .picture: return "Picture"
-        case .transform: return "Rotate / Flip"
+        case .transform: return "Rotate & Flip"
         case .lcdGhosting: return "LCD Ghosting"
-        case .customCubeLUT: return "Custom .cube LUT"
-        case .customMetalShader: return "Custom .metal Shader"
+        case .customCubeLUT: return "Color LUT"
+        case .customMetalShader: return "Custom Shader"
         }
     }
 
     /// Name in the Effects panel.
-    public var title: String {
-        switch self {
-        case .transform: return "Rotate & Flip"
-        case .customCubeLUT: return "Color LUT"
-        case .customMetalShader: return "Custom Shader"
-        default: return label
-        }
-    }
+    public var title: String { label }
 
     public var hasAddedLatency: Bool {
         self == .lcdGhosting

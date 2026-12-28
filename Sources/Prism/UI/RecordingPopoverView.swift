@@ -2,15 +2,6 @@ import SwiftUI
 
 // MARK: - Capture & Recording Options Popover
 
-private enum ReplayDurationOption: Int, CaseIterable, Identifiable, Hashable {
-    case sec15 = 15
-    case sec30 = 30
-    case sec60 = 60
-
-    var id: Int { rawValue }
-    var label: String { "\(rawValue)s" }
-}
-
 struct RecordingPopoverView: View {
     @Binding var recordingConfig: RecordingConfig
     @Binding var replayBufferEnabled: Bool
@@ -51,7 +42,7 @@ struct RecordingPopoverView: View {
                     selection: $recordingConfig.screenshotFormat,
                     menuWidth: 136
                 )
-                .help("PNG saves lossless stills (16-bit BT.2100 PQ in HDR); JPEG creates compact universal photos (ISO HDR gain map on macOS 15+); HEIC captures 10-bit HDR-ready stills")
+                .help("PNG saves lossless stills (HDR in 16-bit); JPEG saves compact photos (HDR gain map on macOS 15+); HEIC saves 10-bit HDR stills")
 
                 HStack {
                     Text("Apply Filters & Color")
@@ -78,7 +69,7 @@ struct RecordingPopoverView: View {
                 if isHDRSource && recordingConfig.codec == .h264 {
                     Label("HDR active: upgrades H.264 to 10-bit HEVC Main10 (.mp4).", systemImage: "info.circle.fill")
                         .font(.caption2)
-                        .foregroundStyle(.orange)
+                        .foregroundStyle(DesignSurfaceTokens.warningText(for: colorScheme))
                         .fixedSize(horizontal: false, vertical: true)
                 }
 
@@ -90,44 +81,14 @@ struct RecordingPopoverView: View {
                         selection: $recordingConfig.bitrate,
                         menuWidth: 136
                     )
-                    .help("Higher bitrates preserve fast motion detail in recordings; choose Custom to set an exact Mbps target")
+                    .help("Higher bitrates keep fast motion sharper; choose Custom to pick an exact Mbps target")
 
                     if recordingConfig.bitrate == .custom {
-                        let displayedBitrate = draftCustomBitrate ?? recordingConfig.customBitrateMbps
-                        HStack(spacing: 10) {
-                            Slider(
-                                value: Binding(
-                                    get: { Double(displayedBitrate) },
-                                    set: { draftCustomBitrate = Int($0.rounded()) }
-                                ),
-                                in: Double(RecordingConfig.minBitrateMbps)...Double(RecordingConfig.maxBitrateMbps),
-                                onEditingChanged: { editing in
-                                    if !editing {
-                                        if let committed = draftCustomBitrate,
-                                           committed != recordingConfig.customBitrateMbps {
-                                            recordingConfig.customBitrateMbps = committed
-                                        }
-                                        draftCustomBitrate = nil
-                                    }
-                                }
-                            )
-                            .frame(maxWidth: .infinity)
-                            .transaction { $0.animation = nil }
-
-                            EditableNumberPill(
-                                value: Binding(
-                                    get: { draftCustomBitrate ?? recordingConfig.customBitrateMbps },
-                                    set: { newValue in
-                                        draftCustomBitrate = nil
-                                        recordingConfig.customBitrateMbps = newValue
-                                    }
-                                ),
-                                range: RecordingConfig.minBitrateMbps...RecordingConfig.maxBitrateMbps,
-                                unit: "Mbps",
-                                numberWidth: 38
-                            )
-                            .help("Click to type an exact recording bitrate in Mbps")
-                        }
+                        CustomBitrateSlider(
+                            bitrateMbps: $recordingConfig.customBitrateMbps,
+                            draftBitrate: $draftCustomBitrate,
+                            useEditablePill: true
+                        )
                     }
                 }
 
@@ -200,16 +161,17 @@ struct RecordingPopoverView: View {
                         .controlSize(.small)
                         .labelsHidden()
                 }
-                .help("Continuously buffers rolling hardware-encoded segments with zero preview latency impact so you can clip the last \(replayBufferSeconds)s on demand")
+                .help("Keeps the last \(replayBufferSeconds)s ready in the background without adding preview delay")
 
                 if replayBufferEnabled && isReplaySuspendedForMemoryPressure {
                     HStack(spacing: 5) {
                         Image(systemName: "exclamationmark.triangle.fill")
                             .font(.caption2)
+                            .accessibilityHidden(true)
                         Text("Paused due to low system memory — resumes automatically")
                             .font(.caption2)
                     }
-                    .foregroundStyle(.orange)
+                    .foregroundStyle(DesignSurfaceTokens.warningText(for: colorScheme))
                 }
             }
 

@@ -348,24 +348,7 @@ struct ColorPipelineReferenceTests {
     }
 
     private func makeBGRABuffer(sampleAtX: (Int, Int) -> (UInt8, UInt8, UInt8)) throws -> CVPixelBuffer {
-        var pb: CVPixelBuffer?
-        let st = CVPixelBufferCreate(kCFAllocatorDefault, Self.width, Self.height, kCVPixelFormatType_32BGRA, makeAttrs(), &pb)
-        let buf = try #require(st == kCVReturnSuccess ? pb : nil)
-        CVPixelBufferLockBaseAddress(buf, [])
-        defer { CVPixelBufferUnlockBaseAddress(buf, []) }
-        let base = try #require(CVPixelBufferGetBaseAddress(buf))
-        let stride = CVPixelBufferGetBytesPerRow(buf)
-        for y in 0..<Self.height {
-            let row = base.advanced(by: y * stride).assumingMemoryBound(to: UInt8.self)
-            for x in 0..<Self.width {
-                let (r, g, b) = sampleAtX(x, y)
-                row[x * 4 + 0] = b
-                row[x * 4 + 1] = g
-                row[x * 4 + 2] = r
-                row[x * 4 + 3] = 255
-            }
-        }
-        return buf
+        try TestMediaFactories.makeBGRABufferXY(width: Self.width, height: Self.height, fill: sampleAtX)
     }
 
     private func makeRGB10Buffer(sampleAtX: (Int, Int) -> (UInt32, UInt32, UInt32)) throws -> CVPixelBuffer {
@@ -414,17 +397,12 @@ struct ColorPipelineReferenceTests {
     }
 
     private func readBGRA(_ buf: CVPixelBuffer, x: Int, y: Int) -> (Int, Int, Int) {
-        CVPixelBufferLockBaseAddress(buf, .readOnly)
-        defer { CVPixelBufferUnlockBaseAddress(buf, .readOnly) }
-        let ptr = CVPixelBufferGetBaseAddress(buf)!.advanced(by: y * CVPixelBufferGetBytesPerRow(buf)).assumingMemoryBound(to: UInt8.self)
-        return (Int(ptr[x * 4 + 2]), Int(ptr[x * 4 + 1]), Int(ptr[x * 4 + 0]))
+        TestMediaFactories.readBGRA(buf, x: x, y: y)
     }
 
     private func readHalf(_ buf: CVPixelBuffer, x: Int, y: Int) -> RGB {
-        CVPixelBufferLockBaseAddress(buf, .readOnly)
-        defer { CVPixelBufferUnlockBaseAddress(buf, .readOnly) }
-        let ptr = CVPixelBufferGetBaseAddress(buf)!.advanced(by: y * CVPixelBufferGetBytesPerRow(buf)).assumingMemoryBound(to: Float16.self)
-        return RGB(r: Double(ptr[x * 4 + 0]), g: Double(ptr[x * 4 + 1]), b: Double(ptr[x * 4 + 2]))
+        let (r, g, b) = TestMediaFactories.readHalfPixel(buf, x: x, y: y)
+        return RGB(r: Double(r), g: Double(g), b: Double(b))
     }
 
     private func assertBGRA(_ actual: (Int, Int, Int), expected: RGB, context: String) {

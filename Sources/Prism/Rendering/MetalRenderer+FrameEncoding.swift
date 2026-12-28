@@ -157,8 +157,9 @@ extension MetalRenderer {
         }
         let lut = config.lutTexture ?? dummyLUTTexture
         let chromaOffset: SIMD2<Float>
-        if isPreviewPath, let cached = pathState.colorCache.lastObservedChromaOffset,
-           (pathState.colorCache.checkCounter % 30) != 1 {
+        if isPreviewPath,
+           !pathState.colorCache.shouldInspectChroma,
+           let cached = pathState.colorCache.lastObservedChromaOffset {
             chromaOffset = cached
         } else {
             let computed = resolveChromaOffset(
@@ -169,6 +170,7 @@ extension MetalRenderer {
             )
             if isPreviewPath {
                 pathState.colorCache.lastObservedChromaOffset = computed
+                pathState.colorCache.shouldInspectChroma = false
             }
             chromaOffset = computed
         }
@@ -181,7 +183,7 @@ extension MetalRenderer {
         )
 
         // 1-2. Source, optional MetalFX spatial upscale, and halation prepasses run before the target is acquired.
-        guard let rawStageSource = encodeSourceStage(source: source, plan: plan, config: config,
+        guard let rawStageSource = encodeSourceStage(source: source, plan: plan,
                                                      pathState: &pathState, slot: slot, frame: &frame) else {
             return nil
         }
@@ -235,7 +237,7 @@ extension MetalRenderer {
             displayTarget = targetTexture
         }
         guard encodeDisplayStage(displayPipeline, into: displayTarget, source: stageSource, halation: halation,
-                                 scale: scale, displayPass: pathState.displayPass, plan: plan, frame: &frame) else {
+                                 scale: scale, displayPass: pathState.displayPass, frame: &frame) else {
             return nil
         }
 
@@ -304,16 +306,16 @@ extension MetalRenderer {
         let customPipeline = effects.customMetalEnabled ? customCandidate : nil
         let defersPQEncode = encodesPQ && customPipeline != nil
         let outputMode: UInt32 = if defersPQEncode {
-            4 // Extended Linear Display P3 (BT.2020 + PQ-encoded in Stage 6 after custom shader / ghosting)
+            PRISM_OUTPUT_LINEAR_P3_DEFERRED_PQ // Extended Linear Display P3 (BT.2020 + PQ-encoded in Stage 6 after custom shader / ghosting)
         } else if encodesPQ {
-            3 // BT.2020 PQ (HDR10 recordings and HDR snapshots)
+            PRISM_OUTPUT_BT2020_PQ // BT.2020 PQ (HDR10 recordings and HDR snapshots)
         } else if isLinearHDROutput {
-            // Extended Linear Display P3 (EDR live preview); 5 keeps out-of-P3 colors for a custom shader
-            customPipeline != nil ? 5 : 2
-        } else if display.colorSpaceMode == .displayP3 || resolvedColor.primaries == 1 {
-            1 // SDR Display P3
+            // Extended Linear Display P3 (EDR live preview); signed mode keeps out-of-P3 colors for a custom shader
+            customPipeline != nil ? PRISM_OUTPUT_EDR_P3_SIGNED : PRISM_OUTPUT_EDR_P3
+        } else if display.colorSpaceMode == .displayP3 || resolvedColor.primaries == PRISM_PRIMARIES_P3 {
+            PRISM_OUTPUT_SDR_P3 // SDR Display P3
         } else {
-            0 // SDR Rec.709 / sRGB
+            PRISM_OUTPUT_SDR_SRGB // SDR Rec.709 / sRGB
         }
         let isFullRange: Bool = switch display.colorRangeOverride {
         case .auto: PixelFormatClassifier.isFullRangeFormat(source.pixelFormat)
@@ -326,21 +328,23 @@ extension MetalRenderer {
             || source.pixelFormat == kCVPixelFormatType_422YpCbCr10BiPlanarVideoRange
             || source.pixelFormat == kCVPixelFormatType_422YpCbCr10BiPlanarFullRange
         let ycbcrRangeMode: UInt32 = if isTenBitBiPlanarYUV {
-            isFullRange ? 3 : 2
+            isFullRange ? PRISM_RANGE_FULL_10BIT : PRISM_RANGE_VIDEO_10BIT
         } else {
-            isFullRange ? 1 : 0
+            isFullRange ? PRISM_RANGE_FULL_8BIT : PRISM_RANGE_VIDEO_8BIT
         }
 
         var effectFlags: UInt32 = 0
-        if effects.crtScanlinesEnabled { effectFlags |= 1 << 0 }
-        if effects.crtPhosphorEnabled { effectFlags |= 1 << 1 }
-        if effects.lcdGridEnabled { effectFlags |= 1 << 2 }
-        if effects.monochromeEnabled { effectFlags |= 1 << 3 }
-        if effects.vividEnabled { effectFlags |= 1 << 4 }
-        if effects.customCubeEnabled && config.lutTexture != nil { effectFlags |= 1 << 5 }
-        if effects.pictureEnabled { effectFlags |= 1 << 6 }
+        if effects.crtScanlinesEnabled { effectFlags |= PRISM_FX_SCANLINES }
+        if effects.crtPhosphorEnabled { effectFlags |= PRISM_FX_CRT_PHOSPHOR }
+        if effects.lcdGridEnabled { effectFlags |= PRISM_FX_LCD_GRID }
+        if effects.monochromeEnabled { effectFlags |= PRISM_FX_MONOCHROME }
+        if effects.vividEnabled { effectFlags |= PRISM_FX_VIVID }
+        if effects.customCubeEnabled && config.lutTexture != nil { effectFlags |= PRISM_FX_CUBE_LUT }
+        if effects.pictureEnabled { effectFlags |= PRISM_FX_PICTURE }
 
-        let hasColorConv = !(resolvedColor.transfer == 0 && resolvedColor.primaries == 0 && outputMode == 0)
+        let hasColorConv = !(resolvedColor.transfer == PRISM_TRANSFER_SDR
+            && resolvedColor.primaries == PRISM_PRIMARIES_REC709
+            && outputMode == PRISM_OUTPUT_SDR_SRGB)
         let needsHalationPass = Self.needsHalationPass(for: effects)
 
         // Apple MetalFX spatial upscaling runs in the same command buffer (0 added frames) up to 2x
@@ -558,7 +562,6 @@ extension MetalRenderer {
     private func encodeSourceStage(
         source: FrameSource,
         plan: FramePlan,
-        config: FrameConfig,
         pathState: inout RenderPathState,
         slot: Int,
         frame: inout FrameEncoding

@@ -101,35 +101,20 @@ struct PopoverDropdownRow<Value: Hashable>: View {
 struct AnimatedSegmentedControl<Option: Identifiable & Hashable>: View {
     let options: [Option]
     @Binding var selection: Option
-    var accent: Color? = nil
-    var useCapsule: Bool = false
-    var useGlassTrack: Bool = false
     let label: (Option) -> String
 
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.prismAccent) private var prismAccent
 
-    private var resolvedAccent: Color {
-        accent ?? prismAccent
-    }
-
     private var selectedIndex: Int? {
         options.firstIndex(of: selection)
     }
 
-    private var trackRadius: CGFloat {
-        useCapsule ? 99 : 10
-    }
-
-    private var thumbRadius: CGFloat {
-        useCapsule ? 99 : 7
-    }
-
     var body: some View {
-        let trackShape = RoundedRectangle(cornerRadius: trackRadius, style: .continuous)
-        let thumbShape = RoundedRectangle(cornerRadius: thumbRadius, style: .continuous)
+        let trackShape = RoundedRectangle(cornerRadius: 10, style: .continuous)
+        let thumbShape = RoundedRectangle(cornerRadius: 7, style: .continuous)
 
-        let segments = HStack(spacing: 2) {
+        HStack(spacing: 2) {
             ForEach(options) { option in
                 let isSelected = (selection == option)
                 Button {
@@ -149,6 +134,7 @@ struct AnimatedSegmentedControl<Option: Identifiable & Hashable>: View {
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .accessibilityAddTraits(isSelected ? .isSelected : [])
             }
         }
         .background(alignment: .leading) {
@@ -158,10 +144,10 @@ struct AnimatedSegmentedControl<Option: Identifiable & Hashable>: View {
                 let segmentWidth = max(0, (geo.size.width - totalSpacing) / CGFloat(count))
                 if let selectedIndex {
                     thumbShape
-                        .fill(resolvedAccent.opacity(colorScheme == .dark ? 0.34 : 0.24))
+                        .fill(prismAccent.opacity(colorScheme == .dark ? 0.34 : 0.24))
                         .overlay(
                             thumbShape
-                                .strokeBorder(resolvedAccent.opacity(0.90), lineWidth: 1)
+                                .strokeBorder(prismAccent.opacity(0.90), lineWidth: 1)
                         )
                         .frame(width: segmentWidth, height: geo.size.height)
                         .offset(x: CGFloat(selectedIndex) * (segmentWidth + 2))
@@ -170,36 +156,45 @@ struct AnimatedSegmentedControl<Option: Identifiable & Hashable>: View {
             }
         }
         .padding(3)
-
-        Group {
-            if #available(macOS 26.0, *), useGlassTrack {
-                segments
-                    .background(
-                        DesignSurfaceTokens.recessedFill(for: colorScheme).opacity(0.55),
-                        in: trackShape
-                    )
-                    .glassEffect(.regular, in: trackShape)
-                    .overlay(
-                        trackShape.strokeBorder(DesignSurfaceTokens.recessedBorder(for: colorScheme), lineWidth: 1)
-                    )
-            } else {
-                segments
-                    .background(
-                        DesignSurfaceTokens.recessedFill(for: colorScheme),
-                        in: trackShape
-                    )
-                    .overlay(
-                        trackShape.strokeBorder(DesignSurfaceTokens.recessedBorder(for: colorScheme), lineWidth: 1)
-                    )
-            }
-        }
+        .background(
+            DesignSurfaceTokens.recessedFill(for: colorScheme),
+            in: trackShape
+        )
+        .overlay(
+            trackShape.strokeBorder(DesignSurfaceTokens.recessedBorder(for: colorScheme), lineWidth: 1)
+        )
         .geometryGroup()
     }
 }
 
 // MARK: - Click-to-Edit Numeric Field (Prevents AppKit Auto-Selection on Popover Open)
 
+/// Shared recessed click-to-edit pill styling and accessibility/focus pattern.
+struct EditablePillSurfaceModifier: ViewModifier {
+    let cornerRadius: CGFloat
+    let isEditing: Bool
+    let isHovered: Bool
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.prismAccent) private var prismAccent
+
+    func body(content: Content) -> some View {
+        let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+        content
+            .background(DesignSurfaceTokens.recessedFill(for: colorScheme), in: shape)
+            .overlay(
+                shape.strokeBorder(
+                    isEditing
+                        ? prismAccent
+                        : (isHovered ? prismAccent.opacity(0.55) : DesignSurfaceTokens.recessedBorder(for: colorScheme)),
+                    lineWidth: isEditing ? 1.5 : 1
+                )
+            )
+            .contentShape(shape)
+    }
+}
+
 struct EditableNumberPill: View {
+    var label: String = "Value"
     @Binding var value: Int
     let range: ClosedRange<Int>
     let unit: String
@@ -210,23 +205,21 @@ struct EditableNumberPill: View {
     @FocusState private var isFocused: Bool
     @State private var isHovered = false
     @Environment(\.colorScheme) private var colorScheme
-    @Environment(\.prismAccent) private var prismAccent
 
     var body: some View {
         HStack(spacing: 4) {
             if isEditing {
-                TextField("", text: $draftText)
+                TextField(label, text: $draftText)
                     .textFieldStyle(.plain)
+                    .labelsHidden()
                     .multilineTextAlignment(.trailing)
                     .font(.callout.monospacedDigit())
                     .frame(width: numberWidth)
                     .focused($isFocused)
-                    .onSubmit { commitDraft() }
-                    .onExitCommand { cancelDraft() }
+                    .onSubmit(commitDraft)
+                    .onExitCommand(perform: cancelDraft)
                     .onChange(of: isFocused) { _, focused in
-                        if !focused {
-                            commitDraft()
-                        }
+                        if !focused { commitDraft() }
                     }
             } else {
                 Text("\(value)")
@@ -235,39 +228,21 @@ struct EditableNumberPill: View {
                     .frame(minWidth: numberWidth, alignment: .trailing)
             }
 
-            Text(unit)
-                .font(.caption)
-                .foregroundStyle(DesignSurfaceTokens.secondaryText(for: colorScheme))
+            if !unit.isEmpty {
+                Text(unit)
+                    .font(.caption)
+                    .foregroundStyle(DesignSurfaceTokens.secondaryText(for: colorScheme))
+            }
         }
         .padding(.horizontal, 8)
         .padding(.vertical, 3)
-        .background(
-            DesignSurfaceTokens.recessedFill(for: colorScheme),
-            in: RoundedRectangle(cornerRadius: 7, style: .continuous)
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 7, style: .continuous)
-                .strokeBorder(
-                    (isEditing || isHovered)
-                        ? prismAccent.opacity(isEditing ? 0.90 : 0.55)
-                        : DesignSurfaceTokens.recessedBorder(for: colorScheme),
-                    lineWidth: isEditing ? 1.25 : 1
-                )
-        )
-        .contentShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+        .modifier(EditablePillSurfaceModifier(cornerRadius: 7, isEditing: isEditing, isHovered: isHovered))
         .onHover { hovering in
             withAnimation(.easeInOut(duration: 0.12)) {
                 isHovered = hovering
             }
         }
-        .onTapGesture {
-            guard !isEditing else { return }
-            draftText = "\(value)"
-            isEditing = true
-            DispatchQueue.main.async {
-                isFocused = true
-            }
-        }
+        .onTapGesture(perform: startEditing)
         .onChange(of: value) { _, newValue in
             if isEditing {
                 isEditing = false
@@ -275,9 +250,24 @@ struct EditableNumberPill: View {
             }
             draftText = "\(newValue)"
         }
+        .accessibilityElement(children: isEditing ? .contain : .ignore)
+        .accessibilityLabel("\(label) value")
+        .accessibilityValue("\(value) \(unit)".trimmingCharacters(in: .whitespaces))
+        .accessibilityAddTraits(.isButton)
+        .accessibilityAction(.default, startEditing)
+    }
+
+    private func startEditing() {
+        guard !isEditing else { return }
+        draftText = "\(value)"
+        isEditing = true
+        DispatchQueue.main.async {
+            isFocused = true
+        }
     }
 
     private func commitDraft() {
+        guard isEditing else { return }
         let trimmed = draftText.trimmingCharacters(in: .whitespacesAndNewlines)
         if let parsed = Int(trimmed) {
             value = min(max(parsed, range.lowerBound), range.upperBound)

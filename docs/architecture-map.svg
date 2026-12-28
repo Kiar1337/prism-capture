@@ -40,7 +40,7 @@
 
   <!-- Header -->
   <text x="44" y="56" font-size="22" font-weight="750" fill="#f8fafc" letter-spacing="-0.02em">Prism Capture — Architecture Overview</text>
-  <text x="44" y="77" font-size="12.5" fill="#94a3b8">Zero-Copy Metal &amp; CoreAudio Capture Pipeline  ·  macOS 14–27  ·  Swift 6  ·  Zero Dependencies</text>
+  <text x="44" y="77" font-size="12.5" fill="#94a3b8">Zero-Copy Metal &amp; CoreAudio Capture Pipeline  ·  macOS 14+  ·  Swift 6  ·  Zero Dependencies</text>
 
   <!-- ==================== ROW 1: REAL-TIME PIPELINE (4 STAGES) ==================== -->
   <text x="44" y="114" class="section" fill="#64748b">REAL-TIME CAPTURE PIPELINE</text>
@@ -107,7 +107,7 @@
   <text x="62" y="412" class="section" fill="#c084fc">SWIFTUI INTERFACE  (PrismApp + UI/)</text>
   <text x="62" y="438" class="title">Adaptive Liquid Glass UI</text>
   <text x="62" y="460" class="sub">Home (Click-to-Preview &amp; Hidden Sources)  ·  Control Bar &amp; 4 Popovers</text>
-  <text x="62" y="478" class="sub">10 Hz Isolated Telemetry HUD  ·  Settings  ·  Help Book (JXL + SVG)</text>
+  <text x="62" y="478" class="sub">1 Hz Telemetry HUD  ·  Settings  ·  Help Book (JXL + SVG)</text>
 
   <!-- Models Card (wider 36px gap for clean bidirectional arrow) -->
   <rect x="624" y="386" width="532" height="106" rx="14" fill="#191324" stroke="#533175" stroke-width="1.4"/>
@@ -129,7 +129,7 @@
     <text x="0" y="35" class="files">AudioEngine (+Devices/PCM/Ring)</text>
     <text x="0" y="51" class="files">Recording, Replay, USB, DemoMode*</text>
 
-    <text x="232" y="0" class="folder mono" fill="#fdba74">Rendering/ (13)</text>
+    <text x="232" y="0" class="folder mono" fill="#fdba74">Rendering/ (14)</text>
     <text x="232" y="19" class="files">MetalRenderer*, ArchiveStore</text>
     <text x="232" y="35" class="files">PassHelpers/Offscreen/Assets</text>
     <text x="232" y="51" class="files">Shaders.metal, VideoView, LUT</text>
@@ -139,14 +139,14 @@
     <text x="464" y="35" class="files">Profiles, Prefs, DeviceInfo, Stats</text>
     <text x="464" y="51" class="files">Diagnostics, Notice, Log, Quit</text>
 
-    <text x="686" y="0" class="folder mono" fill="#d8b4fe">UI/ (26)</text>
+    <text x="686" y="0" class="folder mono" fill="#d8b4fe">UI/ (27)</text>
     <text x="686" y="19" class="files">Content, HUD, Diagnostics, Chrome</text>
     <text x="686" y="35" class="files">HomeLauncher*, Bar, 4 Popovers</text>
     <text x="686" y="51" class="files">Settings*, Glass &amp; Scroll Helpers</text>
 
     <text x="902" y="0" class="folder mono" fill="#86efac">C Targets / Tests / CI</text>
     <text x="902" y="19" class="files">PrismAtomics, PrismShaderTypes</text>
-    <text x="902" y="35" class="files">17 Test Files (255+ Tests)</text>
+    <text x="902" y="35" class="files">21 Test Files (255+4 Tests)</text>
     <text x="902" y="51" class="files">ci.yml, soak.yml, build_app.sh</text>
   </g>
   <text x="1138" y="630" text-anchor="end" font-size="9.5" fill="#64748b">*DemoMode compiled only with -DPRISM_DEMO</text>

@@ -270,20 +270,10 @@ extension ReplayBufferManager {
         }
     }
 
-    /// Encodes the buffered PCM into one continuous lossless LPCM track whose time 0 is `start`,
-    /// padding late starts and real mid-clip gaps (> 5 ms, including skipped mismatched-format buffers)
-    /// with silence so downstream AAC encoding preserves exact capture-clock A/V sync without injecting
-    /// ticks on small device-clock timestamp wobble.
-    /// Returns nil on success, or why it failed.
-    static func encodeAudioTrack(
-        _ buffers: [CMSampleBuffer],
-        start: CMTime,
-        end: CMTime,
-        to url: URL
-    ) async -> String? {
-        // AVAssetWriter's SampleBufferProcessor allocates its AudioBufferList from the first
-        // buffer's PCM layout; a mid-stream format change (e.g. interleaved <-> planar at device
-        // startup) fails with kCMSampleBufferError_ArrayTooSmall (-12737). Keep the dominant format.
+    /// AVAssetWriter's SampleBufferProcessor allocates its AudioBufferList from the first
+    /// buffer's PCM layout; a mid-stream format change (e.g. interleaved <-> planar at device
+    /// startup) fails with kCMSampleBufferError_ArrayTooSmall (-12737). Returns the dominant format.
+    private static func selectDominantPCMFormat(_ buffers: [CMSampleBuffer]) -> [CMSampleBuffer]? {
         var counts: [PCMFormatKey: Int] = [:]
         var lastIndex: [PCMFormatKey: Int] = [:]
         for (idx, buffer) in buffers.enumerated() {
@@ -296,16 +286,71 @@ extension ReplayBufferManager {
             if lhs.value != rhs.value { return lhs.value < rhs.value }
             return (lastIndex[lhs.key] ?? -1) < (lastIndex[rhs.key] ?? -1)
         })?.key else {
-            return "no valid PCM audio buffers were available"
+            return nil
         }
-        let homogeneousBuffers = buffers.filter { PCMFormatKey(sampleBuffer: $0) == targetFormat }
-        let skippedCount = buffers.count - homogeneousBuffers.count
+        let homogeneous = buffers.filter { PCMFormatKey(sampleBuffer: $0) == targetFormat }
+        let skippedCount = buffers.count - homogeneous.count
         if skippedCount > 0 {
             PrismLog.replay.warning(
                 "Instant Replay skipped \(skippedCount) mismatched-format PCM audio buffer(s) before encode"
             )
         }
-        guard let firstBuffer = homogeneousBuffers.first,
+        return homogeneous
+    }
+
+    /// Writes `fillSeconds` of silence starting at `silenceStart` in bounded chunks.
+    /// Returns the updated `writtenEnd` on success, or an error string on failure.
+    private static func appendSilenceGap(
+        fillSeconds: Double,
+        from silenceStart: CMTime,
+        formatDescription: CMAudioFormatDescription,
+        asbd: AudioStreamBasicDescription,
+        sampleTimescale: CMTimeScale,
+        sink: any SampleBufferSink,
+        writer: AVAssetWriter
+    ) async -> Result<CMTime, ReplaySilenceError> {
+        let maxSilentChunkFrames = 4096
+        var remainingFrames = Int((fillSeconds * asbd.mSampleRate).rounded())
+        var silencePTS = silenceStart
+        while remainingFrames > 0 {
+            let chunkFrames = min(remainingFrames, maxSilentChunkFrames)
+            guard let silentBuffer = makeSilentPCMBuffer(
+                formatDescription: formatDescription,
+                asbd: asbd,
+                frameCount: chunkFrames,
+                pts: silencePTS
+            ) else {
+                return .failure(ReplaySilenceError("could not allocate silence buffer for audio gap"))
+            }
+            do {
+                try await sink.appendAsync(silentBuffer, writer: writer)
+            } catch {
+                return .failure(ReplaySilenceError("audio encoding stopped (\(writer.error?.localizedDescription ?? error.localizedDescription))"))
+            }
+            silencePTS = CMTimeAdd(silencePTS, CMTime(value: CMTimeValue(chunkFrames), timescale: sampleTimescale))
+            remainingFrames -= chunkFrames
+        }
+        return .success(silencePTS)
+    }
+
+    private struct ReplaySilenceError: Error {
+        let message: String
+        init(_ message: String) { self.message = message }
+    }
+
+    /// Encodes the buffered PCM into one continuous lossless LPCM track whose time 0 is `start`,
+    /// padding late starts and real mid-clip gaps (> 5 ms, including skipped mismatched-format buffers)
+    /// with silence so downstream AAC encoding preserves exact capture-clock A/V sync without injecting
+    /// ticks on small device-clock timestamp wobble.
+    /// Returns nil on success, or why it failed.
+    static func encodeAudioTrack(
+        _ buffers: [CMSampleBuffer],
+        start: CMTime,
+        end: CMTime,
+        to url: URL
+    ) async -> String? {
+        guard let homogeneousBuffers = selectDominantPCMFormat(buffers),
+              let firstBuffer = homogeneousBuffers.first,
               let pcmFormatDesc = CMSampleBufferGetFormatDescription(firstBuffer),
               let pcmASBD = CMAudioFormatDescriptionGetStreamBasicDescription(pcmFormatDesc)?.pointee,
               pcmASBD.mSampleRate.isFinite, pcmASBD.mSampleRate > 0,
@@ -337,7 +382,6 @@ extension ReplayBufferManager {
 
         let sampleRate = pcmASBD.mSampleRate
         let sampleTimescale = CMTimeScale(max(1, Int32(sampleRate.rounded())))
-        let maxSilentChunkFrames = 4096
         // Capture timestamps wobble slightly (converted between device clocks). Filling tiny steps
         // would insert audible ticks into continuous audio, so only real gaps (> 5 ms, e.g. a lost
         // 256-frame buffer at 48 kHz) are filled. A late start has no prior sound and is always filled.
@@ -359,28 +403,21 @@ extension ReplayBufferManager {
             let fillSeconds = CMTimeGetSeconds(CMTimeSubtract(gapEnd, writtenEnd))
             if gapSeconds.isFinite, fillSeconds.isFinite, fillSeconds > 0,
                gapSeconds > (hasWrittenAudio ? gapThresholdSeconds : 0) {
-                var remainingFrames = Int((fillSeconds * sampleRate).rounded())
-                var silencePTS = writtenEnd
-                while remainingFrames > 0 {
-                    let chunkFrames = min(remainingFrames, maxSilentChunkFrames)
-                    guard let silentBuffer = makeSilentPCMBuffer(
-                        formatDescription: pcmFormatDesc,
-                        asbd: pcmASBD,
-                        frameCount: chunkFrames,
-                        pts: silencePTS
-                    ) else {
-                        return "could not allocate silence buffer for audio gap"
-                    }
-                    do {
-                        try await sink.appendAsync(silentBuffer, writer: writer)
-                    } catch {
-                        return "audio encoding stopped (\(writer.error?.localizedDescription ?? error.localizedDescription))"
-                    }
-                    silencePTS = CMTimeAdd(silencePTS, CMTime(value: CMTimeValue(chunkFrames), timescale: sampleTimescale))
-                    remainingFrames -= chunkFrames
+                switch await appendSilenceGap(
+                    fillSeconds: fillSeconds,
+                    from: writtenEnd,
+                    formatDescription: pcmFormatDesc,
+                    asbd: pcmASBD,
+                    sampleTimescale: sampleTimescale,
+                    sink: sink,
+                    writer: writer
+                ) {
+                case .success(let newEnd):
+                    expectedNextPTS = gapEnd
+                    writtenEnd = newEnd
+                case .failure(let error):
+                    return error.message
                 }
-                expectedNextPTS = gapEnd
-                writtenEnd = silencePTS
             }
 
             do {
@@ -671,7 +708,13 @@ extension ReplayBufferManager {
                 let audioRange = try await aTrack.load(.timeRange).intersection(timeRange)
                 if !audioRange.isEmpty {
                     let offset = CMTimeSubtract(audioRange.start, timeRange.start)
-                    try? audioTrack()?.insertTimeRange(audioRange, of: aTrack, at: CMTimeAdd(cursor, offset))
+                    do {
+                        try audioTrack()?.insertTimeRange(audioRange, of: aTrack, at: CMTimeAdd(cursor, offset))
+                    } catch {
+                        PrismLog.replay.warning(
+                            "Could not insert per-segment audio track for segment \(index): \(error.localizedDescription, privacy: .private)"
+                        )
+                    }
                 }
             }
             cursor = CMTimeAdd(cursor, timeRange.duration)
@@ -752,10 +795,9 @@ extension ReplayBufferManager {
             var newest = (try? dir.resourceValues(forKeys: keys))?.contentModificationDate
             if let children = try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: Array(keys), options: []) {
                 for child in children {
-                    if let mtime = (try? child.resourceValues(forKeys: keys))?.contentModificationDate {
-                        if newest == nil || mtime > newest! {
-                            newest = mtime
-                        }
+                    if let mtime = (try? child.resourceValues(forKeys: keys))?.contentModificationDate,
+                       newest.map({ mtime > $0 }) ?? true {
+                        newest = mtime
                     }
                 }
             }

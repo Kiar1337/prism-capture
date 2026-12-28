@@ -6,12 +6,14 @@ struct DiagnosticsSheetView: View {
     let engine: CaptureEngine
     let settings: SettingsModel
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.colorScheme) private var colorScheme
 
     @State private var includeDeviceNames = false
     @State private var snapshot: DiagnosticsReportBuilder.Snapshot?
     @State private var recentLogs: [String] = []
     @State private var isLoadingLogs = true
     @State private var copiedFeedback = false
+    @State private var saveErrorMessage: String?
 
     private var reportText: String {
         guard let snapshot else { return "Collecting diagnostics…" }
@@ -51,11 +53,17 @@ struct DiagnosticsSheetView: View {
                     .padding(10)
             }
             .frame(minWidth: 560, minHeight: 340, maxHeight: 460)
-            .background(.black.opacity(0.22), in: RoundedRectangle(cornerRadius: 8))
+            .background(DesignSurfaceTokens.recessedFill(for: colorScheme), in: RoundedRectangle(cornerRadius: 8))
             .overlay(
                 RoundedRectangle(cornerRadius: 8)
-                    .strokeBorder(.primary.opacity(0.12), lineWidth: 1)
+                    .strokeBorder(DesignSurfaceTokens.recessedBorder(for: colorScheme), lineWidth: 1)
             )
+
+            if let saveErrorMessage {
+                Label(saveErrorMessage, systemImage: "exclamationmark.triangle.fill")
+                    .font(.caption)
+                    .foregroundStyle(DesignSurfaceTokens.warningText(for: colorScheme))
+            }
 
             HStack {
                 if copiedFeedback {
@@ -76,6 +84,7 @@ struct DiagnosticsSheetView: View {
 
                 Button("Copy") {
                     if DiagnosticsReportBuilder.copyToPasteboard(reportText) {
+                        saveErrorMessage = nil
                         copiedFeedback = true
                     }
                 }
@@ -103,7 +112,13 @@ struct DiagnosticsSheetView: View {
         panel.begin { response in
             guard response == .OK, let url = panel.url else { return }
             let text = reportText
-            try? text.write(to: url, atomically: true, encoding: .utf8)
+            do {
+                try text.write(to: url, atomically: true, encoding: .utf8)
+                saveErrorMessage = nil
+            } catch {
+                PrismLog.persistence.error("Failed to save diagnostics report: \(error.localizedDescription, privacy: .private)")
+                saveErrorMessage = "Couldn't save the report (\(error.localizedDescription))."
+            }
         }
     }
 }

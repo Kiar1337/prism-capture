@@ -195,7 +195,7 @@ extension HomeLauncherView {
                 emptyMessage(
                     "bookmark",
                     "No Presets Yet",
-                    "Launch a source, set it up the way you like, then choose Save Configuration in the Display panel."
+                    "Launch a source, set it up the way you like, then choose Save Preset in the Display panel."
                 )
             } else {
                 HStack(spacing: 8) {
@@ -215,6 +215,7 @@ extension HomeLauncherView {
                                     .foregroundStyle(.secondary)
                             }
                             .buttonStyle(.plain)
+                            .accessibilityLabel("Clear search")
                             .help("Clear search")
                         }
                     }
@@ -393,25 +394,7 @@ extension HomeLauncherView {
                 .disabled(!isConnected)
 
                 Menu {
-                    if isConnected {
-                        Button {
-                            onApplyProfile(profile)
-                        } label: {
-                            Label("Launch", systemImage: "play.fill")
-                        }
-                    }
-                    Button {
-                        renameProfileText = profile.name
-                        renamingProfileID = profile.id
-                    } label: {
-                        Label("Rename…", systemImage: "pencil")
-                    }
-                    Divider()
-                    Button(role: .destructive) {
-                        onDeleteProfile(profile.id)
-                    } label: {
-                        Label("Delete", systemImage: "trash")
-                    }
+                    profileMenuItems(for: profile, isConnected: isConnected)
                 } label: {
                     Image(systemName: "ellipsis.circle")
                         .font(.callout)
@@ -429,15 +412,30 @@ extension HomeLauncherView {
         .frame(minHeight: 70)
         .modifier(SelectableCardSurfaceModifier(cornerRadius: 8, isEnabled: isConnected))
         .contextMenu {
-            if isConnected {
-                Button("Launch") { onApplyProfile(profile) }
+            profileMenuItems(for: profile, isConnected: isConnected)
+        }
+    }
+
+    @ViewBuilder
+    private func profileMenuItems(for profile: SavedCaptureProfile, isConnected: Bool) -> some View {
+        if isConnected {
+            Button {
+                onApplyProfile(profile)
+            } label: {
+                Label("Launch", systemImage: "play.fill")
             }
-            Button("Rename…") {
-                renameProfileText = profile.name
-                renamingProfileID = profile.id
-            }
-            Divider()
-            Button("Delete", role: .destructive) { onDeleteProfile(profile.id) }
+        }
+        Button {
+            renameProfileText = profile.name
+            renamingProfileID = profile.id
+        } label: {
+            Label("Rename…", systemImage: "pencil")
+        }
+        Divider()
+        Button(role: .destructive) {
+            onDeleteProfile(profile.id)
+        } label: {
+            Label("Delete", systemImage: "trash")
         }
     }
 

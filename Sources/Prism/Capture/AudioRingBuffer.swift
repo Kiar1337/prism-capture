@@ -10,6 +10,7 @@ import PrismAtomics
 /// caller's output buffers without mutating ring storage.
 public final class AudioRingBuffer: @unchecked Sendable {
     public struct Diagnostics: Sendable, Equatable {
+        /// Legacy field retained for API compatibility; always 0 since the wait-free atomic ring buffer replaced trylock access.
         public let trylockMisses: UInt64
         public let underruns: UInt64
         public let driftDrops: UInt64
@@ -360,7 +361,8 @@ public final class AudioRingBuffer: @unchecked Sendable {
             return
         }
 
-        // Publish our intended write horizon before re-reading the reader's active floor (seq_cst Dekker pair).
+        // Producer/consumer overlap guard (seq_cst Dekker pair): each side publishes its own
+        // active boundary before re-reading the other's, guaranteeing neither can miss the other's update.
         prism_atomic_i64_store_seq_cst(writeReserveHeadPtr, w + Int64(count))
         let activeFloor2 = prism_atomic_i64_load_seq_cst(activeReadFloorPtr)
         if activeFloor2 != Int64.max {
@@ -420,25 +422,17 @@ public final class AudioRingBuffer: @unchecked Sendable {
         storage[Int(index & storageMask) * 2 + 1]
     }
 
-    /// Reads `frameCount` stereo frames into separate left/right buffers, applying gain.
-    /// Returns the peak amplitude encountered. Wait-free (zero locks, zero spinning, zero allocations).
-    @discardableResult
-    public func readNonInterleaved(
-        left: UnsafeMutablePointer<Float>,
-        right: UnsafeMutablePointer<Float>,
-        frameCount: Int,
-        gain: Float
-    ) -> Float {
-        guard frameCount > 0 else { return 0 }
+    private struct RewindDecision {
+        let didRewind: Bool
+        let oldStart: Int64
+        let holdLeft: Float
+        let holdRight: Float
+        let readPos: Int64
+        let available: Int
+    }
 
-        // Publish our active read/rewind floor before sampling write horizon (seq_cst Dekker pair).
-        let r = prism_atomic_i64_load_relaxed(readHeadPtr)
-        let guardFloor = max(Int64(0), r - Int64(Self.rewindFrames))
-        prism_atomic_i64_store_seq_cst(activeReadFloorPtr, guardFloor)
-        defer { prism_atomic_i64_store_release(activeReadFloorPtr, Int64.max) }
-
-        let wReserved = prism_atomic_i64_load_seq_cst(writeReserveHeadPtr)
-        let w = prism_atomic_i64_load_acquire(writeHeadPtr)
+    @inline(__always)
+    private func syncControlEpochs(currentWriteHead w: Int64) {
         let currentClearEpoch = prism_atomic_u64_load_acquire(clearEpochPtr)
         if currentClearEpoch != consumerClearEpoch {
             consumerClearEpoch = currentClearEpoch
@@ -456,6 +450,163 @@ public final class AudioRingBuffer: @unchecked Sendable {
             consumerDelayIncreaseEpoch = currentDelayEpoch
             isPrimed = false
         }
+    }
+
+    /// Slow-clock rewind concealment: replay the last 512 frames with a 32-frame crossfade
+    /// directly into the output buffers instead of underrunning and re-priming.
+    @inline(__always)
+    private func attemptSlowClockRewind(
+        effectiveRead: Int64,
+        available: Int,
+        frameCount: Int,
+        extraDelay: Int,
+        writeHead w: Int64,
+        writeReservedHead wReserved: Int64
+    ) -> RewindDecision {
+        // With a sync delay, act as soon as the reserve above that delay is used up; waiting until the
+        // buffer is empty would let a slow capture clock eat the whole delay.
+        if available < frameCount + extraDelay,
+           capacityFrames >= Self.rewindFrames,
+           available + Self.rewindFrames <= capacityFrames,
+           framesPlayedSinceClear >= Self.rewindFrames,
+           (w - lastRewindWriteHead) >= Int64(Self.rewindFrames) {
+            let rewindStart = effectiveRead - Int64(Self.rewindFrames)
+            if rewindStart >= consumerClearFloor && rewindStart >= 0 && (wReserved - rewindStart) <= Int64(storageCapacity) {
+                var holdL = lastRawLeft
+                var holdR = lastRawRight
+                if available > 0 {
+                    let lastIdx = effectiveRead + Int64(available - 1)
+                    holdL = sampleLeft(lastIdx)
+                    holdR = sampleRight(lastIdx)
+                }
+                lastRewindWriteHead = w
+                _ = prism_atomic_u64_fetch_add_acq_rel(rewindTotalPtr, 1)
+                return RewindDecision(
+                    didRewind: true,
+                    oldStart: effectiveRead,
+                    holdLeft: holdL,
+                    holdRight: holdR,
+                    readPos: rewindStart,
+                    available: available + Self.rewindFrames
+                )
+            }
+        }
+        return RewindDecision(
+            didRewind: false,
+            oldStart: effectiveRead,
+            holdLeft: lastRawLeft,
+            holdRight: lastRawRight,
+            readPos: effectiveRead,
+            available: available
+        )
+    }
+
+    @inline(__always)
+    private func renderCrossfadePrefix(
+        left: UnsafeMutablePointer<Float>,
+        right: UnsafeMutablePointer<Float>,
+        readPos: Int64,
+        fadeCount: Int,
+        driftFadeCount: Int,
+        driftCrossfadeOldStart: Int64,
+        rewindFadeCount: Int,
+        rewindOldStart: Int64,
+        rewindUnread: Int,
+        rewindHoldLeft: Float,
+        rewindHoldRight: Float,
+        targetGain: Float,
+        startingGain: Float,
+        needsRamp: Bool,
+        rampCoeff: Float
+    ) -> (peak: Float, curGain: Float) {
+        var curGain = startingGain
+        var peak: Float = 0
+        for i in 0..<fadeCount {
+            if needsRamp {
+                curGain += (targetGain - curGain) * rampCoeff
+            } else {
+                curGain = targetGain
+            }
+            var rawL = sampleLeft(readPos + Int64(i))
+            var rawR = sampleRight(readPos + Int64(i))
+
+            if i < driftFadeCount {
+                let t = Float(i) / Float(driftFadeCount)
+                let oneMinusT = 1.0 - t
+                let oldL = sampleLeft(driftCrossfadeOldStart + Int64(i))
+                let oldR = sampleRight(driftCrossfadeOldStart + Int64(i))
+                rawL = oldL * oneMinusT + rawL * t
+                rawR = oldR * oneMinusT + rawR * t
+            } else {
+                let t = Float(i) / Float(rewindFadeCount)
+                let oneMinusT = 1.0 - t
+                let fromL: Float
+                let fromR: Float
+                if i < rewindUnread {
+                    fromL = sampleLeft(rewindOldStart + Int64(i))
+                    fromR = sampleRight(rewindOldStart + Int64(i))
+                } else {
+                    fromL = rewindHoldLeft
+                    fromR = rewindHoldRight
+                }
+                rawL = fromL * oneMinusT + rawL * t
+                rawR = fromR * oneMinusT + rawR * t
+            }
+
+            let l = Self.softLimit(rawL * curGain)
+            let rOut = Self.softLimit(rawR * curGain)
+            left[i] = l
+            right[i] = rOut
+            let absMax = max(abs(l), abs(rOut))
+            if absMax > peak { peak = absMax }
+        }
+        return (peak, curGain)
+    }
+
+    @inline(__always)
+    private func applyUnderrunFadeOut(
+        left: UnsafeMutablePointer<Float>,
+        right: UnsafeMutablePointer<Float>,
+        toRead: Int,
+        frameCount: Int
+    ) {
+        // Smoothly fade out the last few read samples to prevent an underrun click
+        let fadeTail = min(16, toRead)
+        for i in 0..<fadeTail {
+            let idx = toRead - fadeTail + i
+            let t = Float(fadeTail - 1 - i) / Float(fadeTail)
+            left[idx] *= t
+            right[idx] *= t
+        }
+        (left + toRead).update(repeating: 0, count: frameCount - toRead)
+        (right + toRead).update(repeating: 0, count: frameCount - toRead)
+        lastRawLeft = 0
+        lastRawRight = 0
+        isPrimed = false
+        _ = prism_atomic_u64_fetch_add_acq_rel(underrunTotalPtr, 1)
+    }
+
+    /// Reads `frameCount` stereo frames into separate left/right buffers, applying gain.
+    /// Returns the peak amplitude encountered. Wait-free (zero locks, zero spinning, zero allocations).
+    @discardableResult
+    public func readNonInterleaved(
+        left: UnsafeMutablePointer<Float>,
+        right: UnsafeMutablePointer<Float>,
+        frameCount: Int,
+        gain: Float
+    ) -> Float {
+        guard frameCount > 0 else { return 0 }
+
+        // Producer/consumer overlap guard (seq_cst Dekker pair): publish our active read/rewind
+        // floor before sampling the write horizon so the writer never overwrites live slots.
+        let r = prism_atomic_i64_load_relaxed(readHeadPtr)
+        let guardFloor = max(Int64(0), r - Int64(Self.rewindFrames))
+        prism_atomic_i64_store_seq_cst(activeReadFloorPtr, guardFloor)
+        defer { prism_atomic_i64_store_release(activeReadFloorPtr, Int64.max) }
+
+        let wReserved = prism_atomic_i64_load_seq_cst(writeReserveHeadPtr)
+        let w = prism_atomic_i64_load_acquire(writeHeadPtr)
+        syncControlEpochs(currentWriteHead: w)
 
         if Int64(frameCount) > prism_atomic_i64_load_relaxed(maxObservedQuantumPtr) {
             _ = prism_atomic_i64_fetch_max_acq_rel(maxObservedQuantumPtr, Int64(frameCount))
@@ -493,96 +644,49 @@ public final class AudioRingBuffer: @unchecked Sendable {
             driftCrossfadeOldStart = r
         }
 
-        // Slow-clock rewind concealment: replay the last 512 frames with a 32-frame crossfade
-        // directly into the output buffers instead of underrunning and re-priming.
-        var didRewind = false
-        var rewindOldStart: Int64 = effectiveRead
-        let rewindUnread = available
-        var rewindHoldL = lastRawLeft
-        var rewindHoldR = lastRawRight
-        var readPos = effectiveRead
-        var availAfterRewind = available
+        let rewind = attemptSlowClockRewind(
+            effectiveRead: effectiveRead,
+            available: available,
+            frameCount: frameCount,
+            extraDelay: extraDelay,
+            writeHead: w,
+            writeReservedHead: wReserved
+        )
+        let readPos = rewind.readPos
 
-        // With a sync delay, act as soon as the reserve above that delay is used up; waiting until the
-        // buffer is empty would let a slow capture clock eat the whole delay.
-        if available < frameCount + extraDelay,
-           capacityFrames >= Self.rewindFrames,
-           available + Self.rewindFrames <= capacityFrames,
-           framesPlayedSinceClear >= Self.rewindFrames,
-           (w - lastRewindWriteHead) >= Int64(Self.rewindFrames) {
-            let rewindStart = effectiveRead - Int64(Self.rewindFrames)
-            if rewindStart >= consumerClearFloor && rewindStart >= 0 && (wReserved - rewindStart) <= Int64(storageCapacity) {
-                if rewindUnread > 0 {
-                    let lastIdx = effectiveRead + Int64(rewindUnread - 1)
-                    rewindHoldL = sampleLeft(lastIdx)
-                    rewindHoldR = sampleRight(lastIdx)
-                }
-                didRewind = true
-                rewindOldStart = effectiveRead
-                readPos = rewindStart
-                availAfterRewind = available + Self.rewindFrames
-                lastRewindWriteHead = w
-                _ = prism_atomic_u64_fetch_add_acq_rel(rewindTotalPtr, 1)
-            }
-        }
-
-        let toRead = min(frameCount, availAfterRewind)
+        let toRead = min(frameCount, rewind.available)
         if smoothedGain < 0 {
             smoothedGain = gain
         }
         let rampCoeff: Float = 0.005 // ~4 ms de-zipping ramp at 48 kHz
         let needsRamp = abs(gain - smoothedGain) > 0.0001
-        var curGain = smoothedGain
-        var peak: Float = 0
 
-        let driftFadeCount = (driftCrossfadeOldStart >= 0 && !didRewind)
+        let driftFadeCount = (driftCrossfadeOldStart >= 0 && !rewind.didRewind)
             ? min(Self.driftCrossfadeFrames, toRead)
             : 0
-        let rewindFadeCount = didRewind
+        let rewindFadeCount = rewind.didRewind
             ? min(Self.rewindCrossfadeFrames, toRead)
             : 0
         let fadeCount = max(driftFadeCount, rewindFadeCount)
 
         // Phase A: crossfade prefix (at most 32 frames on drift clamp or rewind).
-        for i in 0..<fadeCount {
-            if needsRamp {
-                curGain += (gain - curGain) * rampCoeff
-            } else {
-                curGain = gain
-            }
-            var rawL = sampleLeft(readPos + Int64(i))
-            var rawR = sampleRight(readPos + Int64(i))
-
-            if i < driftFadeCount {
-                let t = Float(i) / Float(driftFadeCount)
-                let oneMinusT = 1.0 - t
-                let oldL = sampleLeft(driftCrossfadeOldStart + Int64(i))
-                let oldR = sampleRight(driftCrossfadeOldStart + Int64(i))
-                rawL = oldL * oneMinusT + rawL * t
-                rawR = oldR * oneMinusT + rawR * t
-            } else {
-                let t = Float(i) / Float(rewindFadeCount)
-                let oneMinusT = 1.0 - t
-                let fromL: Float
-                let fromR: Float
-                if i < rewindUnread {
-                    fromL = sampleLeft(rewindOldStart + Int64(i))
-                    fromR = sampleRight(rewindOldStart + Int64(i))
-                } else {
-                    fromL = rewindHoldL
-                    fromR = rewindHoldR
-                }
-                rawL = fromL * oneMinusT + rawL * t
-                rawR = fromR * oneMinusT + rawR * t
-            }
-
-            let l = Self.softLimit(rawL * curGain)
-            let rOut = Self.softLimit(rawR * curGain)
-            left[i] = l
-            right[i] = rOut
-            let absMax = max(abs(l), abs(rOut))
-            if absMax > peak { peak = absMax }
-        }
+        var (peak, curGain) = renderCrossfadePrefix(
+            left: left,
+            right: right,
+            readPos: readPos,
+            fadeCount: fadeCount,
+            driftFadeCount: driftFadeCount,
+            driftCrossfadeOldStart: driftCrossfadeOldStart,
+            rewindFadeCount: rewindFadeCount,
+            rewindOldStart: rewind.oldStart,
+            rewindUnread: available,
+            rewindHoldLeft: rewind.holdLeft,
+            rewindHoldRight: rewind.holdRight,
+            targetGain: gain,
+            startingGain: smoothedGain,
+            needsRamp: needsRamp,
+            rampCoeff: rampCoeff
+        )
 
         // Phase B: steady-state contiguous pointer runs (zero masking or crossfade branches).
         var out = fadeCount
@@ -628,20 +732,7 @@ public final class AudioRingBuffer: @unchecked Sendable {
         }
 
         if toRead < frameCount {
-            // Smoothly fade out the last few read samples to prevent an underrun click
-            let fadeTail = min(16, toRead)
-            for i in 0..<fadeTail {
-                let idx = toRead - fadeTail + i
-                let t = Float(fadeTail - 1 - i) / Float(fadeTail)
-                left[idx] *= t
-                right[idx] *= t
-            }
-            (left + toRead).update(repeating: 0, count: frameCount - toRead)
-            (right + toRead).update(repeating: 0, count: frameCount - toRead)
-            lastRawLeft = 0
-            lastRawRight = 0
-            isPrimed = false
-            _ = prism_atomic_u64_fetch_add_acq_rel(underrunTotalPtr, 1)
+            applyUnderrunFadeOut(left: left, right: right, toRead: toRead, frameCount: frameCount)
         }
 
         prism_atomic_i64_store_release(readHeadPtr, newReadPos)

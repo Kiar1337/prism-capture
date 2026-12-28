@@ -51,6 +51,129 @@ struct ContentView: View {
         #endif
         let visibleVideoDevices = settings.visibleVideoDevices(from: engine.videoDevices)
 
+        mainLayers(
+            visibleVideoDevices: visibleVideoDevices,
+            effectiveProfiles: effectiveProfiles,
+            filteredProfiles: filteredProfiles
+        )
+        .modifier(windowAndChromeModifier)
+        .onChange(of: engine.lastSavedMediaURL) { _, newURL in
+            guard let newURL else { return }
+            withAnimation(.easeInOut(duration: 0.2)) {
+                toastMessage = nil
+                savedToastURL = newURL
+            }
+        }
+        .onChange(of: engine.clipboardCopyCount) { _, _ in
+            withAnimation(.easeInOut(duration: 0.2)) {
+                savedToastURL = nil
+                toastMessage = "Copied Frame to Clipboard"
+            }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)) { _ in
+            launcherPreview.stop()
+            #if PRISM_DEMO
+            if DemoModeConfig.active == nil {
+                settings.saveNow(currentPreferences)
+            }
+            #else
+            settings.saveNow(currentPreferences)
+            #endif
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            guard engine.permissionState != .authorized || engine.audioPermissionState != .authorized else {
+                return
+            }
+            Task { @MainActor in
+                await engine.refreshPermissions(requestIfNotDetermined: false)
+            }
+        }
+        .onChange(of: engine.selectedVideoDeviceID) { _, newID in
+            settings.showsOriginal = false
+            if newID == nil {
+                isPopoverOpen = false
+                hideControlsTask?.cancel()
+                hideCursorTask?.cancel()
+                mutedBadgeTask?.cancel()
+                wasJustMuted = false
+                controlsVisible = true
+                NSCursor.setHiddenUntilMouseMoves(false)
+            } else {
+                revealControlsTemporarily()
+            }
+        }
+        .onChange(of: engine.videoDevices) { _, devices in
+            settings.refreshHiddenSourceNames(from: devices)
+            reconcileLauncherSelection(with: settings.visibleVideoDevices(from: devices))
+        }
+        .onChange(of: settings.hiddenVideoSources) { _, _ in
+            reconcileLauncherSelection(with: settings.visibleVideoDevices(from: engine.videoDevices))
+        }
+        .onChange(of: settings.showsOriginal) { _, isOn in
+            engine.renderer?.setShowsOriginal(isOn)
+        }
+        .onChange(of: settings.display.effects) { old, new in
+            // Changing an effect without seeing it would be confusing.
+            if settings.showsOriginal, new.changesPicture(from: old) { settings.showsOriginal = false }
+        }
+        .onChange(of: engine.isMuted) { _, isMuted in
+            mutedBadgeTask?.cancel()
+            wasJustMuted = isMuted
+            guard isMuted else { return }
+            mutedBadgeTask = Task { @MainActor in
+                try? await Task.sleep(for: .seconds(3))
+                guard !Task.isCancelled else { return }
+                withAnimation(.easeInOut(duration: 0.2)) { wasJustMuted = false }
+            }
+        }
+        .onChange(of: settings.display.colorSpaceMode) { _, newMode in
+            engine.recordingConfig.colorSpaceMode = newMode
+        }
+        .onChange(of: settings.display.aspectRatioOverride) { _, _ in
+            engine.notifyDisplayGeometryChanged()
+        }
+        .onChange(of: settings.display.effects.transformFlags) { _, _ in
+            engine.notifyDisplayGeometryChanged()
+        }
+        .sheet(isPresented: Bindable(settings).showDiagnosticsSheet) {
+            DiagnosticsSheetView(engine: engine, settings: settings)
+        }
+        .onChange(of: currentPreferences) { _, updated in
+            #if PRISM_DEMO
+            if DemoModeConfig.active == nil {
+                settings.scheduleSave(updated)
+            }
+            #else
+            settings.scheduleSave(updated)
+            #endif
+        }
+        .onChange(of: settings.showHUD) { _, _ in
+            engine.collectAudioDiagnostics = settings.showHUD
+        }
+        .task {
+            await performStartup()
+        }
+        .onDisappear {
+            launcherPreview.stop()
+            hideControlsTask?.cancel()
+            hideCursorTask?.cancel()
+            mutedBadgeTask?.cancel()
+            NSCursor.setHiddenUntilMouseMoves(false)
+            #if PRISM_DEMO
+            if DemoModeConfig.active == nil {
+                settings.saveNow(currentPreferences)
+            }
+            #else
+            settings.saveNow(currentPreferences)
+            #endif
+        }
+    }
+
+    private func mainLayers(
+        visibleVideoDevices: [VideoDeviceOption],
+        effectiveProfiles: [SavedCaptureProfile],
+        filteredProfiles: [SavedCaptureProfile]
+    ) -> some View {
         ZStack {
             Group {
                 if engine.selectedVideoDeviceID == nil {
@@ -171,6 +294,7 @@ struct ContentView: View {
                         HStack(spacing: 6) {
                             Image(systemName: "pause.circle.fill")
                                 .foregroundStyle(.orange)
+                                .accessibilityHidden(true)
                             Text("Frame Frozen • Press ⌘P to Resume")
                                 .font(.caption.weight(.medium))
                                 .foregroundStyle(.primary)
@@ -180,6 +304,7 @@ struct ContentView: View {
                         .modifier(LiquidGlassHUDModifier())
                     }
                     .buttonStyle(.plain)
+                    .accessibilityLabel("Resume live video capture")
                     .help("Resume live video capture (⌘P)")
                     .padding(.top, 12)
                     Spacer()
@@ -233,197 +358,77 @@ struct ContentView: View {
 
             notifications
         }
-        .background(
-            WindowChromeAccessor(
-                alwaysOnTop: settings.alwaysOnTop,
-                showTrafficLights: shouldShowChrome,
-                isCapturing: engine.selectedVideoDeviceID != nil,
-                startInFullScreen: settings.startInFullScreen,
-                isReconnect: engine.didResumeAfterReconnect,
-                onWindowClose: {
-                    launcherPreview.stop()
-                    engine.selectVideoDevice(id: nil)
-                }
-            )
-        )
-        .onKeyPress(.escape) {
-            guard engine.selectedVideoDeviceID != nil,
-                  !isPopoverOpen,
-                  !isMenuOpen,
-                  let window = NSApp.keyWindow,
-                  window.styleMask.contains(.fullScreen) else {
-                return .ignored
-            }
-            window.toggleFullScreen(nil)
-            return .handled
-        }
-        .onChange(of: shouldShowChrome) { _, show in
-            hideCursorTask?.cancel()
-            if show || engine.selectedVideoDeviceID == nil {
-                NSCursor.setHiddenUntilMouseMoves(false)
-            } else if engine.isRunning {
-                // Hide cursor just as the 0.2s chrome fade-out finishes
-                hideCursorTask = Task { @MainActor in
-                    try? await Task.sleep(for: .milliseconds(210))
-                    guard !Task.isCancelled,
-                          !shouldShowChrome,
-                          engine.isRunning,
-                          engine.selectedVideoDeviceID != nil else { return }
-                    NSCursor.setHiddenUntilMouseMoves(true)
-                }
-            }
-        }
-        .onChange(of: engine.lastSavedMediaURL) { _, newURL in
-            guard let newURL else { return }
-            withAnimation(.easeInOut(duration: 0.2)) {
-                toastMessage = nil
-                savedToastURL = newURL
-            }
-        }
-        .onChange(of: engine.clipboardCopyCount) { _, _ in
-            withAnimation(.easeInOut(duration: 0.2)) {
-                savedToastURL = nil
-                toastMessage = "Copied Frame to Clipboard"
-            }
-        }
-        .onChange(of: isPopoverOpen) { _, open in
-            if open {
-                hideControlsTask?.cancel()
-            } else {
-                scheduleHideControls()
-            }
-        }
-        .onReceive(NotificationCenter.default.publisher(for: NSMenu.didBeginTrackingNotification)) { _ in
-            isMenuOpen = true
-            controlsVisible = true
-            hideControlsTask?.cancel()
-        }
-        .onReceive(NotificationCenter.default.publisher(for: NSMenu.didEndTrackingNotification)) { _ in
-            isMenuOpen = false
-            scheduleHideControls()
-        }
-        .onReceive(NotificationCenter.default.publisher(for: NSApplication.willTerminateNotification)) { _ in
-            launcherPreview.stop()
-            #if PRISM_DEMO
-            if DemoModeConfig.active == nil {
-                settings.saveNow(currentPreferences)
-            }
-            #else
-            settings.saveNow(currentPreferences)
-            #endif
-        }
-        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
-            guard engine.permissionState != .authorized || engine.audioPermissionState != .authorized else {
-                return
-            }
-            Task { @MainActor in
-                await engine.refreshPermissions(requestIfNotDetermined: false)
-            }
-        }
-        .onContinuousHover { phase in
-            switch phase {
-            case .active:
-                revealControlsTemporarily()
-            case .ended:
-                scheduleHideControls()
-            }
-        }
-        .onChange(of: engine.selectedVideoDeviceID) { _, newID in
-            settings.showsOriginal = false
-            if newID == nil {
-                isPopoverOpen = false
-                hideControlsTask?.cancel()
+    }
+
+    private var windowAndChromeModifier: WindowAndChromeModifier {
+        WindowAndChromeModifier(
+            alwaysOnTop: settings.alwaysOnTop,
+            shouldShowChrome: shouldShowChrome,
+            isCapturing: engine.selectedVideoDeviceID != nil,
+            startInFullScreen: settings.startInFullScreen,
+            isReconnect: engine.didResumeAfterReconnect,
+            isPopoverOpen: isPopoverOpen,
+            isMenuOpen: isMenuOpen,
+            onWindowClose: {
+                launcherPreview.stop()
+                engine.selectVideoDevice(id: nil)
+            },
+            onCursorVisibilityChange: { show in
                 hideCursorTask?.cancel()
-                mutedBadgeTask?.cancel()
-                wasJustMuted = false
-                controlsVisible = true
-                NSCursor.setHiddenUntilMouseMoves(false)
-            } else {
-                revealControlsTemporarily()
-            }
+                if show || engine.selectedVideoDeviceID == nil {
+                    NSCursor.setHiddenUntilMouseMoves(false)
+                } else if engine.isRunning {
+                    // Hide cursor just as the 0.2s chrome fade-out finishes
+                    hideCursorTask = Task { @MainActor in
+                        try? await Task.sleep(for: .milliseconds(210))
+                        guard !Task.isCancelled,
+                              !shouldShowChrome,
+                              engine.isRunning,
+                              engine.selectedVideoDeviceID != nil else { return }
+                        NSCursor.setHiddenUntilMouseMoves(true)
+                    }
+                }
+            },
+            onPopoverOpenChange: { open in
+                if open {
+                    hideControlsTask?.cancel()
+                } else {
+                    scheduleHideControls()
+                }
+            },
+            onMenuTrackingChange: { tracking in
+                isMenuOpen = tracking
+                if tracking {
+                    controlsVisible = true
+                    hideControlsTask?.cancel()
+                } else {
+                    scheduleHideControls()
+                }
+            },
+            onRevealControls: revealControlsTemporarily,
+            onScheduleHideControls: scheduleHideControls
+        )
+    }
+
+    private func performStartup() async {
+        #if PRISM_DEMO
+        if let demo = DemoModeConfig.active {
+            controlsVisible = true
+            engine.startDemoMode(scene: demo.scene)
+            reconcileLauncherSelection(with: engine.videoDevices)
+            return
         }
-        .onChange(of: engine.videoDevices) { _, devices in
-            settings.refreshHiddenSourceNames(from: devices)
-            reconcileLauncherSelection(with: settings.visibleVideoDevices(from: devices))
+        #endif
+        let engineRef = engine
+        profileStore.onPersistenceError = { [weak engineRef] message in
+            engineRef?.postNotice(message, source: .system, severity: .warning)
         }
-        .onChange(of: settings.hiddenVideoSources) { _, _ in
-            reconcileLauncherSelection(with: settings.visibleVideoDevices(from: engine.videoDevices))
-        }
-        .onChange(of: settings.showsOriginal) { _, isOn in
-            engine.renderer?.setShowsOriginal(isOn)
-        }
-        .onChange(of: settings.display.effects) { old, new in
-            // Changing an effect without seeing it would be confusing.
-            if settings.showsOriginal, new.changesPicture(from: old) { settings.showsOriginal = false }
-        }
-        .onChange(of: engine.isMuted) { _, isMuted in
-            mutedBadgeTask?.cancel()
-            wasJustMuted = isMuted
-            guard isMuted else { return }
-            mutedBadgeTask = Task { @MainActor in
-                try? await Task.sleep(for: .seconds(3))
-                guard !Task.isCancelled else { return }
-                withAnimation(.easeInOut(duration: 0.2)) { wasJustMuted = false }
-            }
-        }
-        .onChange(of: settings.display.colorSpaceMode) { _, newMode in
-            engine.recordingConfig.colorSpaceMode = newMode
-        }
-        .onChange(of: settings.display.aspectRatioOverride) { _, _ in
-            engine.notifyDisplayGeometryChanged()
-        }
-        .onChange(of: settings.display.effects.transformFlags) { _, _ in
-            engine.notifyDisplayGeometryChanged()
-        }
-        .sheet(isPresented: Bindable(settings).showDiagnosticsSheet) {
-            DiagnosticsSheetView(engine: engine, settings: settings)
-        }
-        .onChange(of: currentPreferences) { _, updated in
-            #if PRISM_DEMO
-            if DemoModeConfig.active == nil {
-                settings.scheduleSave(updated)
-            }
-            #else
-            settings.scheduleSave(updated)
-            #endif
-        }
-        .onChange(of: settings.showHUD) { _, _ in
-            engine.collectAudioDiagnostics = settings.showHUD
-        }
-        .task {
-            #if PRISM_DEMO
-            if let demo = DemoModeConfig.active {
-                controlsVisible = true
-                engine.startDemoMode(scene: demo.scene)
-                reconcileLauncherSelection(with: engine.videoDevices)
-                return
-            }
-            #endif
-            let engineRef = engine
-            profileStore.onPersistenceError = { [weak engineRef] message in
-                engineRef?.postNotice(message, source: .system, severity: .warning)
-            }
-            engine.collectAudioDiagnostics = settings.showHUD
-            engine.recordingConfig.colorSpaceMode = settings.display.colorSpaceMode
-            reloadCustomEffectAssets()
-            await engine.start()
-            settings.refreshHiddenSourceNames(from: engine.videoDevices)
-            reconcileLauncherSelection(with: settings.visibleVideoDevices(from: engine.videoDevices))
-        }
-        .onDisappear {
-            launcherPreview.stop()
-            hideControlsTask?.cancel()
-            hideCursorTask?.cancel()
-            mutedBadgeTask?.cancel()
-            NSCursor.setHiddenUntilMouseMoves(false)
-            #if PRISM_DEMO
-            if DemoModeConfig.active == nil {
-                settings.saveNow(currentPreferences)
-            }
-            #else
-            settings.saveNow(currentPreferences)
-            #endif
-        }
+        engine.collectAudioDiagnostics = settings.showHUD
+        engine.recordingConfig.colorSpaceMode = settings.display.colorSpaceMode
+        reloadCustomEffectAssets()
+        await engine.start()
+        settings.refreshHiddenSourceNames(from: engine.videoDevices)
+        reconcileLauncherSelection(with: settings.visibleVideoDevices(from: engine.videoDevices))
     }
 
     // MARK: - Notifications
@@ -537,52 +542,14 @@ struct ContentView: View {
         if shaderPath == nil && shaderBookmark == nil { renderer?.clearCustomMetalShader() }
         guard lutPath != nil || lutBookmark != nil || shaderPath != nil || shaderBookmark != nil else { return }
 
-        struct LoadOutcome: Sendable {
-            var preparedLUT: MetalRenderer.PreparedCubeLUT?
-            var lutError: String?
-            var lutResolvedPath: String?
-            var lutRefreshedBookmark: Data?
-            var preparedShader: MetalRenderer.PreparedCustomMetalShader?
-            var shaderError: String?
-            var shaderResolvedPath: String?
-            var shaderRefreshedBookmark: Data?
-        }
-
         Task { @MainActor in
-            let result = await Task.detached(priority: .userInitiated) { () -> LoadOutcome in
-                var out = LoadOutcome()
-                if lutPath != nil || lutBookmark != nil {
-                    do {
-                        if let resolved = try SecurityBookmark.withAccessedURL(
-                            bookmark: lutBookmark,
-                            fallbackPath: lutPath,
-                            body: { url in try renderer?.prepareCubeLUT(url: url) }
-                        ) {
-                            out.preparedLUT = resolved.value
-                            out.lutResolvedPath = resolved.resolvedPath
-                            out.lutRefreshedBookmark = resolved.refreshedBookmark
-                        }
-                    } catch {
-                        out.lutError = error.localizedDescription
-                    }
-                }
-                if shaderPath != nil || shaderBookmark != nil {
-                    do {
-                        if let resolved = try SecurityBookmark.withAccessedURL(
-                            bookmark: shaderBookmark,
-                            fallbackPath: shaderPath,
-                            body: { url in try renderer?.prepareCustomMetalShader(url: url) }
-                        ) {
-                            out.preparedShader = resolved.value
-                            out.shaderResolvedPath = resolved.resolvedPath
-                            out.shaderRefreshedBookmark = resolved.refreshedBookmark
-                        }
-                    } catch {
-                        out.shaderError = error.localizedDescription
-                    }
-                }
-                return out
-            }.value
+            let result = await CustomEffectLoader.reloadSaved(
+                lutPath: lutPath,
+                lutBookmark: lutBookmark,
+                shaderPath: shaderPath,
+                shaderBookmark: shaderBookmark,
+                renderer: renderer
+            )
 
             // The user may have picked other files while this was loading; do not install stale assets.
             guard settings.display.effects.customCubeLUTPath == lutPath,
@@ -685,5 +652,66 @@ struct ContentView: View {
                 controlsVisible = false
             }
         }
+    }
+}
+
+private struct WindowAndChromeModifier: ViewModifier {
+    let alwaysOnTop: Bool
+    let shouldShowChrome: Bool
+    let isCapturing: Bool
+    let startInFullScreen: Bool
+    let isReconnect: Bool
+    let isPopoverOpen: Bool
+    let isMenuOpen: Bool
+    let onWindowClose: @MainActor @Sendable () -> Void
+    let onCursorVisibilityChange: (Bool) -> Void
+    let onPopoverOpenChange: (Bool) -> Void
+    let onMenuTrackingChange: (Bool) -> Void
+    let onRevealControls: () -> Void
+    let onScheduleHideControls: () -> Void
+
+    func body(content: Content) -> some View {
+        content
+            .background(
+                WindowChromeAccessor(
+                    alwaysOnTop: alwaysOnTop,
+                    showTrafficLights: shouldShowChrome,
+                    isCapturing: isCapturing,
+                    startInFullScreen: startInFullScreen,
+                    isReconnect: isReconnect,
+                    onWindowClose: onWindowClose
+                )
+            )
+            .onKeyPress(.escape) {
+                guard isCapturing,
+                      !isPopoverOpen,
+                      !isMenuOpen,
+                      let window = NSApp.keyWindow,
+                      window.styleMask.contains(.fullScreen) else {
+                    return .ignored
+                }
+                window.toggleFullScreen(nil)
+                return .handled
+            }
+            .onChange(of: shouldShowChrome) { _, show in
+                onCursorVisibilityChange(show)
+            }
+            .onChange(of: isPopoverOpen) { _, open in
+                onPopoverOpenChange(open)
+            }
+            .onReceive(NotificationCenter.default.publisher(for: NSMenu.didBeginTrackingNotification)) { _ in
+                onMenuTrackingChange(true)
+            }
+            .onReceive(NotificationCenter.default.publisher(for: NSMenu.didEndTrackingNotification)) { _ in
+                onMenuTrackingChange(false)
+            }
+            .onContinuousHover { phase in
+                switch phase {
+                case .active:
+                    onRevealControls()
+                case .ended:
+                    onScheduleHideControls()
+                }
+            }
     }
 }

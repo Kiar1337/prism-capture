@@ -614,7 +614,7 @@ extension PrismTests {
         }
     }
 
-    @Test("T3 regression: late audio buffers after stop() cannot restart AudioEngine until a new session begins accepting input")
+    @Test("Late audio buffers after stop() cannot restart AudioEngine until a new session begins accepting input")
     func audioEngineIgnoresLateInputAfterStopUntilReenabled() async {
         let engine = AudioEngine()
         defer { engine.stop() }
@@ -649,7 +649,7 @@ extension PrismTests {
         engine.stop()
     }
 
-    @Test("T10 regression: unplugged audio output device is remembered and restored on reconnect")
+    @Test("Unplugged audio output device is remembered and restored on reconnect")
     @MainActor
     func unpluggedOutputDeviceIsPreservedAndRestored() {
         let engine = CaptureEngine()
@@ -886,7 +886,7 @@ extension PrismTests {
         }
     }
 
-    @Test("N1 regression: AudioRingBuffer counts writer overflows when dropping samples and resets on clear()")
+    @Test("AudioRingBuffer counts writer overflows when dropping samples and resets on clear()")
     func audioRingBufferCountsOverflows() {
         let ring = AudioRingBuffer(capacityFrames: 1024, prebufferFrames: 128, maxBufferedFrames: 512, targetClampFrames: 256)
         #expect(ring.diagnostics.overflows == 0)
@@ -908,19 +908,7 @@ extension PrismTests {
         #expect(ring.diagnostics.overflows == 0)
     }
 
-    @Test("N3 regression: CaptureEngine clamps unsupported replayBufferSeconds cleanly")
-    @MainActor
-    func captureEngineClampsUnsupportedReplayDuration() {
-        let engine = CaptureEngine()
-        engine.replayBufferSeconds = 15
-        #expect(engine.replayBufferSeconds == 15)
-        engine.replayBufferSeconds = 99
-        #expect(engine.replayBufferSeconds == 30)
-        engine.replayBufferSeconds = -5
-        #expect(engine.replayBufferSeconds == 30)
-    }
-
-    @Test("P4 regression: Adaptive audio preference defaults false and round-trips flat")
+    @Test("Adaptive audio preference defaults false and round-trips flat")
     func adaptiveAudioPreferencePersistence() throws {
         #expect(!AppPreferences().adaptiveAudioLatencyEnabled)
         let legacy = try JSONDecoder().decode(AppPreferences.self, from: Data("{}".utf8))
@@ -933,7 +921,7 @@ extension PrismTests {
         #expect(decoded.adaptiveAudioLatencyEnabled)
     }
 
-    @Test("P4 regression: AudioRingBuffer tracks observedDeviceQuantum and adjusts adaptive targets safely")
+    @Test("AudioRingBuffer tracks observedDeviceQuantum and adjusts adaptive targets safely")
     func audioRingBufferQuantumAndAdaptiveTargets() {
         let ring = AudioRingBuffer()
         #expect(ring.diagnostics.targetClampFrames == 1536)
@@ -1014,7 +1002,7 @@ extension PrismTests {
         #expect(ring.diagnostics.captureChunkFrames == 0)
     }
 
-    @Test("P4 regression: AdaptiveAudioLatencyController steps down, enforces aggressive floor, and restores default on underrun with 5-min cooldown")
+    @Test("AdaptiveAudioLatencyController steps down, enforces aggressive floor, and restores default on underrun with 5-min cooldown")
     func adaptiveAudioControllerBehaviorAndCooldown() {
         var controller = AdaptiveAudioLatencyController()
         let q256 = AudioRingBuffer.Diagnostics(observedDeviceQuantum: 256)
@@ -1113,7 +1101,7 @@ extension PrismTests {
 }
 
 extension AudioSimulationTests {
-    @Test("P4 regression: Adaptive audio drift simulations (-100/-300/0 ppm) stay click-free >= floor and recover on underrun")
+    @Test("Adaptive audio drift simulations (-100/-300/0 ppm) stay click-free >= floor and recover on underrun")
     func adaptiveAudioDriftSimulations() {
         func runSim(ppm: Double, seconds: Double, quantum: Int, writeFrames: Int = 480, lateMs: [Double] = [0], sampleRate: Double = 48_000) -> (ring: AudioRingBuffer, controller: AdaptiveAudioLatencyController, maxStep: Float) {
             let scale = AudioEngine.rateScale(sampleRate)
@@ -1267,92 +1255,5 @@ extension AudioSimulationTests {
 
         ring.clear()
         #expect(ring.soundLatencySeconds == 0)
-    }
-
-    @Test("Debug HUD lists only the counters that happened")
-    func hudCounters() {
-        #expect(HUDCounter.skippedFrames(LatencySnapshot()).isEmpty)
-        #expect(HUDCounter.soundProblems(.init()).isEmpty)
-
-        var stats = LatencySnapshot()
-        stats.renderSkippedFrames = 3
-        #expect(HUDCounter.skippedFrames(stats).map(\.title) == ["Render Skips"])
-
-        let sound = HUDCounter.soundProblems(.init(underruns: 2, driftDrops: 7))
-        #expect(sound.map(\.title) == ["Underruns", "Drift Trims"])
-        #expect(sound.map(\.value) == ["2", "7"])
-    }
-
-    @Test("HUD numbers turn red only after 5 seconds of a really bad state and recover by themselves")
-    func hudAlertsNeedLastingProblems() {
-        var good = LatencySnapshot()
-        good.targetFPS = 60
-        good.fps = 60
-        good.deliveryLatencyMs = 18
-        good.screenLatencyMs = 41 // normal with VSync on
-        var bad = good
-        bad.fps = 40
-        bad.frameIntervalMs = 25
-        bad.maxIntervalMs = 50 // frames get lost on the way
-        bad.screenLatencyMs = 90
-
-        var alerts = HUDAlerts()
-        func run(_ s: LatencySnapshot, checks: Int, dropped: Int = 5, recordingDropped: Int = 0) {
-            var s = s
-            s.droppedFrames = dropped
-            for _ in 0..<checks {
-                alerts.check(stats: s, soundDelayMs: 21, soundBreaks: 0, recordingDropped: recordingDropped)
-            }
-        }
-        run(good, checks: 40)
-        #expect(alerts.red.isEmpty)
-        run(bad, checks: 9) // 4.5 s
-        #expect(alerts.red.isEmpty)
-        run(bad, checks: 1)
-        #expect(alerts.red == [.frameRate, .picture])
-        run(good, checks: 5)
-        #expect(alerts.red.isEmpty)
-
-        // One burst of drops stays normal; drops that keep coming turn red.
-        run(good, checks: 20, dropped: 9)
-        #expect(alerts.red.isEmpty)
-        for total in 10..<30 {
-            run(good, checks: 1, dropped: total)
-        }
-        #expect(alerts.red == [.dropped])
-
-        // Back at zero it is normal at once, and recording drops never color the main number.
-        run(good, checks: 1, dropped: 0)
-        #expect(alerts.red.isEmpty)
-        for total in 1..<20 {
-            run(good, checks: 1, dropped: 0, recordingDropped: total)
-        }
-        #expect(alerts.red == [.recordingDropped])
-
-        // A healthy 60 fps source in a 120 fps format is not a problem; no frames at all is one.
-        var half = LatencySnapshot()
-        half.targetFPS = 120
-        half.fps = 60
-        half.frameIntervalMs = 16.7
-        half.maxIntervalMs = 17.5
-        run(half, checks: 40, dropped: 0)
-        #expect(alerts.red.isEmpty)
-        half.fps = 0
-        half.frameIntervalMs = 0
-        run(half, checks: 10, dropped: 0)
-        #expect(alerts.red == [.frameRate])
-        run(good, checks: 10, dropped: 0)
-
-        // One lost frame now and then (every 2.5 s) isn't really bad.
-        for check in 0..<120 {
-            run(good, checks: 1, dropped: 1 + check / 5)
-        }
-        #expect(alerts.red.isEmpty)
-
-        var sound = HUDAlerts()
-        for total in 0..<20 {
-            sound.check(stats: good, soundDelayMs: 21, soundBreaks: UInt64(total), recordingDropped: 0)
-        }
-        #expect(sound.red == [.sound])
     }
 }

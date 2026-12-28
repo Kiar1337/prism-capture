@@ -189,12 +189,7 @@ public final class ReplayBufferManager: Sendable {
     }
 
     static var audioSettings: [String: Any] {
-        [
-            AVFormatIDKey: kAudioFormatMPEG4AAC,
-            AVSampleRateKey: 48_000,
-            AVNumberOfChannelsKey: 2,
-            AVEncoderBitRateKey: 320_000
-        ]
+        RecordingManager.makeAudioSettings(proResPCM: false)
     }
 
     let fastState = OSAllocatedUnfairLock(initialState: FastState())
@@ -227,7 +222,7 @@ public final class ReplayBufferManager: Sendable {
     }
 
     /// Test-only hook: delays non-save segment `finishWriting` completion callbacks on `writerQueue`
-    /// so tests can deterministically exercise the R7 finishing-segment race and timeout path.
+    /// so tests can deterministically exercise the finishing-segment race and timeout path.
     /// Always 0 in production.
     var testFinishDelaySeconds: Double {
         get { fastState.withLock { $0.testFinishDelaySeconds } }

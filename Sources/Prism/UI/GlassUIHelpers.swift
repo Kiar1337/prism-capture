@@ -155,19 +155,6 @@ enum PrismTheme {
     static let indigo = Color(red: 0.42, green: 0.44, blue: 1.0)
     /// Refracted violet-magenta facet.
     static let magenta = Color(red: 0.84, green: 0.30, blue: 0.92)
-
-    static func spectrumBorder(for colorScheme: ColorScheme, opacity: Double? = nil) -> LinearGradient {
-        let alpha = opacity ?? (colorScheme == .dark ? 0.42 : 0.36)
-        return LinearGradient(
-            colors: [
-                cyan.opacity(alpha),
-                prismBlue.opacity(alpha * 0.85),
-                magenta.opacity(alpha * 0.90)
-            ],
-            startPoint: .topLeading,
-            endPoint: .bottomTrailing
-        )
-    }
 }
 
 // MARK: - Unified Design Surface Contrast Tokens
@@ -384,19 +371,41 @@ extension View {
 
 // MARK: - Single Contrasted Capsule Pill Button Style
 
+struct BottleneckNoticeBanner: View {
+    let message: String
+    @Environment(\.colorScheme) private var colorScheme
+
+    var body: some View {
+        HStack(spacing: 6) {
+            Image(systemName: "bolt.horizontal.circle.fill")
+                .foregroundStyle(DesignSurfaceTokens.warningText(for: colorScheme))
+                .accessibilityHidden(true)
+            Text(message)
+                .font(.caption2)
+                .foregroundStyle(DesignSurfaceTokens.warningText(for: colorScheme))
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(8)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(.orange.opacity(0.10), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .strokeBorder(.orange.opacity(0.28), lineWidth: 0.5)
+        )
+    }
+}
+
 struct ContrastedCapsulePillStyle: ButtonStyle {
     var isActive: Bool = false
     var horizontalPadding: CGFloat = 10
     var verticalPadding: CGFloat = 4
-    var usesGlassEffect: Bool = false
 
     func makeBody(configuration: Configuration) -> some View {
         BodyView(
             configuration: configuration,
             isActive: isActive,
             horizontalPadding: horizontalPadding,
-            verticalPadding: verticalPadding,
-            usesGlassEffect: usesGlassEffect
+            verticalPadding: verticalPadding
         )
     }
 
@@ -405,7 +414,6 @@ struct ContrastedCapsulePillStyle: ButtonStyle {
         let isActive: Bool
         let horizontalPadding: CGFloat
         let verticalPadding: CGFloat
-        let usesGlassEffect: Bool
 
         @Environment(\.colorScheme) private var colorScheme
         @Environment(\.prismAccent) private var prismAccent
@@ -425,52 +433,26 @@ struct ContrastedCapsulePillStyle: ButtonStyle {
         }
 
         var body: some View {
-            let pillContent = configuration.label
+            configuration.label
                 .padding(.horizontal, horizontalPadding)
                 .padding(.vertical, verticalPadding)
-
-            Group {
-                if #available(macOS 26.0, *), usesGlassEffect {
-                    let activeTint: Color? = {
-                        if configuration.isPressed { return Color.primary.opacity(0.14) }
-                        if isActive { return prismAccent.opacity(colorScheme == .dark ? 0.36 : 0.24) }
-                        if isHovered { return prismAccent.opacity(colorScheme == .dark ? 0.15 : 0.10) }
-                        return nil
-                    }()
-                    pillContent
-                        .background(
-                            DesignSurfaceTokens.recessedFill(for: colorScheme).opacity(0.56),
-                            in: Capsule()
-                        )
-                        .glassEffect(
-                            activeTint.map { .regular.tint($0).interactive() } ?? .regular.interactive(),
-                            in: Capsule()
-                        )
-                        .overlay(
-                            Capsule()
-                                .strokeBorder(borderColor, lineWidth: isActive ? 1.25 : 1)
-                        )
-                } else {
-                    pillContent
-                        .background {
-                            ZStack {
-                                Capsule().fill(DesignSurfaceTokens.recessedFill(for: colorScheme))
-                                Capsule().fill(fillOverlay)
-                            }
-                        }
-                        .overlay(
-                            Capsule()
-                                .strokeBorder(borderColor, lineWidth: isActive ? 1.25 : 1)
-                        )
+                .background {
+                    ZStack {
+                        Capsule().fill(DesignSurfaceTokens.recessedFill(for: colorScheme))
+                        Capsule().fill(fillOverlay)
+                    }
                 }
-            }
-            .contentShape(Capsule())
-            .scaleEffect(configuration.isPressed ? 0.97 : 1.0)
-            .onHover { hovering in
-                withAnimation(.easeInOut(duration: 0.12)) {
-                    isHovered = hovering
+                .overlay(
+                    Capsule()
+                        .strokeBorder(borderColor, lineWidth: isActive ? 1.25 : 1)
+                )
+                .contentShape(Capsule())
+                .scaleEffect(configuration.isPressed ? 0.97 : 1.0)
+                .onHover { hovering in
+                    withAnimation(.easeInOut(duration: 0.12)) {
+                        isHovered = hovering
+                    }
                 }
-            }
         }
     }
 }

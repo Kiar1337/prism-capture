@@ -698,7 +698,7 @@ extension PrismTests {
         #expect(prefs.display.effects.rotationQuarterTurns == 1)
     }
 
-    @Test("D2: hidden video sources persist ID+name, default empty on older JSON, and filter UI lists without touching engine devices")
+    @Test("Hidden video sources persist ID+name, default empty on older JSON, and filter UI lists without touching engine devices")
     @MainActor
     func hiddenVideoSourcesPersistenceAndFiltering() throws {
         // Older JSON without hiddenVideoSources decodes safely to empty.

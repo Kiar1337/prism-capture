@@ -9,11 +9,22 @@ import VideoToolbox
 /// on a dedicated serial writer queue so the live Metal preview never blocks.
 ///
 /// Synchronization:
-/// - `activeLock`, `processedModeLock`, `sessionBusyLock`, `pendingVideoFrames`, `droppedVideoFrames`,
-///   `errorHandlerLock` (`OSAllocatedUnfairLock`): guard cross-thread flags, counters, and callback.
+/// - `fastState` (`OSAllocatedUnfairLock<FastState>`): guards cross-thread flags, pending/dropped
+///   frame counters, active output URL, and error callback.
 /// - `writerState` (`QueueIsolated<WriterState>` on `writeQueue`): guards `AVAssetWriter`, sinks,
 ///   session/finalization state, and timestamps.
 public final class RecordingManager: Sendable {
+    private struct FastState: Sendable {
+        var isActive = false
+        var usesProcessedMode = false
+        var isSessionBusy = false
+        var withholdHDRForSplit = false
+        var activeOutputURL: URL?
+        var pendingVideoFrames = 0
+        var droppedVideoFrames = 0
+        var onRecordingError: (@Sendable (Error) -> Void)?
+    }
+
     private struct WriterState {
         var assetWriter: AVAssetWriter?
         var videoSampleSink: (any SampleBufferSink)?
@@ -43,26 +54,22 @@ public final class RecordingManager: Sendable {
         (error as NSError).userInfo[partialFileURLUserInfoKey] as? URL
     }
 
-    private let activeLock = OSAllocatedUnfairLock(initialState: false)
-    private let processedModeLock = OSAllocatedUnfairLock(initialState: false)
-    private let sessionBusyLock = OSAllocatedUnfairLock(initialState: false)
-    private let hdrSplitWithholdLock = OSAllocatedUnfairLock(initialState: false)
-    private let activeOutputURLLock = OSAllocatedUnfairLock<URL?>(initialState: nil)
+    private let fastState = OSAllocatedUnfairLock(initialState: FastState())
 
     /// The output file URL of the recording currently being written, if any.
     public var activeOutputURL: URL? {
-        activeOutputURLLock.withLock { $0 }
+        fastState.withLock { $0.activeOutputURL }
     }
 
     /// Marks the currently closing SDR recording as splitting to HDR so trailing HDR frames
     /// queued before `stopRecording` drains are withheld. Reset automatically on each new recording.
     public func beginHDRSplitWithhold() {
-        hdrSplitWithholdLock.withLock { $0 = true }
+        fastState.withLock { $0.withholdHDRForSplit = true }
     }
-    private let errorHandlerLock = OSAllocatedUnfairLock<(@Sendable (Error) -> Void)?>(initialState: nil)
+
     public var onRecordingError: (@Sendable (Error) -> Void)? {
-        get { errorHandlerLock.withLock { $0 } }
-        set { errorHandlerLock.withLock { $0 = newValue } }
+        get { fastState.withLock { $0.onRecordingError } }
+        set { fastState.withLock { $0.onRecordingError = newValue } }
     }
 
     // MARK: Backpressure
@@ -75,48 +82,47 @@ public final class RecordingManager: Sendable {
     /// Processed frames allowed in flight at once (queued + rendering on the GPU).
     public static let maxPendingProcessedFrames = 2
 
-    private let pendingVideoFrames = OSAllocatedUnfairLock(initialState: 0)
-    private let droppedVideoFrames = OSAllocatedUnfairLock(initialState: 0)
     private let inFlightVideoFrames = DispatchGroup()
 
     /// Video frames left out of the current recording because the writer or GPU was behind.
     public var droppedVideoFrameCount: Int {
-        droppedVideoFrames.withLock { $0 }
+        fastState.withLock { $0.droppedVideoFrames }
     }
 
     private func reserveVideoSlot(limit: Int) -> Bool {
-        let reserved = pendingVideoFrames.withLock { count -> Bool in
-            guard count < limit else { return false }
-            count += 1
+        let reserved = fastState.withLock { state -> Bool in
+            guard state.pendingVideoFrames < limit else {
+                state.droppedVideoFrames += 1
+                return false
+            }
+            state.pendingVideoFrames += 1
             return true
         }
         if reserved {
             inFlightVideoFrames.enter()
-        } else {
-            noteDroppedVideoFrame()
         }
         return reserved
     }
 
     private func releaseVideoSlot() {
-        pendingVideoFrames.withLock { $0 = max(0, $0 - 1) }
+        fastState.withLock { $0.pendingVideoFrames = max(0, $0.pendingVideoFrames - 1) }
         inFlightVideoFrames.leave()
     }
 
     private func noteDroppedVideoFrame() {
-        droppedVideoFrames.withLock { $0 += 1 }
+        fastState.withLock { $0.droppedVideoFrames += 1 }
     }
 
     public var usesProcessedVideoFrames: Bool {
-        processedModeLock.withLock { $0 }
+        fastState.withLock { $0.usesProcessedMode }
     }
 
     public var isRecordingActive: Bool {
-        activeLock.withLock { $0 }
+        fastState.withLock { $0.isActive }
     }
 
     public var hasActiveOrFinalizingRecording: Bool {
-        sessionBusyLock.withLock { $0 }
+        fastState.withLock { $0.isSessionBusy }
     }
 
     public static var defaultCaptureDirectory: URL {
@@ -267,6 +273,66 @@ public final class RecordingManager: Sendable {
         }
     }
 
+    static func makeVideoSettings(
+        codec: RecordingCodec,
+        width: Int,
+        height: Int,
+        bitrateBitsPerSecond: Int?,
+        useTenBitHEVC: Bool,
+        includeH264HighProfile: Bool = true,
+        expectedFrameRate: Int? = nil,
+        maxKeyFrameInterval: Int? = nil,
+        colorProperties: [String: Any]?
+    ) -> [String: Any] {
+        var videoSettings: [String: Any] = [
+            AVVideoCodecKey: codec.avCodecType,
+            AVVideoWidthKey: width,
+            AVVideoHeightKey: height
+        ]
+        if let colorProperties {
+            videoSettings[AVVideoColorPropertiesKey] = colorProperties
+        }
+        if let bitrateBitsPerSecond {
+            var compression: [String: Any] = [
+                AVVideoAverageBitRateKey: bitrateBitsPerSecond,
+                AVVideoAllowFrameReorderingKey: false
+            ]
+            if let expectedFrameRate {
+                compression[AVVideoExpectedSourceFrameRateKey] = expectedFrameRate
+            }
+            if let maxKeyFrameInterval {
+                compression[AVVideoMaxKeyFrameIntervalKey] = maxKeyFrameInterval
+            }
+            if codec == .h264 && includeH264HighProfile {
+                compression[AVVideoProfileLevelKey] = AVVideoProfileLevelH264HighAutoLevel
+            } else if codec == .hevc && useTenBitHEVC {
+                compression[AVVideoProfileLevelKey] = kVTProfileLevel_HEVC_Main10_AutoLevel as String
+            }
+            videoSettings[AVVideoCompressionPropertiesKey] = compression
+        }
+        return videoSettings
+    }
+
+    static func makeAudioSettings(proResPCM: Bool = false) -> [String: Any] {
+        if proResPCM {
+            return [
+                AVFormatIDKey: kAudioFormatLinearPCM,
+                AVSampleRateKey: 48_000,
+                AVNumberOfChannelsKey: 2,
+                AVLinearPCMBitDepthKey: 24,
+                AVLinearPCMIsFloatKey: false,
+                AVLinearPCMIsBigEndianKey: false,
+                AVLinearPCMIsNonInterleaved: false
+            ]
+        }
+        return [
+            AVFormatIDKey: kAudioFormatMPEG4AAC,
+            AVSampleRateKey: 48_000,
+            AVNumberOfChannelsKey: 2,
+            AVEncoderBitRateKey: 320_000
+        ]
+    }
+
     public func startRecording(
         width: Int,
         height: Int,
@@ -327,36 +393,27 @@ public final class RecordingManager: Sendable {
             let url = Self.makeOutputURL(directory: targetDir, codec: effectiveCodec)
             do {
                 let writer = try AVAssetWriter(outputURL: url, fileType: effectiveCodec.fileType)
+                // Flush moof/mdat fragments every 2 s so a crash or power loss leaves a playable partial file.
                 writer.movieFragmentInterval = CMTime(seconds: 2, preferredTimescale: 600)
 
-                var videoSettings: [String: Any] = [
-                    AVVideoCodecKey: effectiveCodec.avCodecType,
-                    AVVideoWidthKey: w,
-                    AVVideoHeightKey: h,
-                    // Processed HDR frames are rendered as BT.2020 PQ whatever the source transfer;
-                    // raw frames keep the source's own transfer (PQ or HLG).
-                    AVVideoColorPropertiesKey: (isHDR && config.includeEffectsInRecordings)
-                        ? Self.videoColorProperties(for: .hdr10PQ)
-                        : Self.videoColorProperties(
-                            for: config.colorSpaceMode,
-                            hdrSignalDetected: hdrSignalDetected,
-                            detectedHDRMode: detectedHDRMode,
-                            displayP3SignalDetected: displayP3SignalDetected
-                        )
-                ]
-
-                if effectiveCodec.supportsBitrateControl {
-                    var compression: [String: Any] = [
-                        AVVideoAverageBitRateKey: config.effectiveBitsPerSecond,
-                        AVVideoAllowFrameReorderingKey: false
-                    ]
-                    if effectiveCodec == .h264 {
-                        compression[AVVideoProfileLevelKey] = AVVideoProfileLevelH264HighAutoLevel
-                    } else if effectiveCodec == .hevc && isHDR {
-                        compression[AVVideoProfileLevelKey] = kVTProfileLevel_HEVC_Main10_AutoLevel as String
-                    }
-                    videoSettings[AVVideoCompressionPropertiesKey] = compression
-                }
+                // Processed HDR frames are rendered as BT.2020 PQ whatever the source transfer;
+                // raw frames keep the source's own transfer (PQ or HLG).
+                let colorProps = (isHDR && config.includeEffectsInRecordings)
+                    ? Self.videoColorProperties(for: .hdr10PQ)
+                    : Self.videoColorProperties(
+                        for: config.colorSpaceMode,
+                        hdrSignalDetected: hdrSignalDetected,
+                        detectedHDRMode: detectedHDRMode,
+                        displayP3SignalDetected: displayP3SignalDetected
+                    )
+                let videoSettings = Self.makeVideoSettings(
+                    codec: effectiveCodec,
+                    width: w,
+                    height: h,
+                    bitrateBitsPerSecond: effectiveCodec.supportsBitrateControl ? config.effectiveBitsPerSecond : nil,
+                    useTenBitHEVC: isHDR,
+                    colorProperties: colorProps
+                )
 
                 let vInput = AVAssetWriterInput(mediaType: .video, outputSettings: videoSettings)
                 var vSampleSink: (any SampleBufferSink)?
@@ -387,22 +444,7 @@ public final class RecordingManager: Sendable {
 
                 var aSink: (any SampleBufferSink)?
                 if hasAudio && config.includeAudio {
-                    let audioSettings: [String: Any] = config.codec == .proRes422
-                        ? [
-                            AVFormatIDKey: kAudioFormatLinearPCM,
-                            AVSampleRateKey: 48000,
-                            AVNumberOfChannelsKey: 2,
-                            AVLinearPCMBitDepthKey: 24,
-                            AVLinearPCMIsFloatKey: false,
-                            AVLinearPCMIsBigEndianKey: false,
-                            AVLinearPCMIsNonInterleaved: false
-                        ]
-                        : [
-                            AVFormatIDKey: kAudioFormatMPEG4AAC,
-                            AVSampleRateKey: 48000,
-                            AVNumberOfChannelsKey: 2,
-                            AVEncoderBitRateKey: 320_000
-                        ]
+                    let audioSettings = Self.makeAudioSettings(proResPCM: config.codec == .proRes422)
                     let input = AVAssetWriterInput(mediaType: .audio, outputSettings: audioSettings)
                     aSink = AssetWriterBridge.makeSampleBufferSink(
                         writer: writer,
@@ -422,13 +464,15 @@ public final class RecordingManager: Sendable {
                 state.startedInHDR = isHDR
                 state.sessionStarted = false
                 state.lastAppendedVideoPTS = .invalid
-                self.droppedVideoFrames.withLock { $0 = 0 }
                 state.isWriting = true
-                self.hdrSplitWithholdLock.withLock { $0 = false }
-                self.sessionBusyLock.withLock { $0 = true }
-                self.processedModeLock.withLock { $0 = useProcessed }
-                self.activeOutputURLLock.withLock { $0 = url }
-                self.activeLock.withLock { $0 = true }
+                self.fastState.withLock { fast in
+                    fast.droppedVideoFrames = 0
+                    fast.withholdHDRForSplit = false
+                    fast.isSessionBusy = true
+                    fast.usesProcessedMode = useProcessed
+                    fast.activeOutputURL = url
+                    fast.isActive = true
+                }
                 PrismLog.recording.info(
                     "Recording started: codec=\(effectiveCodec.rawValue, privacy: .public) \(w)x\(h) bitrate=\(config.effectiveBitrateMbps)Mbps processed=\(useProcessed) audio=\(aSink != nil) path=\(url.path, privacy: .private)"
                 )
@@ -446,7 +490,7 @@ public final class RecordingManager: Sendable {
 
     /// Appends a captured raw video frame on the dedicated writer queue.
     public func appendVideoSampleBuffer(_ sampleBuffer: CMSampleBuffer) {
-        guard activeLock.withLock({ $0 }),
+        guard fastState.withLock({ $0.isActive }),
               reserveVideoSlot(limit: Self.maxPendingRawFrames) else { return }
         let boxedBuffer = UncheckedSendableBox(sampleBuffer)
         writerState.async { [self] state in
@@ -463,7 +507,7 @@ public final class RecordingManager: Sendable {
                 return
             }
             if !state.startedInHDR,
-               self.hdrSplitWithholdLock.withLock({ $0 }),
+               self.fastState.withLock({ $0.withholdHDRForSplit }),
                Self.isHDRSampleBuffer(buffer) {
                 // An explicit SDR -> HDR split is finalizing: keep trailing HDR frames out of the closing SDR clip.
                 return
@@ -499,7 +543,7 @@ public final class RecordingManager: Sendable {
     /// Renders GPU filters, LUTs, color corrections, and aspect overrides offscreen into the adaptor's
     /// IOSurface pixel buffer pool and appends to the active movie recording without delaying live preview.
     public func appendProcessedVideoFrame(sampleBuffer: CMSampleBuffer, renderer: MetalRenderer?) {
-        guard activeLock.withLock({ $0 }),
+        guard fastState.withLock({ $0.isActive }),
               let srcPixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else {
             return
         }
@@ -528,7 +572,7 @@ public final class RecordingManager: Sendable {
                 return
             }
             if !state.startedInHDR,
-               self.hdrSplitWithholdLock.withLock({ $0 }),
+               self.fastState.withLock({ $0.withholdHDRForSplit }),
                renderer.isHDRSignalDetected {
                 // An explicit SDR -> HDR split is finalizing: don't encode an HDR frame into the closing
                 // SDR clip while the split transition finalizes (prevents a 1-frame HDR tail flash).
@@ -606,7 +650,7 @@ public final class RecordingManager: Sendable {
 
     /// Appends a captured audio buffer once the video session timestamp has started.
     public func appendAudioSampleBuffer(_ sampleBuffer: CMSampleBuffer) {
-        guard activeLock.withLock({ $0 }) else { return }
+        guard fastState.withLock({ $0.isActive }) else { return }
         let boxedBuffer = UncheckedSendableBox(sampleBuffer)
         writerState.async { [weak self] state in
             guard let self, state.isWriting, state.sessionStarted, let writer = state.assetWriter else {
@@ -662,16 +706,20 @@ public final class RecordingManager: Sendable {
             "Recording writer failed: error=\(error.localizedDescription, privacy: .private) path=\(partialURL.path, privacy: .private)"
         )
         state.isWriting = false
-        activeLock.withLock { $0 = false }
-        processedModeLock.withLock { $0 = false }
+        fastState.withLock { fast in
+            fast.isActive = false
+            fast.usesProcessedMode = false
+        }
         cleanupLocked(onlyIfWriterMatches: writer, state: &state)
         onRecordingError?(error)
     }
 
     /// Finalizes the active recording and invokes `completion` with the saved URL (or `nil` on cancel/failure).
     public func stopRecording(completion: @escaping @Sendable (URL?) -> Void) {
-        activeLock.withLock { $0 = false }
-        processedModeLock.withLock { $0 = false }
+        fastState.withLock { fast in
+            fast.isActive = false
+            fast.usesProcessedMode = false
+        }
         // No new frames are admitted now; let frames already queued or rendering on the GPU land
         // in the file before the inputs are marked finished.
         inFlightVideoFrames.notify(queue: writeQueue) { [weak self] in
@@ -689,8 +737,10 @@ public final class RecordingManager: Sendable {
                     return
                 }
 
-                self.activeLock.withLock { $0 = false }
-                self.processedModeLock.withLock { $0 = false }
+                self.fastState.withLock { fast in
+                    fast.isActive = false
+                    fast.usesProcessedMode = false
+                }
                 state.isWriting = false
                 state.isFinalizing = true
                 state.pendingStopCompletions.append(completion)
@@ -805,10 +855,12 @@ public final class RecordingManager: Sendable {
         state.startedInHDR = false
         state.sessionStarted = false
         state.lastAppendedVideoPTS = .invalid
-        activeLock.withLock { $0 = false }
-        processedModeLock.withLock { $0 = false }
-        activeOutputURLLock.withLock { $0 = nil }
-        sessionBusyLock.withLock { $0 = false }
+        fastState.withLock { fast in
+            fast.isActive = false
+            fast.usesProcessedMode = false
+            fast.activeOutputURL = nil
+            fast.isSessionBusy = false
+        }
     }
 
     private static func isHDRSampleBuffer(_ sampleBuffer: CMSampleBuffer) -> Bool {

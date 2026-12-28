@@ -10,7 +10,6 @@ extension PrismSettingsView {
                     AnimatedSegmentedControl(
                         options: ScreenshotFormat.allCases,
                         selection: $engine.recordingConfig.screenshotFormat,
-                        useCapsule: false,
                         label: { $0.label }
                     )
                     .frame(width: 216)
@@ -28,7 +27,6 @@ extension PrismSettingsView {
                     AnimatedSegmentedControl(
                         options: RecordingCodec.allCases,
                         selection: $engine.recordingConfig.codec,
-                        useCapsule: false,
                         label: { $0.rawValue }
                     )
                     .frame(width: 246)
@@ -46,30 +44,11 @@ extension PrismSettingsView {
 
                     if engine.recordingConfig.bitrate == .custom {
                         LabeledContent("Custom Bitrate") {
-                            let displayedBitrate = draftCustomBitrate ?? engine.recordingConfig.customBitrateMbps
-                            HStack(spacing: 10) {
-                                Slider(
-                                    value: Binding(
-                                        get: { Double(displayedBitrate) },
-                                        set: { draftCustomBitrate = Int($0.rounded()) }
-                                    ),
-                                    in: Double(RecordingConfig.minBitrateMbps)...Double(RecordingConfig.maxBitrateMbps),
-                                    onEditingChanged: { editing in
-                                        if !editing {
-                                            if let committed = draftCustomBitrate,
-                                               committed != engine.recordingConfig.customBitrateMbps {
-                                                engine.recordingConfig.customBitrateMbps = committed
-                                            }
-                                            draftCustomBitrate = nil
-                                        }
-                                    }
-                                )
-                                .transaction { $0.animation = nil }
-                                Text("\(displayedBitrate) Mbps")
-                                    .font(.callout.monospacedDigit())
-                                    .foregroundStyle(.secondary)
-                                    .frame(width: 68, alignment: .trailing)
-                            }
+                            CustomBitrateSlider(
+                                bitrateMbps: $engine.recordingConfig.customBitrateMbps,
+                                draftBitrate: $draftCustomBitrate,
+                                useEditablePill: false
+                            )
                             .frame(maxWidth: 230)
                         }
                         .disabled(engine.isRecording)
@@ -80,7 +59,7 @@ extension PrismSettingsView {
                     && (engine.isHDRSignalDetected || engine.recordingConfig.colorSpaceMode.isHDR) {
                     Text("HDR active: recordings automatically upgrade from H.264 to 10-bit HEVC Main10 (.mp4).")
                         .font(.caption)
-                        .foregroundStyle(.orange)
+                        .foregroundStyle(DesignSurfaceTokens.warningText(for: colorScheme))
                 }
 
                 settingsToggle(
@@ -108,19 +87,18 @@ extension PrismSettingsView {
             Section("Instant Replay (⌘⇧L)") {
                 settingsToggle(
                     "Instant Replay Buffer",
-                    subtitle: "Rolls hardware-encoded segments in the background with zero preview latency impact",
+                    subtitle: "Keeps recent video ready in the background without adding preview delay",
                     isOn: $engine.replayBufferEnabled
                 )
 
                 if engine.replayBufferEnabled {
                     LabeledContent("Replay Length") {
                         AnimatedSegmentedControl(
-                            options: SettingsReplayDuration.allCases,
+                            options: ReplayDurationOption.allCases,
                             selection: Binding(
-                                get: { SettingsReplayDuration(rawValue: engine.replayBufferSeconds) ?? .sec30 },
+                                get: { ReplayDurationOption(rawValue: engine.replayBufferSeconds) ?? .sec30 },
                                 set: { engine.replayBufferSeconds = $0.rawValue }
                             ),
-                            useCapsule: false,
                             label: { $0.label }
                         )
                         .frame(width: 216)
@@ -344,8 +322,8 @@ extension PrismSettingsView {
         Form {
             Section("Audio") {
                 settingsToggle(
-                    "Adaptive Audio Ring Buffer (Experimental)",
-                    subtitle: "Keeps only about 11 ms of sound in reserve when the card delivers steadily. Goes back to 32 ms for 5 minutes if the sound breaks up.",
+                    "Low-Latency Audio Buffer (Experimental)",
+                    subtitle: "Keeps only about 11 ms of sound queued when the card delivers steadily. Steps back to 32 ms for 5 minutes if audio breaks up.",
                     isOn: $engine.adaptiveAudioLatencyEnabled
                 )
             }

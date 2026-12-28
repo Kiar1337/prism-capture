@@ -7,7 +7,7 @@ import os
 /// `VideoSampleDelegate.captureOutput`, `MetalRenderer.render`, or any per-frame/per-buffer path.
 /// Always mark file paths and device names `privacy: .private`, and never log bookmark data.
 enum PrismLog {
-    private static let subsystem = Bundle.main.bundleIdentifier ?? "com.prism.capture"
+    static let subsystem = Bundle.main.bundleIdentifier ?? "com.prism.capture"
 
     static let capture = Logger(subsystem: subsystem, category: "capture")
     static let audio = Logger(subsystem: subsystem, category: "audio")

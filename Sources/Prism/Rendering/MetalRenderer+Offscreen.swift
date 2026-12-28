@@ -4,6 +4,7 @@ import CoreVideo
 import Foundation
 import Metal
 import os
+import PrismShaderTypes
 
 extension MetalRenderer {
     // MARK: - Offscreen Snapshots & Processed Recording
@@ -33,10 +34,6 @@ extension MetalRenderer {
         replayPath.withLock { $0.startOver() }
     }
 
-    /// Renders a processed offscreen CGImage matching the active aspect override, color pipeline, and GPU filters/LUTs.
-    /// - Parameters:
-    ///   - forceSDR: Forces 8-bit SDR output with `edrHeadroom = 1.0` tone-mapping for clipboard compatibility.
-    ///   - bypassEffects: Disables filters/LUTs/custom shaders while preserving color-space conversion and SDR tone-mapping.
     /// Returns the resolved HDR transfer (0 = SDR, 1 = PQ, 2 = HLG) for `pixelBuffer` using the
     /// renderer's active `colorSpaceMode` (forced `.hdr10PQ`/`.hlg` or buffer attachment in `.auto`).
     func resolvedSnapshotHDRTransfer(for pixelBuffer: CVPixelBuffer) -> UInt32 {
@@ -46,6 +43,10 @@ extension MetalRenderer {
         return resolveColorPipeline(pixelBuffer: pixelBuffer, width: width, height: height, mode: mode).transfer
     }
 
+    /// Renders a processed offscreen CGImage matching the active aspect override, color pipeline, and GPU filters/LUTs.
+    /// - Parameters:
+    ///   - forceSDR: Forces 8-bit SDR output with `edrHeadroom = 1.0` tone-mapping for clipboard compatibility.
+    ///   - bypassEffects: Disables filters/LUTs/custom shaders while preserving color-space conversion and SDR tone-mapping.
     public func renderSnapshotCGImage(
         pixelBuffer: CVPixelBuffer,
         forceSDR: Bool = false,
@@ -144,7 +145,7 @@ extension MetalRenderer {
 
             let csName: CFString = if useHDR {
                 CGColorSpace.itur_2100_PQ
-            } else if config.display.colorSpaceMode == .displayP3 || resolvedColor.primaries == 1 {
+            } else if config.display.colorSpaceMode == .displayP3 || resolvedColor.primaries == PRISM_PRIMARIES_P3 {
                 CGColorSpace.displayP3
             } else {
                 CGColorSpace.sRGB
@@ -360,7 +361,8 @@ extension MetalRenderer {
             }
 
             let isHDRBuffer = (dstFormat == kCVPixelFormatType_64RGBAHalf)
-            let isDisplayP3Buffer = !isHDRBuffer && (config.display.colorSpaceMode == .displayP3 || resolvedColor.primaries == 1)
+            let isDisplayP3Buffer = !isHDRBuffer
+                && (config.display.colorSpaceMode == .displayP3 || resolvedColor.primaries == PRISM_PRIMARIES_P3)
             Self.tagProcessedRecordingBuffer(destination, isHDR: isHDRBuffer, isDisplayP3: isDisplayP3Buffer)
 
             let boxedDst = UncheckedSendableBox(destination)

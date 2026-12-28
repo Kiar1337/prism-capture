@@ -376,32 +376,21 @@ struct EffectsPopoverView: View {
     /// Reads or compiles the file off the main thread. The panel may close meanwhile, so a problem is
     /// reported as a notification.
     private func load(_ url: URL, for kind: EffectKind) {
-        enum Loaded: @unchecked Sendable {
-            case lut(MetalRenderer.PreparedCubeLUT)
-            case shader(MetalRenderer.PreparedCustomMetalShader)
-        }
         guard let renderer = engine.renderer else { return }
         loadTasks[kind]?.cancel()
         loadTasks[kind] = Task { @MainActor in
-            let outcome: Result<(Loaded, Data?), Error> = await Task.detached(priority: .userInitiated) {
-                Result {
-                    let loaded: Loaded = kind == .customCubeLUT
-                        ? .lut(try renderer.prepareCubeLUT(url: url))
-                        : .shader(try renderer.prepareCustomMetalShader(url: url))
-                    return (loaded, SecurityBookmark.create(for: url))
-                }
-            }.value
+            let outcome = await CustomEffectLoader.prepare(url: url, kind: kind, renderer: renderer)
             guard !Task.isCancelled else { return }
             switch outcome {
-            case .success((.lut(let lut), let bookmark)):
-                renderer.installCubeLUT(lut)
-                effectSettings.customCubeLUTPath = url.path
-                effectSettings.customCubeLUTBookmark = bookmark
-                showInList(kind)
-            case .success((.shader(let shader), let bookmark)):
-                renderer.installCustomMetalShader(shader)
-                effectSettings.customMetalShaderPath = url.path
-                effectSettings.customMetalShaderBookmark = bookmark
+            case .success(let loaded):
+                CustomEffectLoader.install(loaded.asset, renderer: renderer)
+                if kind == .customCubeLUT {
+                    effectSettings.customCubeLUTPath = url.path
+                    effectSettings.customCubeLUTBookmark = loaded.bookmark
+                } else {
+                    effectSettings.customMetalShaderPath = url.path
+                    effectSettings.customMetalShaderBookmark = loaded.bookmark
+                }
                 showInList(kind)
             case .failure(let error):
                 engine.reportError("Couldn't load \"\(url.lastPathComponent)\" (\(error.localizedDescription)).", source: .effects)
@@ -653,10 +642,8 @@ private struct EffectValueField: View {
     @FocusState private var isFocused: Bool
     @State private var isHovered = false
     @Environment(\.colorScheme) private var colorScheme
-    @Environment(\.prismAccent) private var prismAccent
 
     var body: some View {
-        let shape = RoundedRectangle(cornerRadius: 6, style: .continuous)
         HStack(spacing: 2) {
             if isEditing {
                 TextField(label, text: $draft)
@@ -684,12 +671,7 @@ private struct EffectValueField: View {
         .lineLimit(1)
         .padding(.trailing, 6)
         .frame(width: 52, height: 22, alignment: .trailing)
-        .background(DesignSurfaceTokens.recessedFill(for: colorScheme), in: shape)
-        .overlay(shape.strokeBorder(
-            isEditing ? prismAccent : (isHovered ? prismAccent.opacity(0.55) : DesignSurfaceTokens.recessedBorder(for: colorScheme)),
-            lineWidth: isEditing ? 2 : 1
-        ))
-        .contentShape(shape)
+        .modifier(EditablePillSurfaceModifier(cornerRadius: 6, isEditing: isEditing, isHovered: isHovered))
         .onHover { isHovered = $0 }
         .onTapGesture(perform: startEditing)
         .onChange(of: value) { isEditing = false }

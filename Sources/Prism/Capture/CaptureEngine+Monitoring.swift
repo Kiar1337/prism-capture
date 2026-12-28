@@ -16,83 +16,106 @@ extension CaptureEngine {
                     continue
                 }
                 #endif
-                if let diag = self.renderer?.rendererDiagnostics() {
-                    self.latencyTracker.updateRendererDiagnostics(
-                        vsyncSkips: diag.vsyncSkips,
-                        renderSkips: diag.renderSkips,
-                        pathLabel: diag.pathLabel,
-                        metalFXActive: diag.metalFXActive
-                    )
-                }
-                let newStats = self.latencyTracker.snapshot()
-                if newStats != self.stats {
-                    self.stats = newStats
-                }
-                let newPeak = self.audioEngine.peakLevel
-                if abs(newPeak - self.audioPeakLevel) > 0.002 || (newPeak == 0 && self.audioPeakLevel != 0) {
-                    self.audioPeakLevel = newPeak
-                }
-                if let renderer = self.renderer {
-                    let hdrDetected = renderer.isHDRSignalDetected
-                    let p3Detected = renderer.isDisplayP3SignalDetected
-                    let p3Changed = p3Detected != self.isDisplayP3SignalDetected
-                    if p3Changed {
-                        self.isDisplayP3SignalDetected = p3Detected
-                    }
-                    if hdrDetected != self.isHDRSignalDetected {
-                        self.isHDRSignalDetected = hdrDetected
-                        if self.recordingConfig.colorSpaceMode == .auto && self.isReplayBufferActive {
-                            self.syncReplayBufferState(forceRestart: true)
-                        }
-                        if hdrDetected && self.recordingConfig.colorSpaceMode == .auto {
-                            self.handleHDRTransitionDuringRecording(isManualOverride: false)
-                        }
-                    } else if p3Changed, !hdrDetected,
-                              self.recordingConfig.colorSpaceMode == .auto,
-                              self.recordingConfig.includeEffectsInRecordings,
-                              self.isReplayBufferActive {
-                        // Processed replay segments are tagged when the buffer starts, which is before
-                        // the first frame reveals a Display P3 source. Raw segments use frame tags.
-                        self.syncReplayBufferState(forceRestart: true)
-                    }
-                }
-                if self.isRecording, let start = self.recordingStartDate {
-                    self.recordingDuration = Date().timeIntervalSince(start)
-                    let dropped = self.recordingManager.droppedVideoFrameCount
-                    if dropped != self.recordingDroppedFrames {
-                        self.recordingDroppedFrames = dropped
-                    }
-                    self.diskSpaceCheckTickCounter += 1
-                    if self.diskSpaceCheckTickCounter >= 10 {
-                        self.diskSpaceCheckTickCounter = 0
-                        self.checkRecordingDiskSpace()
-                    }
-                } else {
-                    self.diskSpaceCheckTickCounter = 0
-                }
-                if self.collectAudioDiagnostics {
-                    let ringDiag = self.audioEngine.ringBufferDiagnostics
-                    if ringDiag != self.audioDiagnostics {
-                        self.audioDiagnostics = ringDiag
-                    }
-                    let sound = self.audioEngine.soundLatency
-                    if sound != self.soundLatency {
-                        self.soundLatency = sound
-                    }
-                    let rate = self.audioEngine.activeSampleRate
-                    if abs(rate - self.audioSampleRate) >= 1.0 {
-                        self.audioSampleRate = rate
-                    }
-                }
-                if self.runtimeErrorRetryCount > 0,
-                   newStats.totalFrames > 0,
-                   let restartDate = self.lastRuntimeErrorRestartDate,
-                   Date().timeIntervalSince(restartDate) >= 3.0 {
-                    self.runtimeErrorRetryCount = 0
-                    self.lastRuntimeErrorRestartDate = nil
-                }
+                let newStats = self.pollRendererAndLatencyStats()
+                self.pollAudioPeak()
+                self.pollColorSignals()
+                self.pollRecordingState()
+                self.pollAudioDiagnostics()
+                self.resetRuntimeErrorRetryIfHealthy(totalFrames: newStats.totalFrames)
                 self.evaluateBandwidthBottleneck(with: newStats)
             }
+        }
+    }
+
+    private func pollRendererAndLatencyStats() -> LatencySnapshot {
+        if let diag = renderer?.rendererDiagnostics() {
+            latencyTracker.updateRendererDiagnostics(
+                vsyncSkips: diag.vsyncSkips,
+                renderSkips: diag.renderSkips,
+                pathLabel: diag.pathLabel,
+                metalFXActive: diag.metalFXActive
+            )
+        }
+        let newStats = latencyTracker.snapshot()
+        if newStats != stats {
+            stats = newStats
+        }
+        return newStats
+    }
+
+    private func pollAudioPeak() {
+        let newPeak = audioEngine.peakLevel
+        if abs(newPeak - audioPeakLevel) > 0.002 || (newPeak == 0 && audioPeakLevel != 0) {
+            audioPeakLevel = newPeak
+        }
+    }
+
+    private func pollColorSignals() {
+        guard let renderer else { return }
+        let hdrDetected = renderer.isHDRSignalDetected
+        let p3Detected = renderer.isDisplayP3SignalDetected
+        let p3Changed = p3Detected != isDisplayP3SignalDetected
+        if p3Changed {
+            isDisplayP3SignalDetected = p3Detected
+        }
+        if hdrDetected != isHDRSignalDetected {
+            isHDRSignalDetected = hdrDetected
+            if recordingConfig.colorSpaceMode == .auto && isReplayBufferActive {
+                syncReplayBufferState(forceRestart: true)
+            }
+            if hdrDetected && recordingConfig.colorSpaceMode == .auto {
+                handleHDRTransitionDuringRecording(isManualOverride: false)
+            }
+        } else if p3Changed, !hdrDetected,
+                  recordingConfig.colorSpaceMode == .auto,
+                  recordingConfig.includeEffectsInRecordings,
+                  isReplayBufferActive {
+            // Processed replay segments are tagged when the buffer starts, which is before
+            // the first frame reveals a Display P3 source. Raw segments use frame tags.
+            syncReplayBufferState(forceRestart: true)
+        }
+    }
+
+    private func pollRecordingState() {
+        guard isRecording, let start = recordingStartDate else {
+            diskSpaceCheckTickCounter = 0
+            return
+        }
+        recordingDuration = Date().timeIntervalSince(start)
+        let dropped = recordingManager.droppedVideoFrameCount
+        if dropped != recordingDroppedFrames {
+            recordingDroppedFrames = dropped
+        }
+        diskSpaceCheckTickCounter += 1
+        if diskSpaceCheckTickCounter >= 10 {
+            diskSpaceCheckTickCounter = 0
+            checkRecordingDiskSpace()
+        }
+    }
+
+    private func pollAudioDiagnostics() {
+        guard collectAudioDiagnostics else { return }
+        let ringDiag = audioEngine.ringBufferDiagnostics
+        if ringDiag != audioDiagnostics {
+            audioDiagnostics = ringDiag
+        }
+        let sound = audioEngine.soundLatency
+        if sound != soundLatency {
+            soundLatency = sound
+        }
+        let rate = audioEngine.activeSampleRate
+        if abs(rate - audioSampleRate) >= 1.0 {
+            audioSampleRate = rate
+        }
+    }
+
+    private func resetRuntimeErrorRetryIfHealthy(totalFrames: Int) {
+        if runtimeErrorRetryCount > 0,
+           totalFrames > 0,
+           let restartDate = lastRuntimeErrorRestartDate,
+           Date().timeIntervalSince(restartDate) >= 3.0 {
+            runtimeErrorRetryCount = 0
+            lastRuntimeErrorRestartDate = nil
         }
     }
 
@@ -230,72 +253,10 @@ extension CaptureEngine {
             }
         }
         let runtimeErrorTask = Task { @MainActor [weak self] in
-            let maxRetryAttempts = 3
             for await note in NotificationCenter.default.notifications(named: AVCaptureSession.runtimeErrorNotification, object: videoSession) {
-                guard let self, let videoID = self.selectedVideoDeviceID,
-                      self.rawVideoDevices[videoID] != nil else { continue }
+                guard let self else { break }
                 let capturedError = (note.userInfo?[AVCaptureSessionErrorKey] as? NSError)?.localizedDescription
-                let activeGen = self.sessionGeneration
-                if self.runtimeErrorRetryGeneration != activeGen {
-                    self.runtimeErrorRetryGeneration = activeGen
-                    self.runtimeErrorRetryCount = 0
-                }
-                if self.runtimeErrorRetryCount >= maxRetryAttempts {
-                    PrismLog.capture.error("Video session runtime error exhausted \(maxRetryAttempts) retries: \(capturedError ?? "unknown", privacy: .private)")
-                    self.isRunning = false
-                    if self.isRecording {
-                        self.stopRecording()
-                    }
-                    self.postNotice(
-                        "Capture stopped after \(maxRetryAttempts) recovery attempts: \(capturedError ?? "Video session stopped unexpectedly.")",
-                        source: .capture,
-                        severity: .error
-                    )
-                    continue
-                }
-                self.runtimeErrorRetryCount += 1
-                self.lastRuntimeErrorRestartDate = nil
-                self.latencyTracker.reset()
-                let backoffSeconds = 0.5 * pow(2.0, Double(self.runtimeErrorRetryCount - 1)) // 0.5 s, 1.0 s, 2.0 s
-                PrismLog.capture.warning(
-                    "Video session runtime error (attempt \(self.runtimeErrorRetryCount)/\(maxRetryAttempts), backoff \(backoffSeconds, format: .fixed(precision: 1))s): \(capturedError ?? "unknown", privacy: .private)"
-                )
-                try? await Task.sleep(for: .seconds(backoffSeconds))
-                guard !Task.isCancelled,
-                      self.sessionGeneration == activeGen,
-                      self.selectedVideoDeviceID == videoID,
-                      let videoDevice = self.rawVideoDevices[videoID] else { continue }
-
-                let formatIndex = self.videoDevices
-                    .first(where: { $0.id == videoID })?
-                    .formats.first(where: { $0.id == self.selectedFormatID })?
-                    .formatIndex
-                let session = self.session
-                let latencyTracker = self.latencyTracker
-                self.lastRuntimeErrorRestartDate = Date()
-                self.sessionQueue.async { [weak self] in
-                    if !session.isRunning {
-                        session.startRunning()
-                    }
-                    if session.isRunning,
-                       let targetFPS = try? Self.applyVideoFormatLock(to: videoDevice, formatIndex: formatIndex) {
-                        latencyTracker.setTargetFPS(targetFPS)
-                    }
-                    let running = session.isRunning
-                    Task { @MainActor [weak self] in
-                        guard let self, self.sessionGeneration == activeGen else { return }
-                        self.isRunning = running
-                        if running {
-                            self.syncReplayBufferState()
-                        }
-                        if !running {
-                            if self.isRecording {
-                                self.stopRecording()
-                            }
-                            self.postNotice("Capture interrupted: \(capturedError ?? "Video session stopped unexpectedly.")", source: .capture, severity: .error)
-                        }
-                    }
-                }
+                await self.handleVideoSessionRuntimeError(capturedError)
             }
         }
         notificationTasks = [
@@ -309,6 +270,73 @@ extension CaptureEngine {
             audioInterruptionEndedTask,
             audioRuntimeErrorTask
         ]
+    }
+
+    private func handleVideoSessionRuntimeError(_ capturedError: String?) async {
+        let maxRetryAttempts = 3
+        guard let videoID = selectedVideoDeviceID,
+              rawVideoDevices[videoID] != nil else { return }
+        let activeGen = sessionGeneration
+        if runtimeErrorRetryGeneration != activeGen {
+            runtimeErrorRetryGeneration = activeGen
+            runtimeErrorRetryCount = 0
+        }
+        if runtimeErrorRetryCount >= maxRetryAttempts {
+            PrismLog.capture.error("Video session runtime error exhausted \(maxRetryAttempts) retries: \(capturedError ?? "unknown", privacy: .private)")
+            isRunning = false
+            if isRecording {
+                stopRecording()
+            }
+            postNotice(
+                "Capture stopped after \(maxRetryAttempts) recovery attempts: \(capturedError ?? "Video session stopped unexpectedly.")",
+                source: .capture,
+                severity: .error
+            )
+            return
+        }
+        runtimeErrorRetryCount += 1
+        lastRuntimeErrorRestartDate = nil
+        latencyTracker.reset()
+        let backoffSeconds = 0.5 * pow(2.0, Double(runtimeErrorRetryCount - 1)) // 0.5 s, 1.0 s, 2.0 s
+        PrismLog.capture.warning(
+            "Video session runtime error (attempt \(self.runtimeErrorRetryCount)/\(maxRetryAttempts), backoff \(backoffSeconds, format: .fixed(precision: 1))s): \(capturedError ?? "unknown", privacy: .private)"
+        )
+        try? await Task.sleep(for: .seconds(backoffSeconds))
+        guard !Task.isCancelled,
+              sessionGeneration == activeGen,
+              selectedVideoDeviceID == videoID,
+              let videoDevice = rawVideoDevices[videoID] else { return }
+
+        let formatIndex = videoDevices
+            .first(where: { $0.id == videoID })?
+            .formats.first(where: { $0.id == self.selectedFormatID })?
+            .formatIndex
+        let session = self.session
+        let latencyTracker = self.latencyTracker
+        lastRuntimeErrorRestartDate = Date()
+        sessionQueue.async { [weak self] in
+            if !session.isRunning {
+                session.startRunning()
+            }
+            if session.isRunning,
+               let targetFPS = try? Self.applyVideoFormatLock(to: videoDevice, formatIndex: formatIndex) {
+                latencyTracker.setTargetFPS(targetFPS)
+            }
+            let running = session.isRunning
+            Task { @MainActor [weak self] in
+                guard let self, self.sessionGeneration == activeGen else { return }
+                self.isRunning = running
+                if running {
+                    self.syncReplayBufferState()
+                }
+                if !running {
+                    if self.isRecording {
+                        self.stopRecording()
+                    }
+                    self.postNotice("Capture interrupted: \(capturedError ?? "Video session stopped unexpectedly.")", source: .capture, severity: .error)
+                }
+            }
+        }
     }
 
     /// Rebuilds only the audio session after an audio-side error or interruption, then reports
@@ -337,15 +365,7 @@ extension CaptureEngine {
               let deviceInfo = videoDevices.first(where: { $0.id == videoID }) else {
             return
         }
-        if isSplittingRecordingForHDR {
-            cancelPendingHDRSplitRestart = true
-        }
-        if isRecording {
-            stopRecording()
-        }
-        if isReplayBufferActive || replayBufferManager.isArmed {
-            stopOrDeferReplayBuffer()
-        }
+        stopActiveMediaForTransition()
         bandwidthMonitor.resetWindow()
         let formatIndex = deviceInfo.formats.first(where: { $0.id == selectedFormatID })?.formatIndex
         configureAndStartSession(

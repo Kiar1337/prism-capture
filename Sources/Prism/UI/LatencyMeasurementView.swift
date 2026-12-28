@@ -7,6 +7,7 @@ struct LatencyMeasurementSheet: View {
     let engine: CaptureEngine
     let settings: SettingsModel
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.colorScheme) private var colorScheme
     @Environment(\.prismAccent) private var prismAccent
 
     @State private var screens: [DisplayOption] = []
@@ -96,7 +97,7 @@ struct LatencyMeasurementSheet: View {
                     if let stopStatusMessage, !isRunningTest {
                         Label(stopStatusMessage, systemImage: "info.circle.fill")
                             .font(.caption)
-                            .foregroundStyle(.orange)
+                            .foregroundStyle(DesignSurfaceTokens.warningText(for: colorScheme))
                             .fixedSize(horizontal: false, vertical: true)
                     }
 
@@ -223,13 +224,14 @@ struct LatencyMeasurementSheet: View {
             .adaptiveGlassButton()
             .controlSize(.small)
             .disabled(isRunningTest)
+            .accessibilityLabel("Refresh connected displays")
             .help("Refresh connected displays")
         }
 
         if !engine.isRunning {
             Label("Start a live capture first.", systemImage: "exclamationmark.triangle.fill")
                 .font(.caption)
-                .foregroundStyle(.orange)
+                .foregroundStyle(DesignSurfaceTokens.warningText(for: colorScheme))
         }
 
         HStack(spacing: 10) {
@@ -273,7 +275,7 @@ struct LatencyMeasurementSheet: View {
     private func resultsTable(_ result: LatencyMeasurementResult) -> some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack {
-                Text("Results (\(result.totalToggles) toggles, \(result.missedToggles) missed)")
+                Text("Results (\(result.totalToggles) flashes, \(result.missedToggles) missed)")
                     .font(.caption.weight(.semibold))
                 Spacer()
                 Text("VSync: \(result.vsyncEnabled ? "On" : "Off")")

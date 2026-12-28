@@ -148,7 +148,7 @@ struct SecurityHardeningTests {
         #expect(!fm.fileExists(atPath: profilesURL.path))
     }
 
-    @Test("P9 regression: DiagnosticsScrubber redacts paths, usernames, emails, and secrets; report masks device names and never auto-copies")
+    @Test("DiagnosticsScrubber redacts paths, usernames, emails, and secrets; report masks device names and never auto-copies")
     func diagnosticsScrubberAndReportBehavior() {
         let fakeUser = "alexsmith"
         let macPath = "/" + "Users" + "/" + fakeUser + "/Movies/Prism/clip.mp4"
@@ -236,7 +236,7 @@ struct SecurityHardeningTests {
         #expect(pb.string(forType: .string) == maskedReport)
     }
 
-    @Test("R7 regression: DiagnosticsScrubber redacts full-name tokens, word-bounded short usernames, spaced/encoded paths, volumes, and temp folders")
+    @Test("DiagnosticsScrubber redacts full-name tokens, word-bounded short usernames, spaced/encoded paths, volumes, and temp folders")
     func diagnosticsScrubberRedactsFullNameTokensWordBoundariesAndPaths() {
         let userRoot = "/" + "Users" + "/"
         let spacedHome = userRoot + "Jane Doe"

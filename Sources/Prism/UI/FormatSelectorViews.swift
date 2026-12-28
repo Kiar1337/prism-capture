@@ -248,20 +248,7 @@ struct FormatPopoverContent: View {
             )
 
             if let notice = bottleneckStatusMessage {
-                HStack(spacing: 6) {
-                    Image(systemName: "bolt.horizontal.circle.fill")
-                        .foregroundStyle(.orange)
-                    Text(notice)
-                        .font(.caption2)
-                        .foregroundStyle(.orange)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-                .padding(8)
-                .background(.orange.opacity(0.10), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 10, style: .continuous)
-                        .strokeBorder(.orange.opacity(0.28), lineWidth: 0.5)
-                )
+                BottleneckNoticeBanner(message: notice)
             }
         }
     }

@@ -5,17 +5,19 @@ import os
 
 /// Receives UAC / capture audio sample buffers and plays them with low latency through `AVAudioEngine`.
 ///
-/// Synchronization:
-/// - `monitorState` (`OSAllocatedUnfairLock`): guards `volume`, `isMuted`, `audioDelayMs`, `peakLevel`
-///   (real-time render callback only uses `withLockIfAvailable`).
-/// - `fastStartState` (`OSAllocatedUnfairLock`): guards `isRunning`, `activeSampleRate`, `delayDirty`
-///   for the `captureOutput` steady-state fast path.
-/// - `engineState` (`MutexBox<EngineState>`): guards `AVAudioEngine` lifecycle, route/device state,
-///   rebuild backoff, and CoreAudio/NotificationCenter observers.
-/// - `routingState` (`OSAllocatedUnfairLock<RoutingState>`): guards recording/replay references,
-///   weak capture sessions for clock retiming, and `onOutputConfigurationChanged`.
-/// - `captureScratch` (`OSAllocatedUnfairLock<CaptureScratch>`): reusable scratch buffers on
-///   `com.prism.capture.audio` (uncontended in normal operation).
+/// Synchronization & lock hierarchy (strictly outer -> inner to prevent deadlocks):
+/// - `engineState` (`MutexBox<EngineState>`): outermost lock; guards `AVAudioEngine` lifecycle,
+///   route/device state, rebuild backoff, and CoreAudio/NotificationCenter observers.
+/// - `monitorState` (`OSAllocatedUnfairLock`): inner/leaf lock; guards `volume`, `isMuted`,
+///   `audioDelayMs`, `peakLevel`, `outputDeviceLatency` (real-time render callback only uses
+///   `withLockIfAvailable`).
+/// - `fastStartState` (`OSAllocatedUnfairLock`): inner/leaf lock; guards `isAcceptingInput`,
+///   `isRunning`, `activeSampleRate`, `delayDirty` for the `captureOutput` steady-state fast path.
+/// - `routingState` (`OSAllocatedUnfairLock<RoutingState>`): leaf lock; guards recording/replay
+///   references, weak capture sessions for clock retiming, and `onOutputConfigurationChanged`.
+/// - `captureScratch` (`OSAllocatedUnfairLock<CaptureScratch>`): leaf lock; reusable scratch buffers
+///   on `com.prism.capture.audio` (uncontended in normal operation).
+/// Never acquire `engineState` while holding `monitorState` or `fastStartState`.
 public final class AudioEngine: NSObject, AVCaptureAudioDataOutputSampleBufferDelegate, Sendable {
     struct MonitorState: Sendable {
         var volume: Float = 1.0
@@ -72,6 +74,10 @@ public final class AudioEngine: NSObject, AVCaptureAudioDataOutputSampleBufferDe
         var adaptiveController = AdaptiveAudioLatencyController()
         var adaptiveTimer: UncheckedSendableBox<DispatchSourceTimer>?
     }
+
+    private static let maxFormatUnavailableRetries = 6
+    private static let maxEngineStartRetries = 4
+    private static let startupRetryDelayMs = 150
 
     /// Large enough for the 250 ms sync delay at 192 kHz.
     let ringBuffer = AudioRingBuffer(capacityFrames: 65_536)
@@ -268,15 +274,7 @@ public final class AudioEngine: NSObject, AVCaptureAudioDataOutputSampleBufferDe
             let changed = (state.selectedOutputDeviceUID != uid)
             state.selectedOutputDeviceUID = uid
             if changed && state.shouldBeRunning {
-                ringBuffer.clear()
-                resetAdaptiveAudioLatencyLocked(&state)
-                state.startupRetryCount = 0
-                resetRebuildBackoffLocked(&state)
-                if state.isRebuildInProgress {
-                    state.needsPostBuildRebuild = true
-                } else {
-                    scheduleRebuildLocked(&state, delayMs: 0)
-                }
+                resetRouteAndScheduleRebuildLocked(&state, delayMs: 0)
             }
         }
     }
@@ -450,6 +448,139 @@ public final class AudioEngine: NSObject, AVCaptureAudioDataOutputSampleBufferDe
         }
     }
 
+    func resetRouteAndScheduleRebuildLocked(_ state: inout EngineState, delayMs: Int) {
+        ringBuffer.clear()
+        resetAdaptiveAudioLatencyLocked(&state)
+        state.startupRetryCount = 0
+        resetRebuildBackoffLocked(&state)
+        scheduleRebuildLocked(&state, delayMs: delayMs)
+    }
+
+    private func handleRebuildFailureLocked(_ state: inout EngineState, maxRetries: Int) {
+        state.isRebuildInProgress = false
+        guard state.shouldBeRunning else { return }
+        if state.needsPostBuildRebuild || state.startupRetryCount < maxRetries {
+            state.needsPostBuildRebuild = false
+            state.startupRetryCount += 1
+            scheduleRebuildLocked(&state, delayMs: Self.startupRetryDelayMs)
+        } else {
+            enterRebuildBackoffLocked(&state)
+        }
+    }
+
+    private func makeSourceNode(format: AVAudioFormat, sampleRate: Double) -> AVAudioSourceNode {
+        let ring = self.ringBuffer
+        let state = self.monitorState
+        // Last gain seen by the render thread, reused on the rare cycle where the state lock is busy.
+        nonisolated(unsafe) var lastGain: Float = state.withLock { $0.isMuted ? 0 : $0.volume }
+        ring.setRateScale(Self.rateScale(sampleRate))
+        let secondsPerHostTick = AVAudioTime.seconds(forHostTime: 1 << 40) / Double(UInt64(1) << 40)
+        return AVAudioSourceNode(format: format) { _, timestamp, frameCount, audioBufferList -> OSStatus in
+            let abl = UnsafeMutableAudioBufferListPointer(audioBufferList)
+            guard abl.count >= 2,
+                  let leftPtr = abl[0].mData?.assumingMemoryBound(to: Float.self),
+                  let rightPtr = abl[1].mData?.assumingMemoryBound(to: Float.self) else {
+                return noErr
+            }
+
+            // Real-time thread: never wait on a lock.
+            if let current = state.withLockIfAvailable({ $0.isMuted ? Float(0) : $0.volume }) {
+                lastGain = current
+            }
+            let gain = lastGain
+
+            let peak = ring.readNonInterleaved(
+                left: leftPtr,
+                right: rightPtr,
+                frameCount: Int(frameCount),
+                gain: gain
+            )
+            if timestamp.pointee.mFlags.contains(.hostTimeValid) {
+                ring.noteOutput(
+                    hostSeconds: Double(timestamp.pointee.mHostTime) * secondsPerHostTick,
+                    frameCount: Int(frameCount),
+                    sampleRate: sampleRate
+                )
+            }
+
+            _ = state.withLockIfAvailable { $0.peakLevel = $0.peakLevel * 0.7 + peak * 0.3 }
+
+            return noErr
+        }
+    }
+
+    private func installRunningEngineLocked(
+        _ state: inout EngineState,
+        engine: AVAudioEngine,
+        node: AVAudioSourceNode,
+        sampleRate: Double,
+        preferredUID: String?,
+        targetDeviceID: AudioDeviceID?,
+        hwFormat: AVAudioFormat
+    ) -> Bool {
+        state.isRebuildInProgress = false
+        guard state.shouldBeRunning else {
+            state.needsPostBuildRebuild = false
+            return true
+        }
+
+        if let oldObserver = state.configObserver {
+            NotificationCenter.default.removeObserver(oldObserver)
+            state.configObserver = nil
+        }
+        state.configObserver = NotificationCenter.default.addObserver(
+            forName: .AVAudioEngineConfigurationChange,
+            object: engine,
+            queue: nil
+        ) { [weak self, weak engine] _ in
+            guard let self, let engine else { return }
+            let boxedEngine = WeakBox(engine)
+            self.engineQueue.async { [weak self] in
+                guard let self, let changed = boxedEngine.value else { return }
+                self.handleEngineConfigurationChange(from: changed)
+            }
+        }
+
+        state.audioEngine = engine
+        state.sourceNode = node
+        state.activeSampleRate = sampleRate
+        state.activeOutputDeviceID = targetDeviceID ?? AudioDeviceID(kAudioObjectUnknown)
+        state.activeOutputHardwareSampleRate = hwFormat.sampleRate
+        state.startupRetryCount = 0
+        resetRebuildBackoffLocked(&state)
+        let outputName = targetDeviceID.flatMap { Self.stringProperty(selector: kAudioObjectPropertyName, on: $0) } ?? "System Default"
+        PrismLog.audio.info(
+            "Audio engine started: captureRate=\(sampleRate, format: .fixed(precision: 0)) Hz outputRate=\(hwFormat.sampleRate, format: .fixed(precision: 0)) Hz output=\(outputName, privacy: .private)"
+        )
+
+        let delayMs = monitorState.withLock { $0.audioDelayMs }
+        let expectedDelayFrames = Int((Double(delayMs) / 1000.0 * sampleRate).rounded())
+        if expectedDelayFrames != state.appliedDelayFrames {
+            state.appliedDelayFrames = expectedDelayFrames
+            ringBuffer.setDelayFrames(expectedDelayFrames)
+        }
+
+        if state.needsPostBuildRebuild || state.selectedOutputDeviceUID != preferredUID || abs(state.desiredSampleRate - sampleRate) >= 1.0 {
+            state.needsPostBuildRebuild = false
+            fastStartState.withLock { fast in
+                fast.isRunning = false
+                fast.activeSampleRate = 0
+                fast.delayDirty = true
+            }
+            scheduleRebuildLocked(&state, delayMs: 50)
+        } else {
+            fastStartState.withLock { fast in
+                fast.isRunning = true
+                fast.activeSampleRate = sampleRate
+                fast.delayDirty = false
+            }
+            if state.adaptiveController.isEnabled {
+                ensureAdaptiveTimerLocked(&state)
+            }
+        }
+        return false
+    }
+
     private func rebuildEngineOnQueue() {
         let params: (sampleRate: Double, preferredUID: String?, previousDeviceID: AudioDeviceID, oldEngine: AVAudioEngine?, oldNode: AVAudioSourceNode?)? = engineState.withLock { state in
             guard state.shouldBeRunning else {
@@ -495,16 +626,7 @@ public final class AudioEngine: NSObject, AVCaptureAudioDataOutputSampleBufferDe
             PrismLog.audio.warning(
                 "Audio output format unavailable (rate=\(hwFormat.sampleRate, format: .fixed(precision: 0)) Hz, channels=\(hwFormat.channelCount)); scheduling retry"
             )
-            engineState.withLock { state in
-                state.isRebuildInProgress = false
-                if state.shouldBeRunning && (state.needsPostBuildRebuild || state.startupRetryCount < 6) {
-                    state.needsPostBuildRebuild = false
-                    state.startupRetryCount += 1
-                    scheduleRebuildLocked(&state, delayMs: 150)
-                } else if state.shouldBeRunning {
-                    enterRebuildBackoffLocked(&state)
-                }
-            }
+            engineState.withLock { handleRebuildFailureLocked(&$0, maxRetries: Self.maxFormatUnavailableRetries) }
             return
         }
 
@@ -513,45 +635,7 @@ public final class AudioEngine: NSObject, AVCaptureAudioDataOutputSampleBufferDe
             return
         }
 
-        let ring = self.ringBuffer
-        let state = self.monitorState
-        // Last gain seen by the render thread, reused on the rare cycle where the state lock is busy.
-        nonisolated(unsafe) var lastGain: Float = state.withLock { $0.isMuted ? 0 : $0.volume }
-        ring.setRateScale(Self.rateScale(sampleRate))
-        let secondsPerHostTick = AVAudioTime.seconds(forHostTime: 1 << 40) / Double(UInt64(1) << 40)
-        let node = AVAudioSourceNode(format: format) { _, timestamp, frameCount, audioBufferList -> OSStatus in
-            let abl = UnsafeMutableAudioBufferListPointer(audioBufferList)
-            guard abl.count >= 2,
-                  let leftPtr = abl[0].mData?.assumingMemoryBound(to: Float.self),
-                  let rightPtr = abl[1].mData?.assumingMemoryBound(to: Float.self) else {
-                return noErr
-            }
-
-            // Real-time thread: never wait on a lock.
-            if let current = state.withLockIfAvailable({ $0.isMuted ? Float(0) : $0.volume }) {
-                lastGain = current
-            }
-            let gain = lastGain
-
-            let peak = ring.readNonInterleaved(
-                left: leftPtr,
-                right: rightPtr,
-                frameCount: Int(frameCount),
-                gain: gain
-            )
-            if timestamp.pointee.mFlags.contains(.hostTimeValid) {
-                ring.noteOutput(
-                    hostSeconds: Double(timestamp.pointee.mHostTime) * secondsPerHostTick,
-                    frameCount: Int(frameCount),
-                    sampleRate: sampleRate
-                )
-            }
-
-            _ = state.withLockIfAvailable { $0.peakLevel = $0.peakLevel * 0.7 + peak * 0.3 }
-
-            return noErr
-        }
-
+        let node = makeSourceNode(format: format, sampleRate: sampleRate)
         engine.attach(node)
 
         do {
@@ -560,16 +644,7 @@ public final class AudioEngine: NSObject, AVCaptureAudioDataOutputSampleBufferDe
         } catch {
             PrismLog.audio.error("AVAudioEngine failed to start: \(error.localizedDescription, privacy: .private)")
             engine.stop()
-            engineState.withLock { state in
-                state.isRebuildInProgress = false
-                if state.shouldBeRunning && (state.needsPostBuildRebuild || state.startupRetryCount < 4) {
-                    state.needsPostBuildRebuild = false
-                    state.startupRetryCount += 1
-                    scheduleRebuildLocked(&state, delayMs: 150)
-                } else if state.shouldBeRunning {
-                    enterRebuildBackoffLocked(&state)
-                }
-            }
+            engineState.withLock { handleRebuildFailureLocked(&$0, maxRetries: Self.maxEngineStartRetries) }
             return
         }
 
@@ -578,69 +653,16 @@ public final class AudioEngine: NSObject, AVCaptureAudioDataOutputSampleBufferDe
             $0.outputDeviceLatency = presentationLatency.isFinite ? min(max(presentationLatency, 0), 5) : 0
         }
 
-        let stopDiscardedEngine = engineState.withLock { state -> Bool in
-            state.isRebuildInProgress = false
-            guard state.shouldBeRunning else {
-                state.needsPostBuildRebuild = false
-                return true
-            }
-
-            if let oldObserver = state.configObserver {
-                NotificationCenter.default.removeObserver(oldObserver)
-                state.configObserver = nil
-            }
-            state.configObserver = NotificationCenter.default.addObserver(
-                forName: .AVAudioEngineConfigurationChange,
-                object: engine,
-                queue: nil
-            ) { [weak self, weak engine] _ in
-                guard let self, let engine else { return }
-                let boxedEngine = WeakBox(engine)
-                self.engineQueue.async { [weak self] in
-                    guard let self, let changed = boxedEngine.value else { return }
-                    self.handleEngineConfigurationChange(from: changed)
-                }
-            }
-
-            state.audioEngine = engine
-            state.sourceNode = node
-            state.activeSampleRate = sampleRate
-            state.activeOutputDeviceID = targetDeviceID ?? AudioDeviceID(kAudioObjectUnknown)
-            state.activeOutputHardwareSampleRate = hwFormat.sampleRate
-            state.startupRetryCount = 0
-            state.consecutiveFailedBuilds = 0
-            state.rebuildBackoffUntil = 0
-            let outputName = targetDeviceID.flatMap { Self.stringProperty(selector: kAudioObjectPropertyName, on: $0) } ?? "System Default"
-            PrismLog.audio.info(
-                "Audio engine started: captureRate=\(sampleRate, format: .fixed(precision: 0)) Hz outputRate=\(hwFormat.sampleRate, format: .fixed(precision: 0)) Hz output=\(outputName, privacy: .private)"
+        let stopDiscardedEngine = engineState.withLock { state in
+            installRunningEngineLocked(
+                &state,
+                engine: engine,
+                node: node,
+                sampleRate: sampleRate,
+                preferredUID: preferredUID,
+                targetDeviceID: targetDeviceID,
+                hwFormat: hwFormat
             )
-
-            let delayMs = monitorState.withLock { $0.audioDelayMs }
-            let expectedDelayFrames = Int((Double(delayMs) / 1000.0 * sampleRate).rounded())
-            if expectedDelayFrames != state.appliedDelayFrames {
-                state.appliedDelayFrames = expectedDelayFrames
-                ringBuffer.setDelayFrames(expectedDelayFrames)
-            }
-
-            if state.needsPostBuildRebuild || state.selectedOutputDeviceUID != preferredUID || abs(state.desiredSampleRate - sampleRate) >= 1.0 {
-                state.needsPostBuildRebuild = false
-                fastStartState.withLock { fast in
-                    fast.isRunning = false
-                    fast.activeSampleRate = 0
-                    fast.delayDirty = true
-                }
-                scheduleRebuildLocked(&state, delayMs: 50)
-            } else {
-                fastStartState.withLock { fast in
-                    fast.isRunning = true
-                    fast.activeSampleRate = sampleRate
-                    fast.delayDirty = false
-                }
-                if state.adaptiveController.isEnabled {
-                    ensureAdaptiveTimerLocked(&state)
-                }
-            }
-            return false
         }
         if stopDiscardedEngine {
             engine.stop()
@@ -665,11 +687,7 @@ public final class AudioEngine: NSObject, AVCaptureAudioDataOutputSampleBufferDe
                     fast.activeSampleRate = 0
                     fast.delayDirty = true
                 }
-                ringBuffer.clear()
-                resetAdaptiveAudioLatencyLocked(&state)
-                state.startupRetryCount = 0
-                resetRebuildBackoffLocked(&state)
-                scheduleRebuildLocked(&state, delayMs: 100)
+                resetRouteAndScheduleRebuildLocked(&state, delayMs: 100)
             }
         }
     }

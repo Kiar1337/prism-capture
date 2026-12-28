@@ -11,15 +11,18 @@ import QuartzCore
 /// offscreen processed snapshots, and hardware-encoded processed video output.
 ///
 /// Synchronization:
-/// - `configState` (`OSAllocatedUnfairLock<ConfigState>`): guards `metalLayer`, `display`, `edrHeadroom`,
-///   custom LUT/shader state, reset generations, and detected HDR/P3 flags.
-/// - `pipelineCache` (`MutexBox<PipelineCacheState>`): guards compiled unpack/display/halation PSOs
-///   and deduplicated pipeline failure logs.
-/// - `presentStateLock` (`OSAllocatedUnfairLock`): guards the VSync frame queue state, drawable size,
-///   VSync skip count, render skip count, and active render path label.
 /// - `previewPath`, `snapshotPath`, `recordingPath`, `replayPath` (`RenderPath`, each backed by `MutexBox`):
 ///   isolate per-output command queues, `CVMetalTextureCache`, render pass descriptors, scratch/history
 ///   textures, snapshot target, and preview color-attachment cache.
+/// - `configState` (`OSAllocatedUnfairLock<ConfigState>`): leaf lock guarding `metalLayer`, `display`,
+///   `edrHeadroom`, custom LUT/shader state, reset generations, and detected HDR/P3 flags.
+/// - `presentStateLock` (`OSAllocatedUnfairLock<PresentState>`): leaf lock guarding the VSync frame queue
+///   state, delay log, drawable size, skip counts, and active render path label.
+/// - `unpackPipelines`, `displayPipelines`, `halationPipelines` (`KeyedSingleFlight`): deduplicate
+///   concurrent pipeline compiles per key outside their internal lock.
+/// - `loggedPipelineFailures` (`MutexBox<Set<String>>`): leaf lock deduplicating pipeline failure logs.
+/// - Lock hierarchy: `RenderPath` -> leaf locks (`configState`, `presentStateLock`, `KeyedSingleFlight`,
+///   `loggedPipelineFailures`). Never acquire a `RenderPath` lock from inside any leaf lock.
 public final class MetalRenderer: Sendable {
     public enum OffscreenOutputKind: Sendable {
         case recording
@@ -162,10 +165,22 @@ public final class MetalRenderer: Sendable {
         var lastMatrixHeight = 0
         var lastMatrixPixelFormat: OSType = 0
         var checkCounter: UInt64 = 0
+        var shouldInspectChroma = true
         var lastObservedMatrixMode: UInt32?
         var lastObservedPrimariesMode: UInt32?
         var lastObservedTransferMode: UInt32?
         var lastObservedChromaOffset: SIMD2<Float>?
+    }
+
+    struct PresentState: Sendable {
+        var queue = VSyncQueueGuard()
+        var delayLog = DisplayDelayLog()
+        var drawableSize = CGSize.zero
+        var pixelFormat = MTLPixelFormat.invalid
+        var vsyncSkips = 0
+        var renderSkips = 0
+        var pathLabel = "—"
+        var metalFXActive = false
     }
 
     struct ConfigState: Sendable {
@@ -287,9 +302,7 @@ public final class MetalRenderer: Sendable {
     let recordingPath: RenderPath
     let replayPath: RenderPath
     let previewInFlightSemaphore = DispatchSemaphore(value: 2)
-    let presentStateLock = OSAllocatedUnfairLock(
-        initialState: (queue: VSyncQueueGuard(), delayLog: DisplayDelayLog(), drawableSize: CGSize.zero, pixelFormat: MTLPixelFormat.invalid, vsyncSkips: 0, renderSkips: 0, pathLabel: "—", metalFXActive: false)
-    )
+    let presentStateLock = OSAllocatedUnfairLock(initialState: PresentState())
     /// Shows macOS's current delay to `presentStateLock`'s queue guard; its layer is added by `MetalCaptureNSView`.
     let presentProbe: PresentProbe?
     let hasLoggedFirstPreviewFrame = OSAllocatedUnfairLock(initialState: false)
@@ -358,6 +371,36 @@ public final class MetalRenderer: Sendable {
             return nil
         }
 
+        guard let dummies = Self.makeDummyTextures(device: device) else {
+            return nil
+        }
+
+        self.metal = UncheckedSendableBox(SharedMetalObjects(
+            device: device,
+            commandQueue: commandQueue,
+            offscreenCommandQueue: offscreenCommandQueue,
+            shaderLibrary: library,
+            vertexFunction: vFunc,
+            sdrGhostBlendPipeline: sdrGhostBlendPipeline,
+            offscreenGhostBlendPipeline: offscreenGhostBlendPipeline,
+            hdrGhostBlendPipeline: hdrGhostBlendPipeline,
+            pqEncodePipeline: pqEncodePipeline,
+            dummyLUTTexture: dummies.lut,
+            dummyHalationTexture: dummies.halation,
+            snapshotCIContext: snapshotCIContext
+        ))
+
+        // Preview frames never queue behind full-resolution offscreen work, and each path owns
+        // its own CVMetalTextureCache so concurrent preview/snapshot/recording threads never race.
+        self.previewPath = RenderPath(queue: commandQueue, textureCache: previewCache)
+        self.snapshotPath = RenderPath(queue: offscreenCommandQueue, textureCache: snapshotCache)
+        self.recordingPath = RenderPath(queue: offscreenCommandQueue, textureCache: recordingCache)
+        self.replayPath = RenderPath(queue: offscreenCommandQueue, textureCache: replayCache)
+
+        prewarmDefaultPipelines()
+    }
+
+    private static func makeDummyTextures(device: MTLDevice) -> (lut: MTLTexture, halation: MTLTexture)? {
         let dummyDesc = MTLTextureDescriptor()
         dummyDesc.textureType = .type3D
         dummyDesc.pixelFormat = .rgba16Float
@@ -380,32 +423,13 @@ public final class MetalRenderer: Sendable {
         }
         var zeroHalo: [UInt16] = [0, 0, 0, 0]
         dummyHalo.replace(region: MTLRegionMake2D(0, 0, 1, 1), mipmapLevel: 0, withBytes: &zeroHalo, bytesPerRow: 8)
+        return (lut: dummy, halation: dummyHalo)
+    }
 
-        self.metal = UncheckedSendableBox(SharedMetalObjects(
-            device: device,
-            commandQueue: commandQueue,
-            offscreenCommandQueue: offscreenCommandQueue,
-            shaderLibrary: library,
-            vertexFunction: vFunc,
-            sdrGhostBlendPipeline: sdrGhostBlendPipeline,
-            offscreenGhostBlendPipeline: offscreenGhostBlendPipeline,
-            hdrGhostBlendPipeline: hdrGhostBlendPipeline,
-            pqEncodePipeline: pqEncodePipeline,
-            dummyLUTTexture: dummy,
-            dummyHalationTexture: dummyHalo,
-            snapshotCIContext: snapshotCIContext
-        ))
-
-        // Preview frames never queue behind full-resolution offscreen work, and each path owns
-        // its own CVMetalTextureCache so concurrent preview/snapshot/recording threads never race.
-        self.previewPath = RenderPath(queue: commandQueue, textureCache: previewCache)
-        self.snapshotPath = RenderPath(queue: offscreenCommandQueue, textureCache: snapshotCache)
-        self.recordingPath = RenderPath(queue: offscreenCommandQueue, textureCache: recordingCache)
-        self.replayPath = RenderPath(queue: offscreenCommandQueue, textureCache: replayCache)
-
-        // Pre-warm common SDR/HDR pipelines off the main thread so startup stays snappy
-        // and first-use transitions (Sharpness, P3/HDR color conversion, Smooth/Pixel NV12)
-        // avoid render-thread compile hitches.
+    /// Pre-warms common SDR/HDR pipelines off the main thread so startup stays snappy
+    /// and first-use transitions (Sharpness, P3/HDR color conversion, Smooth/Pixel NV12)
+    /// avoid render-thread compile hitches.
+    private func prewarmDefaultPipelines() {
         DispatchQueue.global(qos: .utility).async { [weak self] in
             guard let self else { return }
             for kind in [UnpackSourceKind.yuy2, .uyvy, .nv12] {
@@ -517,22 +541,46 @@ public final class MetalRenderer: Sendable {
         )
     }
 
+    private static func makeFunctionConstants(
+        deinterlaceMode: UInt32 = 0,
+        compositeMode: UInt32 = 0,
+        filterMode: UInt32 = 0,
+        hasColorConv: Bool = false,
+        hasEffects: Bool = false,
+        crtScanlines: Bool = false,
+        crtPhosphor: Bool = false,
+        hasTransform: Bool = false,
+        hasSharpness: Bool = false
+    ) -> MTLFunctionConstantValues {
+        let constants = MTLFunctionConstantValues()
+        var deinterlace = deinterlaceMode
+        var composite = compositeMode
+        var filter = filterMode
+        var colorConv = hasColorConv
+        var effects = hasEffects
+        var scanlines = crtScanlines
+        var phosphor = crtPhosphor
+        var transform = hasTransform
+        var sharpness = hasSharpness
+        constants.setConstantValue(&deinterlace, type: .uint, index: Int(PRISM_FC_DEINTERLACE_MODE))
+        constants.setConstantValue(&composite, type: .uint, index: Int(PRISM_FC_COMPOSITE_MODE))
+        constants.setConstantValue(&filter, type: .uint, index: Int(PRISM_FC_FILTER_MODE))
+        constants.setConstantValue(&colorConv, type: .bool, index: Int(PRISM_FC_HAS_COLOR_CONV))
+        constants.setConstantValue(&effects, type: .bool, index: Int(PRISM_FC_HAS_EFFECTS))
+        constants.setConstantValue(&scanlines, type: .bool, index: Int(PRISM_FC_CRT_SCANLINES))
+        constants.setConstantValue(&phosphor, type: .bool, index: Int(PRISM_FC_CRT_PHOSPHOR))
+        constants.setConstantValue(&transform, type: .bool, index: Int(PRISM_FC_HAS_TRANSFORM))
+        constants.setConstantValue(&sharpness, type: .bool, index: Int(PRISM_FC_HAS_SHARPNESS))
+        return constants
+    }
+
     func unpackPipeline(for key: UnpackPipelineKey) -> MTLRenderPipelineState? {
         unpackPipelines.getOrBuild(for: key) {
-            let constants = MTLFunctionConstantValues()
-            var deinterlace = key.deinterlaceMode
-            var composite = key.compositeMode
-            var filter = key.filterMode
-            var falseBool = false
-            constants.setConstantValue(&deinterlace, type: .uint, index: Int(PRISM_FC_DEINTERLACE_MODE))
-            constants.setConstantValue(&composite, type: .uint, index: Int(PRISM_FC_COMPOSITE_MODE))
-            constants.setConstantValue(&filter, type: .uint, index: Int(PRISM_FC_FILTER_MODE))
-            constants.setConstantValue(&falseBool, type: .bool, index: Int(PRISM_FC_HAS_COLOR_CONV))
-            constants.setConstantValue(&falseBool, type: .bool, index: Int(PRISM_FC_HAS_EFFECTS))
-            constants.setConstantValue(&falseBool, type: .bool, index: Int(PRISM_FC_CRT_SCANLINES))
-            constants.setConstantValue(&falseBool, type: .bool, index: Int(PRISM_FC_CRT_PHOSPHOR))
-            constants.setConstantValue(&falseBool, type: .bool, index: Int(PRISM_FC_HAS_TRANSFORM))
-            constants.setConstantValue(&falseBool, type: .bool, index: Int(PRISM_FC_HAS_SHARPNESS))
+            let constants = Self.makeFunctionConstants(
+                deinterlaceMode: key.deinterlaceMode,
+                compositeMode: key.compositeMode,
+                filterMode: key.filterMode
+            )
 
             let fragFn: MTLFunction
             do {
@@ -567,24 +615,15 @@ public final class MetalRenderer: Sendable {
 
     func displayPipeline(for key: DisplayPipelineKey) -> MTLRenderPipelineState? {
         displayPipelines.getOrBuild(for: key) {
-            let constants = MTLFunctionConstantValues()
-            var zeroUint: UInt32 = 0
-            var filter = key.filterMode
-            var hasColorConv = key.hasColorConv
-            var hasEffects = key.hasEffects
-            var crtScanlines = key.crtScanlines
-            var crtPhosphor = key.crtPhosphor
-            var hasTransform = key.hasTransform
-            var hasSharpness = key.hasSharpness
-            constants.setConstantValue(&zeroUint, type: .uint, index: Int(PRISM_FC_DEINTERLACE_MODE))
-            constants.setConstantValue(&zeroUint, type: .uint, index: Int(PRISM_FC_COMPOSITE_MODE))
-            constants.setConstantValue(&filter, type: .uint, index: Int(PRISM_FC_FILTER_MODE))
-            constants.setConstantValue(&hasColorConv, type: .bool, index: Int(PRISM_FC_HAS_COLOR_CONV))
-            constants.setConstantValue(&hasEffects, type: .bool, index: Int(PRISM_FC_HAS_EFFECTS))
-            constants.setConstantValue(&crtScanlines, type: .bool, index: Int(PRISM_FC_CRT_SCANLINES))
-            constants.setConstantValue(&crtPhosphor, type: .bool, index: Int(PRISM_FC_CRT_PHOSPHOR))
-            constants.setConstantValue(&hasTransform, type: .bool, index: Int(PRISM_FC_HAS_TRANSFORM))
-            constants.setConstantValue(&hasSharpness, type: .bool, index: Int(PRISM_FC_HAS_SHARPNESS))
+            let constants = Self.makeFunctionConstants(
+                filterMode: key.filterMode,
+                hasColorConv: key.hasColorConv,
+                hasEffects: key.hasEffects,
+                crtScanlines: key.crtScanlines,
+                crtPhosphor: key.crtPhosphor,
+                hasTransform: key.hasTransform,
+                hasSharpness: key.hasSharpness
+            )
 
             let fragmentName = key.directYUV ? "fragmentDisplayNV12" : "fragmentDisplayRGB"
             let fragFn: MTLFunction
@@ -620,20 +659,10 @@ public final class MetalRenderer: Sendable {
 
     func halationPipeline(for key: HalationPipelineKey) -> MTLRenderPipelineState? {
         halationPipelines.getOrBuild(for: key) {
-            let constants = MTLFunctionConstantValues()
-            var zeroUint: UInt32 = 0
-            var hasColorConv = key.hasColorConv
-            var hasEffects = key.hasEffects
-            var falseBool = false
-            constants.setConstantValue(&zeroUint, type: .uint, index: Int(PRISM_FC_DEINTERLACE_MODE))
-            constants.setConstantValue(&zeroUint, type: .uint, index: Int(PRISM_FC_COMPOSITE_MODE))
-            constants.setConstantValue(&zeroUint, type: .uint, index: Int(PRISM_FC_FILTER_MODE))
-            constants.setConstantValue(&hasColorConv, type: .bool, index: Int(PRISM_FC_HAS_COLOR_CONV))
-            constants.setConstantValue(&hasEffects, type: .bool, index: Int(PRISM_FC_HAS_EFFECTS))
-            constants.setConstantValue(&falseBool, type: .bool, index: Int(PRISM_FC_CRT_SCANLINES))
-            constants.setConstantValue(&falseBool, type: .bool, index: Int(PRISM_FC_CRT_PHOSPHOR))
-            constants.setConstantValue(&falseBool, type: .bool, index: Int(PRISM_FC_HAS_TRANSFORM))
-            constants.setConstantValue(&falseBool, type: .bool, index: Int(PRISM_FC_HAS_SHARPNESS))
+            let constants = Self.makeFunctionConstants(
+                hasColorConv: key.hasColorConv,
+                hasEffects: key.hasEffects
+            )
 
             let fragFn: MTLFunction
             do {
@@ -708,9 +737,7 @@ public final class MetalRenderer: Sendable {
     }
 
     static func needsHalationPass(for effects: EffectSettings) -> Bool {
-        let crtPhosphor = effects.crtPhosphorEnabled
-            && (effects.phosphorIntensity > 0.001 || effects.phosphorGlow > 0.001)
-        return crtPhosphor && effects.phosphorGlow > 0.001
+        effects.crtPhosphorEnabled && effects.phosphorGlow > 0.001
     }
 
     /// Single source of truth for `DisplayPipelineKey`, shared by `makeFramePlan` and `prewarmDisplayKeys`.

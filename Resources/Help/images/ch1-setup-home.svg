@@ -27,8 +27,7 @@
   <!-- Source Row 1: Wired Capture Card (Selected) -->
   <rect x="32" y="74" width="184" height="46" rx="7" fill="#1e2d44" stroke="#38bdf8" stroke-width="1.2"/>
   <text x="42" y="92" class="lbl">1. USB Capture Card</text>
-  <rect x="42" y="98" width="116" height="16" rx="8" fill="#123022" stroke="#4ade80" stroke-opacity="0.7"/>
-  <text x="100" y="109" text-anchor="middle" class="mono" font-size="8.5" font-weight="600" fill="#4ade80">USB 3.0 · 5 Gbps</text>
+  <text x="42" y="109" class="sub" font-size="9">USB 3.0 · 5 Gbps</text>
   <text x="206" y="109" text-anchor="end" font-size="9" fill="#38bdf8">Wired</text>
 
   <!-- Source Row 2: Built-in Camera -->
@@ -48,14 +47,13 @@
 
   <!-- Right half of Home: Click-to-Preview Stage -->
   <rect x="230" y="74" width="200" height="124" rx="8" fill="#0d1421" stroke="#334155" stroke-dasharray="4 3"/>
-  <!-- Eye button in corner -->
-  <rect x="396" y="82" width="26" height="20" rx="6" fill="#1e293b" stroke="#475569"/>
-  <circle cx="409" cy="92" r="4" fill="none" stroke="#cbd5e1" stroke-width="1.2"/>
-  <circle cx="409" cy="92" r="1.5" fill="#cbd5e1"/>
+  <!-- Circular stop button in corner -->
+  <circle cx="410" cy="92" r="10" fill="#1e293b" stroke="#475569"/>
+  <rect x="406.5" y="88.5" width="7" height="7" rx="1.2" fill="#cbd5e1"/>
 
   <text x="330" y="129" text-anchor="middle" font-size="11" font-weight="600" fill="#e2e8f0">Muted Preview Stage</text>
   <text x="330" y="145" text-anchor="middle" font-size="9.5" fill="#94a3b8">Single-click: preview</text>
-  <text x="330" y="159" text-anchor="middle" font-size="9.5" fill="#94a3b8">Eye icon: stop preview</text>
+  <text x="330" y="159" text-anchor="middle" font-size="9.5" fill="#94a3b8">Stop button: end preview</text>
   <text x="330" y="173" text-anchor="middle" font-size="9.5" fill="#38bdf8">Double-click: launch</text>
 
   <!-- Format pill + Prism Orange Launch button -->
@@ -66,21 +64,19 @@
   <text x="379" y="224.5" text-anchor="middle" font-size="10" font-weight="700" fill="#f8fafc">Launch Capture</text>
   <text x="330" y="251" text-anchor="middle" font-size="9" fill="#94a3b8">Pauses automatically when window is hidden</text>
 
-  <!-- Right Panel: USB Badges & Watch-Outs -->
+  <!-- Right Panel: USB Link Speeds & Watch-Outs -->
   <rect x="460" y="44" width="220" height="220" rx="10" fill="#161e2e" stroke="#2c3950" stroke-width="1.2"/>
-  <text x="476" y="64" class="sec" fill="#fb923c">USB LINK BADGES</text>
+  <text x="476" y="64" class="sec" fill="#fb923c">USB LINK SPEEDS</text>
 
-  <!-- Good badge card (widened pill for generous padding) -->
-  <rect x="474" y="76" width="192" height="72" rx="7" fill="#0f241c" stroke="#4ade80" stroke-opacity="0.45"/>
-  <rect x="484" y="86" width="168" height="18" rx="9" fill="#143d29" stroke="#4ade80"/>
-  <text x="568" y="98.5" text-anchor="middle" class="mono" font-size="9" font-weight="700" fill="#4ade80">USB 3.0–USB4 · 5–40 Gbps</text>
+  <!-- Normal speed card -->
+  <rect x="474" y="76" width="192" height="72" rx="7" fill="#131b29" stroke="#334155"/>
+  <text x="484" y="99" class="mono" font-size="9.5" font-weight="600" fill="#cbd5e1">USB 3.0–USB4 · 5–40 Gbps</text>
   <text x="484" y="121" font-size="10" font-weight="600" fill="#e2e8f0">Full capture bandwidth</text>
   <text x="484" y="136" font-size="9.5" fill="#94a3b8">Uncompressed 1080p60–4K60</text>
 
-  <!-- Warning badge card (widened pill for generous padding) -->
+  <!-- Warning speed card -->
   <rect x="474" y="158" width="192" height="92" rx="7" fill="#291c12" stroke="#fb923c" stroke-opacity="0.6"/>
-  <rect x="484" y="168" width="136" height="18" rx="9" fill="#3b2310" stroke="#fb923c"/>
-  <text x="552" y="180.5" text-anchor="middle" class="mono" font-size="9" font-weight="700" fill="#fb923c">USB 2.0 · 480 Mbps</text>
+  <text x="484" y="181" class="mono" font-size="9.5" font-weight="700" fill="#fb923c">USB 2.0 · 480 Mbps · Slow</text>
   <text x="484" y="203" font-size="10" font-weight="600" fill="#fed7aa">Watch out: Cable or Hub</text>
   <text x="484" y="217" font-size="9.5" fill="#cbd5e1">Swap charging-only cables</text>
   <text x="484" y="230" font-size="9.5" fill="#cbd5e1">for a 5 Gbps+ data cable</text>

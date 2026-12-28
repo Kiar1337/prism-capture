@@ -128,6 +128,7 @@ struct AudioPopoverView: View {
                             .foregroundStyle(DesignSurfaceTokens.secondaryText(for: colorScheme))
                         Spacer()
                         EditableNumberPill(
+                            label: "Monitoring gain",
                             value: Binding(
                                 get: { Int((engine.volume * 100).rounded()) },
                                 set: { pct in
@@ -145,6 +146,8 @@ struct AudioPopoverView: View {
                     Slider(value: $engine.volume, in: 0...2.0)
                         .frame(maxWidth: .infinity)
                         .transaction { $0.animation = nil }
+                        .accessibilityLabel("Monitoring gain")
+                        .accessibilityValue("\(Int((engine.volume * 100).rounded()))%")
                         .help("Drag for smooth fine gain control, or click tick marks below for 25% increments")
 
                     gainTickMarks
@@ -165,10 +168,18 @@ struct AudioPopoverView: View {
                         .font(.caption2.weight(.medium))
                         .foregroundStyle(DesignSurfaceTokens.secondaryText(for: colorScheme))
                         .buttonStyle(ContrastedCapsulePillStyle(isActive: false, horizontalPadding: 8, verticalPadding: 3))
+                        .accessibilityLabel("Reset audio sync delay")
                         .help("Reset audio sync delay to 0 ms")
                     }
-                    ScrollableIntStepper(value: $engine.audioDelayMs, range: 0...250, unit: "ms", buttonStep: 5, scrollStep: 1)
-                        .help("Delay live audio monitoring (0–250 ms) to match video scalers or splitters. Click arrows or scroll to fine-tune in 1 ms steps")
+                    ScrollableIntStepper(
+                        value: $engine.audioDelayMs,
+                        range: 0...250,
+                        unit: "ms",
+                        buttonStep: 5,
+                        scrollStep: 1,
+                        accessibilityTitle: "Audio sync delay"
+                    )
+                    .help("Delay live audio monitoring (0–250 ms) to match video scalers or splitters. Click arrows or scroll to fine-tune in 1 ms steps")
                 }
             }
         }
@@ -202,6 +213,8 @@ struct AudioPopoverView: View {
                         }
                         .buttonStyle(.plain)
                         .position(x: xPos, y: 7)
+                        .accessibilityLabel("Set gain to \(Int((step * 100).rounded()))%")
+                        .accessibilityAddTraits(isSelected ? .isSelected : [])
                         .help("Set Gain to \(Int((step * 100).rounded()))%")
                     }
                 }

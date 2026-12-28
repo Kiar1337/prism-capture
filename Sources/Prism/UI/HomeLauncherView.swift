@@ -17,12 +17,6 @@ enum HomeLauncherTab: String, CaseIterable, Identifiable {
     }
 }
 
-struct IdentifiableFilterOption: Identifiable, Hashable {
-    let readyOnly: Bool
-    var id: Bool { readyOnly }
-    var label: String { readyOnly ? "Ready" : "All" }
-}
-
 /// Sizes of the Home screen. The list and the preview are side by side at every window size, so the
 /// buttons are always in view, and the picture shrinks before anything gets cut off.
 struct HomeLayout: Equatable {

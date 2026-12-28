@@ -3,6 +3,27 @@ import Foundation
 /// Tracks sustained low-FPS throttling and frame-drop surges over sliding windows
 /// to decide when `CaptureEngine` should step down to a lower-bandwidth video format.
 public struct BandwidthMonitor: Sendable {
+    private static let maxFallbackAttempts = 2
+    /// Wait before evaluating so initial capture startup doesn't trigger a spurious fallback.
+    private static let warmupSeconds: TimeInterval = 2.0
+    private static let minHighFPSTarget: Double = 45.0
+    private static let minFramesBeforeLowFPSCheck = 60
+    /// Capture rate below 72% of target FPS counts as sustained throttling.
+    private static let lowFPSRatioThreshold: Double = 0.72
+    /// Drops observed within this window count as fresh bottleneck evidence.
+    private static let recentDropWindowSeconds: TimeInterval = 1.5
+    /// Peak frame interval exceeding 1.45× average indicates irregular/jittery pacing.
+    private static let irregularIntervalMultiplier: Double = 1.45
+    /// Consecutive 10 Hz ticks (3.5 s) of low FPS before stepping down format.
+    private static let lowFPSConsecutiveTickThreshold = 35
+    private static let dropWindowDurationSeconds: TimeInterval = 3.0
+    private static let dropSliceSeconds: TimeInterval = 0.5
+    /// Minimum dropped frames and drop fraction within one 3 s window to trigger fallback.
+    private static let dropCountThreshold = 12
+    private static let dropRatioThreshold: Double = 0.12
+    /// Drops must span at least 4 of 6 half-second slices so a single CPU spike is ignored.
+    private static let dropSpreadSliceThreshold = 4
+
     private var sessionStartDate: Date?
     private var lowFPSConsecutiveTicks = 0
     private var lowFPSLastDropCount: Int?
@@ -45,9 +66,9 @@ public struct BandwidthMonitor: Sendable {
         usbLink: USBLinkInfo? = nil,
         now: Date = Date()
     ) -> String? {
-        guard autoFallbackAttempts < 2,
+        guard autoFallbackAttempts < Self.maxFallbackAttempts,
               let start = sessionStartDate,
-              now.timeIntervalSince(start) >= 2.0 else {
+              now.timeIntervalSince(start) >= Self.warmupSeconds else {
             return nil
         }
 
@@ -61,14 +82,18 @@ public struct BandwidthMonitor: Sendable {
         let allowLowFPSFallback = connectionKind != .builtInCamera
             && connectionKind != .continuityCamera
             && connectionKind != .virtualCamera
-        if allowLowFPSFallback, s.targetFPS >= 45, s.totalFrames > 60, s.fps > 0, s.fps < (s.targetFPS * 0.72) {
+        if allowLowFPSFallback,
+           s.targetFPS >= Self.minHighFPSTarget,
+           s.totalFrames > Self.minFramesBeforeLowFPSCheck,
+           s.fps > 0,
+           s.fps < (s.targetFPS * Self.lowFPSRatioThreshold) {
             if let last = lowFPSLastDropCount, s.droppedFrames > last {
                 lowFPSLastDropDate = now
             }
             lowFPSLastDropCount = s.droppedFrames
-            let hasNewDrops = lowFPSLastDropDate.map { now.timeIntervalSince($0) < 1.5 } ?? false
+            let hasNewDrops = lowFPSLastDropDate.map { now.timeIntervalSince($0) < Self.recentDropWindowSeconds } ?? false
             let hasIrregularIntervals = s.frameIntervalMs > 0
-                && s.maxIntervalMs > (s.frameIntervalMs * 1.45)
+                && s.maxIntervalMs > (s.frameIntervalMs * Self.irregularIntervalMultiplier)
             let exceedsLink: Bool = {
                 guard let est = estimatedFormatMbps, let link = usbLink, link.speedTier != .unknown else {
                     return false
@@ -86,7 +111,7 @@ public struct BandwidthMonitor: Sendable {
             lowFPSLastDropDate = nil
         }
 
-        if lowFPSConsecutiveTicks >= 35 {
+        if lowFPSConsecutiveTicks >= Self.lowFPSConsecutiveTickThreshold {
             return String(format: "Low capture rate (%.1f / %.0f FPS)", s.fps, s.targetFPS)
         }
 
@@ -95,16 +120,18 @@ public struct BandwidthMonitor: Sendable {
         // lighter format wouldn't help with that.
         if let wStart = dropWindowStartDate {
             if s.droppedFrames > dropWindowLastDrops {
-                let slice = min(max(Int(now.timeIntervalSince(wStart) / 0.5), 0), 7)
+                let slice = min(max(Int(now.timeIntervalSince(wStart) / Self.dropSliceSeconds), 0), 7)
                 dropWindowSlices |= 1 << UInt8(slice)
             }
             dropWindowLastDrops = s.droppedFrames
-            if now.timeIntervalSince(wStart) >= 3.0 {
+            if now.timeIntervalSince(wStart) >= Self.dropWindowDurationSeconds {
                 let deltaDrops = s.droppedFrames - dropWindowStartDrops
                 let deltaFrames = s.totalFrames - dropWindowStartFrames
                 let totalInWindow = deltaDrops + deltaFrames
                 let dropRatio = totalInWindow > 0 ? Double(deltaDrops) / Double(totalInWindow) : 0
-                if deltaDrops >= 12 && dropRatio > 0.12 && dropWindowSlices.nonzeroBitCount >= 4 {
+                if deltaDrops >= Self.dropCountThreshold
+                    && dropRatio > Self.dropRatioThreshold
+                    && dropWindowSlices.nonzeroBitCount >= Self.dropSpreadSliceThreshold {
                     return "\(deltaDrops) dropped frames detected"
                 }
                 dropWindowStartDate = now

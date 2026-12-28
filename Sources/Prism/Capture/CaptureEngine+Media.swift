@@ -316,16 +316,32 @@ extension CaptureEngine {
         }
     }
 
-    public func startRecording() {
-        guard isRunning, !isRecording, !isFinalizingRecording else { return }
+    func resolvedMediaOutputSize() -> (width: Int, height: Int) {
         let selectedFmt = videoDevices
             .first(where: { $0.id == selectedVideoDeviceID })?
             .formats.first(where: { $0.id == selectedFormatID })
         let liveDims = latencyTracker.activeDimensions()
         let rawWidth = liveDims?.width ?? Int(selectedFmt?.width ?? 1920)
         let rawHeight = liveDims?.height ?? Int(selectedFmt?.height ?? 1080)
-        let outSize = (recordingConfig.includeEffectsInRecordings ? renderer?.processedOutputSize(videoWidth: rawWidth, videoHeight: rawHeight) : nil)
+        return (recordingConfig.includeEffectsInRecordings ? renderer?.processedOutputSize(videoWidth: rawWidth, videoHeight: rawHeight) : nil)
             ?? (width: rawWidth, height: rawHeight)
+    }
+
+    func stopActiveMediaForTransition() {
+        if isSplittingRecordingForHDR {
+            cancelPendingHDRSplitRestart = true
+        }
+        if isRecording {
+            stopRecording()
+        }
+        if isReplayBufferActive || replayBufferManager.isArmed {
+            stopOrDeferReplayBuffer()
+        }
+    }
+
+    public func startRecording() {
+        guard isRunning, !isRecording, !isFinalizingRecording else { return }
+        let outSize = resolvedMediaOutputSize()
         if recordingConfig.includeEffectsInRecordings {
             renderer?.resetRecordingTemporalState()
         }
@@ -475,7 +491,7 @@ extension CaptureEngine {
     }
 
     /// Stops Instant Replay immediately unless a save is already in progress, in which case
-    /// frame ingress stops right away and teardown waits until the save completes (T11).
+    /// frame ingress stops right away and teardown waits until the save completes.
     func stopOrDeferReplayBuffer() {
         replayBitrateRestartTask?.cancel()
         replayBitrateRestartTask = nil
@@ -513,14 +529,7 @@ extension CaptureEngine {
         }
         pendingReplayRestartAfterSave = false
         pendingReplayStopAfterSave = false
-        let selectedFmt = videoDevices
-            .first(where: { $0.id == selectedVideoDeviceID })?
-            .formats.first(where: { $0.id == selectedFormatID })
-        let liveDims = latencyTracker.activeDimensions()
-        let rawWidth = liveDims?.width ?? Int(selectedFmt?.width ?? 1920)
-        let rawHeight = liveDims?.height ?? Int(selectedFmt?.height ?? 1080)
-        let outSize = (recordingConfig.includeEffectsInRecordings ? renderer?.processedOutputSize(videoWidth: rawWidth, videoHeight: rawHeight) : nil)
-            ?? (width: rawWidth, height: rawHeight)
+        let outSize = resolvedMediaOutputSize()
         if recordingConfig.includeEffectsInRecordings {
             renderer?.resetReplayTemporalState()
         }

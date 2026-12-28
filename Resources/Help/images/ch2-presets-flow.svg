@@ -37,7 +37,7 @@
 
   <rect x="252" y="48" width="196" height="98" rx="9" fill="#161e2e" stroke="#38bdf8" stroke-opacity="0.55" stroke-width="1.2"/>
   <text x="266" y="68" class="step">STEP 2 · SAVE</text>
-  <text x="266" y="88" font-size="10.5" font-weight="600" fill="#f8fafc">Display → Save Configuration…</text>
+  <text x="266" y="88" font-size="10.5" font-weight="600" fill="#f8fafc">Display → Save Preset…</text>
   <rect x="266" y="99" width="168" height="22" rx="5" fill="#0d1421" stroke="#334155"/>
   <text x="276" y="114" class="mono" font-size="10" fill="#e2e8f0">Retro 480i CRT</text>
   <text x="266" y="136" class="sub">Press Return or click Save</text>

@@ -60,15 +60,21 @@ for tok in raw_fc_tokens:
     if tok_clean not in defined_fc:
         errors.append(f"Shaders.metal function_constant({tok_clean}) must use a named PRISM_FC_* macro from PrismShaderTypes.h")
 
+m_fc = re.search(r"(?:private )?(?:static )?func makeFunctionConstants\(.*?\n    \}", swift_src, re.S)
+if not m_fc:
+    errors.append("Missing shared function constant builder: makeFunctionConstants")
+else:
+    bound = set(re.findall(r"setConstantValue\([^)]*index:\s*Int\((PRISM_FC_[A-Z0-9_]+)\)\)", m_fc.group(0)))
+    missing = [name for name in defined_fc if name not in bound]
+    if missing:
+        errors.append(f"makeFunctionConstants is missing MTLFunctionConstantValues bindings for: {missing}")
+
 for fn_name in ("unpackPipeline", "displayPipeline", "halationPipeline"):
     m_fn = re.search(rf"(?:private )?func {fn_name}\(.*?\n    \}}", swift_src, re.S)
     if not m_fn:
         errors.append(f"Missing pipeline builder: {fn_name}")
-        continue
-    bound = set(re.findall(r"setConstantValue\([^)]*index:\s*Int\((PRISM_FC_[A-Z0-9_]+)\)\)", m_fn.group(0)))
-    missing = [name for name in defined_fc if name not in bound]
-    if missing:
-        errors.append(f"{fn_name} is missing MTLFunctionConstantValues bindings for: {missing}")
+    elif "makeFunctionConstants(" not in m_fn.group(0):
+        errors.append(f"{fn_name} must build function constants via makeFunctionConstants(...)")
 
 # 3. Help Book HTML tag balance check
 class TagChecker(HTMLParser):

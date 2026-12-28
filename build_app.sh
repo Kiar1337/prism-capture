@@ -167,7 +167,7 @@ lproj = sys.argv[1]
 chapters = [
     ("index.html", "Welcome"),
     ("chapter1-setup.html", "1. Setup &amp; Hardware"),
-    ("chapter2-profiles.html", "2. Saved Profiles"),
+    ("chapter2-profiles.html", "2. Presets"),
     ("chapter3-display.html", "3. Display &amp; Latency"),
     ("chapter4-effects.html", "4. Filter Effects"),
     ("chapter5-audio.html", "5. Audio Routing"),

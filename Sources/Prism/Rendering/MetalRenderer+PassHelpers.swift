@@ -50,7 +50,6 @@ extension MetalRenderer {
         halation: MTLTexture,
         scale: SIMD2<Float>,
         displayPass: MTLRenderPassDescriptor,
-        plan: FramePlan,
         frame: inout FrameEncoding
     ) -> Bool {
         // When the picture doesn't cover the whole target (letterbox/pillarbox), clear the bars.
@@ -100,7 +99,9 @@ extension MetalRenderer {
         var hdrExt = CustomEffectHDRExtension(
             isLinearHDR: plan.isLinearHDROutput ? 1 : 0,
             // Shaders see the documented modes: internal modes 4 and 5 are reported as 3 and 2.
-            outputMode: plan.encodesPQ ? 3 : (plan.isLinearHDROutput ? 2 : plan.outputMode),
+            outputMode: plan.encodesPQ
+                ? PRISM_OUTPUT_BT2020_PQ
+                : (plan.isLinearHDROutput ? PRISM_OUTPUT_EDR_P3 : plan.outputMode),
             edrHeadroom: frame.uniforms.edrHeadroom,
             _reserved: 0
         )
@@ -214,19 +215,25 @@ extension MetalRenderer {
         colorCache: inout ColorDetectionCache,
         useCache: Bool = true
     ) -> (matrix: UInt32, primaries: UInt32, transfer: UInt32, isHDR: Bool) {
+        if mode != .auto, useCache {
+            let shouldInspect = (colorCache.checkCounter % 30) == 0
+                || colorCache.lastObservedChromaOffset == nil
+            colorCache.checkCounter &+= 1
+            colorCache.shouldInspectChroma = shouldInspect
+        }
         switch mode {
         case .rec709:
-            return (0, 0, 0, false)
+            return (PRISM_MATRIX_BT709, PRISM_PRIMARIES_REC709, PRISM_TRANSFER_SDR, false)
         case .rec601:
-            return (1, 0, 0, false)
+            return (PRISM_MATRIX_BT601, PRISM_PRIMARIES_REC709, PRISM_TRANSFER_SDR, false)
         case .displayP3:
-            return (0, 1, 0, false)
+            return (PRISM_MATRIX_BT709, PRISM_PRIMARIES_P3, PRISM_TRANSFER_SDR, false)
         case .rec2020:
-            return (2, 2, 0, false)
+            return (PRISM_MATRIX_BT2020, PRISM_PRIMARIES_REC2020, PRISM_TRANSFER_SDR, false)
         case .hdr10PQ:
-            return (2, 2, 1, true)
+            return (PRISM_MATRIX_BT2020, PRISM_PRIMARIES_REC2020, PRISM_TRANSFER_PQ, true)
         case .hlg:
-            return (2, 2, 2, true)
+            return (PRISM_MATRIX_BT2020, PRISM_PRIMARIES_REC2020, PRISM_TRANSFER_HLG, true)
         case .auto:
             // Avoid 180 CoreFoundation CVBufferCopyAttachment lookups/sec on the hot loop:
             // inspect attachments on the first frame, on any resolution/format/reset change,
@@ -235,11 +242,12 @@ extension MetalRenderer {
                 let shouldInspect = (colorCache.checkCounter % 30) == 0
                     || colorCache.lastObservedMatrixMode == nil
                 colorCache.checkCounter &+= 1
+                colorCache.shouldInspectChroma = shouldInspect || colorCache.lastObservedChromaOffset == nil
                 if !shouldInspect,
                    let m = colorCache.lastObservedMatrixMode,
                    let p = colorCache.lastObservedPrimariesMode,
                    let t = colorCache.lastObservedTransferMode {
-                    return (m, p, t, t != 0)
+                    return (m, p, t, t != PRISM_TRANSFER_SDR)
                 }
             }
 
@@ -247,16 +255,17 @@ extension MetalRenderer {
                 if let m = CVBufferCopyAttachment(pixelBuffer, kCVImageBufferYCbCrMatrixKey, nil) {
                     let val: UInt32
                     if CFEqual(m, kCVImageBufferYCbCrMatrix_ITU_R_601_4) {
-                        val = 1
+                        val = PRISM_MATRIX_BT601
                     } else if CFEqual(m, kCVImageBufferYCbCrMatrix_ITU_R_2020) {
-                        val = 2
+                        val = PRISM_MATRIX_BT2020
                     } else {
-                        val = 0
+                        val = PRISM_MATRIX_BT709
                     }
                     if useCache { colorCache.lastObservedMatrixMode = val }
                     return val
                 }
-                let fallback: UInt32 = (useCache ? colorCache.lastObservedMatrixMode : nil) ?? (height <= 576 ? 1 : 0)
+                let fallback: UInt32 = (useCache ? colorCache.lastObservedMatrixMode : nil)
+                    ?? (height <= 576 ? PRISM_MATRIX_BT601 : PRISM_MATRIX_BT709)
                 if useCache { colorCache.lastObservedMatrixMode = fallback }
                 return fallback
             }()
@@ -265,16 +274,17 @@ extension MetalRenderer {
                 if let p = CVBufferCopyAttachment(pixelBuffer, kCVImageBufferColorPrimariesKey, nil) {
                     let val: UInt32
                     if CFEqual(p, kCVImageBufferColorPrimaries_P3_D65) {
-                        val = 1
+                        val = PRISM_PRIMARIES_P3
                     } else if CFEqual(p, kCVImageBufferColorPrimaries_ITU_R_2020) {
-                        val = 2
+                        val = PRISM_PRIMARIES_REC2020
                     } else {
-                        val = 0
+                        val = PRISM_PRIMARIES_REC709
                     }
                     if useCache { colorCache.lastObservedPrimariesMode = val }
                     return val
                 }
-                let fallback: UInt32 = (useCache ? colorCache.lastObservedPrimariesMode : nil) ?? (matrix == 2 ? 2 : 0)
+                let fallback: UInt32 = (useCache ? colorCache.lastObservedPrimariesMode : nil)
+                    ?? (matrix == PRISM_MATRIX_BT2020 ? PRISM_PRIMARIES_REC2020 : PRISM_PRIMARIES_REC709)
                 if useCache { colorCache.lastObservedPrimariesMode = fallback }
                 return fallback
             }()
@@ -283,21 +293,21 @@ extension MetalRenderer {
                 if let tf = CVBufferCopyAttachment(pixelBuffer, kCVImageBufferTransferFunctionKey, nil) {
                     let val: UInt32
                     if CFEqual(tf, kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ) {
-                        val = 1
+                        val = PRISM_TRANSFER_PQ
                     } else if CFEqual(tf, kCVImageBufferTransferFunction_ITU_R_2100_HLG) {
-                        val = 2
+                        val = PRISM_TRANSFER_HLG
                     } else {
-                        val = 0
+                        val = PRISM_TRANSFER_SDR
                     }
                     if useCache { colorCache.lastObservedTransferMode = val }
                     return val
                 }
-                let fallback: UInt32 = (useCache ? colorCache.lastObservedTransferMode : nil) ?? 0
+                let fallback: UInt32 = (useCache ? colorCache.lastObservedTransferMode : nil) ?? PRISM_TRANSFER_SDR
                 if useCache { colorCache.lastObservedTransferMode = fallback }
                 return fallback
             }()
 
-            return (matrix, primaries, transfer, transfer != 0)
+            return (matrix, primaries, transfer, transfer != PRISM_TRANSFER_SDR)
         }
     }
 

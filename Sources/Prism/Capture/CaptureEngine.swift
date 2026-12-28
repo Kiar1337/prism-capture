@@ -156,7 +156,7 @@ public final class CaptureEngine {
             }
         }
     }
-    public internal(set) var audioDiagnostics = AudioRingBuffer.Diagnostics(trylockMisses: 0, underruns: 0, driftDrops: 0, rewindCount: 0)
+    public internal(set) var audioDiagnostics = AudioRingBuffer.Diagnostics()
     public var replayBufferSeconds: Int = 30 {
         didSet {
             let clamped = ReplayBufferManager.supportedDurations.contains(replayBufferSeconds) ? replayBufferSeconds : 30
@@ -169,7 +169,7 @@ public final class CaptureEngine {
         }
     }
     /// Captures the disconnected source's state so a brief cable bump (<= 10 s awake time)
-    /// can resume capture without losing manual-format or audio-routing choices (V2/V3).
+    /// can resume capture without losing manual-format or audio-routing choices.
     struct PendingDeviceReconnect: Equatable {
         let deviceID: String
         let deviceName: String
@@ -429,7 +429,7 @@ public final class CaptureEngine {
 
         // Only clear capture notices when camera access has just been granted; repeated
         // refreshPermissions() calls on app activation or Settings open must not cancel an active
-        // 10-second reconnect window or wipe unrelated capture notices (X1).
+        // 10-second reconnect window or wipe unrelated capture notices.
         if !wasAuthorized {
             clearNotices(for: .capture)
         }
@@ -468,7 +468,7 @@ public final class CaptureEngine {
     }
 
     /// Reconciles newly discovered device lists with the active session, bounded 10-second
-    /// auto-reconnect state (V2/V3), and delayed audio enumeration. Separated from IOKit/AVFoundation
+    /// auto-reconnect state, and delayed audio enumeration. Separated from IOKit/AVFoundation
     /// discovery so unit tests can exercise unplug/reconnect flows deterministically.
     func applyDiscoveredDevices(
         video mappedVideo: [VideoDeviceOption],
@@ -529,7 +529,7 @@ public final class CaptureEngine {
             } else if mappedVideo.contains(where: { $0.id == pending.deviceID }) {
                 cancelPendingDeviceReconnect()
                 clearNotices(for: .capture)
-                // Restore exact format override flag and audio routing choice (V3).
+                // Restore exact format override flag and audio routing choice.
                 let overrideAudio: Bool
                 let targetAudioID: String?
                 if pending.userSelectedNoAudio {
@@ -697,15 +697,7 @@ public final class CaptureEngine {
             return
         }
 
-        if isSplittingRecordingForHDR {
-            cancelPendingHDRSplitRestart = true
-        }
-        if isRecording {
-            stopRecording()
-        }
-        if isReplayBufferActive || replayBufferManager.isArmed {
-            stopOrDeferReplayBuffer()
-        }
+        stopActiveMediaForTransition()
         isVideoFrozen = false
         didResumeAfterReconnect = isReconnect
         selectedVideoDeviceID = id
@@ -739,7 +731,7 @@ public final class CaptureEngine {
         if overrideAudio {
             if let audioDeviceID, !audioDevices.contains(where: { $0.id == audioDeviceID }) {
                 // Saved preset audio UID often embeds the USB port location; when the card moves
-                // to another port, fall back to the card's matched audio device instead of silence (X2).
+                // to another port, fall back to the card's matched audio device instead of silence.
                 resolvedAudioID = Self.matchAudioDevice(for: deviceInfo, in: audioDevices)?.id
             } else {
                 resolvedAudioID = audioDeviceID
@@ -780,18 +772,10 @@ public final class CaptureEngine {
             return
         }
 
+        // Both recording and replay encoders are sized for the old format; stop (or defer while
+        // saving) and let the post-start sync restart replay for the new format.
         if id != selectedFormatID {
-            if isSplittingRecordingForHDR {
-                cancelPendingHDRSplitRestart = true
-            }
-            if isRecording {
-                stopRecording()
-            }
-        }
-        // The replay encoder is sized for the old format; stop (or defer while saving) and let the
-        // post-start sync restart it for the new format (a buffered clip can't span two resolutions).
-        if id != selectedFormatID, isReplayBufferActive || replayBufferManager.isArmed {
-            stopOrDeferReplayBuffer()
+            stopActiveMediaForTransition()
         }
         isVideoFrozen = false
         isFormatManuallyOverridden = isManualOverride

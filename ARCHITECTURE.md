@@ -95,9 +95,9 @@ flowchart TD
 
     SRC --> ENTRY["PrismApp.swift (App entry, menus, Help & Quit lifecycle)"]
     SRC --> CAPD["Capture/ (21)"]
-    SRC --> REND["Rendering/ (11)"]
+    SRC --> REND["Rendering/ (14)"]
     SRC --> MODD["Models/ (14)"]
-    SRC --> UID["UI/ (23)"]
+    SRC --> UID["UI/ (27)"]
 
     CAPD --> C1["CaptureEngine*.swift (Core, Session, Media & Monitoring)"]
     CAPD --> C2["CaptureDeviceDiscovery.swift / BandwidthMonitor.swift / LauncherPreviewController.swift"]
@@ -109,7 +109,7 @@ flowchart TD
 
     REND --> R1["MetalRenderer*.swift (Core, Preview, FrameEncoding, PassHelpers, Offscreen & Assets) + PipelineArchiveStore.swift"]
     REND --> R2["Shaders.metal (YUV unpack, CRT/LCD/Picture, HDR/EDR, Ghosting)"]
-    REND --> R3["MetalVideoView.swift / VSyncQueueGuard.swift / PresentProbe.swift / DisplayDelayLog.swift (CAMetalLayer colorspace, VSync queue & EDR)"]
+    REND --> R3["MetalVideoView.swift / VSyncQueueGuard.swift / DisplayLeadTime.swift / PresentProbe.swift / DisplayDelayLog.swift (CAMetalLayer colorspace, VSync queue & EDR)"]
     REND --> R4["CubeLUTParser.swift (3D .cube LUT parser & 3D texture upload)"]
 
     MODD --> M1["DisplaySettings.swift / EffectSettings.swift / RecordingConfig.swift"]
@@ -120,17 +120,17 @@ flowchart TD
     MODD --> M6["ConcurrencyPrimitives.swift (MutexBox & QueueIsolated wrappers)"]
     MODD --> M7["SecurityBookmark.swift / Log.swift / QuitRequestPolicy.swift / DiagnosticsReport.swift"]
 
-    UID --> U1["ContentView*.swift / LatencyHUDView.swift / NoticeCard.swift / DiagnosticsSheetView.swift / WindowChromeAccessor.swift"]
+    UID --> U1["ContentView*.swift / LatencyHUDView.swift / StatusBadge.swift / NoticeCard.swift / DiagnosticsSheetView.swift / WindowChromeAccessor.swift"]
     UID --> U2["HomeLauncherView/PreviewPanel/Panels.swift / LauncherPreviewView.swift / PrismAuroraBackgroundView.swift"]
     UID --> U3["ControlBarView.swift (Floating bar & source/format pills)"]
-    UID --> U4["Audio/Display/Effects/RecordingPopoverView.swift + RecordingStepperControls.swift"]
+    UID --> U4["Audio/Display/Effects/RecordingPopoverView.swift + EffectPictures.swift + CustomEffectLoader.swift + RecordingStepperControls.swift"]
     UID --> U5["PrismSettingsView.swift + PrismSettingsTabs.swift (General, Sources, Recording & Advanced) + LatencyMeasurementView.swift"]
     UID --> U6["GlassUIHelpers.swift / GlassControls.swift / AdaptiveScrollContainer.swift / FormatSelectorViews.swift"]
 
     RES --> RES1["prismcapture.icon/ (Liquid Glass icon.json + artwork) + prismcapture-giticon.png"]
     RES --> RES2["Help/ (Apple Help Book HTML, CSS, JXL screenshots, SVGs & sidebar script)"]
 
-    TESTS --> T1["11 Test Files (138+ tests across 5 suites, 4 PRISM_DEMO tests, PRISM_SOAK=1)"]
+    TESTS --> T1["21 Test Files + Support/TestMediaFactories.swift (255 standard + 4 PRISM_DEMO tests, PRISM_SOAK=1)"]
 
     META --> B1["Package.swift (Swift 6 manifest, zero third-party dependencies)"]
     META --> B2["build_app.sh (Release build, actool, metallib, hiutil, codesign)"]
@@ -145,11 +145,12 @@ flowchart TD
 Core types conform to Swift 6 `Sendable` or `@MainActor`, using `OSAllocatedUnfairLock`, `MutexBox`, or `QueueIsolated` (`Sources/Prism/Models/ConcurrencyPrimitives.swift`). `AudioRingBuffer` is `@unchecked Sendable` and uses wait-free C11 acquire/release and sequentially consistent atomics from `Sources/PrismAtomics/` — zero locks, zero spinning, and zero heap allocations on CoreAudio's real-time render thread, with a wait-free Dekker guard protecting wrap-around reads.
 
 - **4 Isolated GPU `RenderPath`s:** `previewPath`, `snapshotPath`, `recordingPath`, and `replayPath` each own independent intermediate textures and temporal state (such as LCD Ghosting history), preventing cross-talk between live preview, stills, recordings, and Instant Replay.
+- **Background Pipeline Compilation:** When effect or display settings require a new Metal pipeline specialization, it compiles asynchronously off the hot path via per-key `KeyedSingleFlight` deduplication (backed by `PipelineArchiveStore`), while each output keeps rendering with its previous pipeline until ready.
 - **HDR10 & MetalFX Accuracy:** `convertGamut` writes linear BT.2020 directly (`dstTarget == 3u`) without a P3 round-trip, `sampleRGBBicubicHalf` preserves extended-range highlights (`max(..., half(0.0))`), and `metalFXActive` is updated post-encoding so the UI/HUD report `MetalFX` only when 2× upscaling actually runs (otherwise `MetalFX (1:1)`).
 
 | Queue / Thread | Owner | Responsibility | Latency Guarantee |
 | :--- | :--- | :--- | :--- |
-| `@MainActor` | `CaptureEngine`, `LauncherPreviewController`, Views | UI state, discovery, Home preview, 10 Hz HUD polling, Latency Compensator; teardown uses `AudioEngine.stopAsync()` | Never blocks on I/O, GPU, disk, or audio stop |
+| `@MainActor` | `CaptureEngine`, `LauncherPreviewController`, Views | UI state, discovery, Home preview, 1 Hz HUD updates, Latency Compensator; teardown uses `AudioEngine.stopAsync()` | Never blocks on I/O, GPU, disk, or audio stop |
 | `com.prism.launcher.preview` (`.userInitiated`) | `LauncherPreviewController` | Muted `AVCaptureSession` for Home preview card | Stopped on occlusion or capture launch |
 | `com.prism.capture.video` (`.userInteractive`) | `VideoSampleDelegate` | Ingests `CMSampleBuffer`, updates 1-slot mailbox, dispatches recording/replay | Never waits on Metal or `nextDrawable()` |
 | `com.prism.metal.render` (`.userInteractive`) | `VideoSampleDelegate` → `MetalRenderer` | Encodes latest mailbox frame (max 2 in flight) | Drops stale frames immediately |

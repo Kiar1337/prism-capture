@@ -276,6 +276,16 @@ public enum DiagnosticsReportBuilder {
             self.soundLatency = soundLatency
             self.displayDelayLines = displayDelayLines
         }
+
+        public func formattedSourceName(includeDeviceNames: Bool) -> String {
+            guard let kind = sourceConnectionKind, let uid = sourceUniqueID else {
+                return "None"
+            }
+            if includeDeviceNames, let name = sourceDisplayName {
+                return "\(name) (\(kind.label))"
+            }
+            return DiagnosticsScrubber.maskDeviceName(connectionKind: kind, uniqueID: uid)
+        }
     }
 
     @MainActor
@@ -359,16 +369,7 @@ public enum DiagnosticsReportBuilder {
         lines.append("- MetalFX Supported: \(snapshot.metalFXSupported ? "Yes" : "No")")
         lines.append("")
         lines.append("## Active Source & Signal")
-        let sourceName: String = {
-            guard let kind = snapshot.sourceConnectionKind, let uid = snapshot.sourceUniqueID else {
-                return "None"
-            }
-            if includeDeviceNames, let name = snapshot.sourceDisplayName {
-                return "\(name) (\(kind.label))"
-            }
-            return DiagnosticsScrubber.maskDeviceName(connectionKind: kind, uniqueID: uid)
-        }()
-        lines.append("- Source: \(sourceName)")
+        lines.append("- Source: \(snapshot.formattedSourceName(includeDeviceNames: includeDeviceNames))")
         lines.append("- Format: \(snapshot.formatSummary) (\(snapshot.fourCC))")
         lines.append(String(format: "- FPS: %.1f / %.1f target", snapshot.actualFPS, snapshot.targetFPS))
         lines.append("- USB Tier: \(snapshot.usbTier)")
@@ -423,7 +424,7 @@ public enum DiagnosticsReportBuilder {
         }
         let startDate = Date().addingTimeInterval(-15 * 60)
         let position = store.position(date: startDate)
-        let predicate = NSPredicate(format: "subsystem == %@", "com.prism.capture")
+        let predicate = NSPredicate(format: "subsystem == %@", PrismLog.subsystem)
         guard let entries = try? store.getEntries(at: position, matching: predicate) else {
             return []
         }
@@ -463,15 +464,15 @@ public enum DiagnosticsReportBuilder {
         let dr = RecordingConfig()
         var diffs: [String] = []
         if display.scalingMode != dd.scalingMode { diffs.append("scalingMode=\(display.scalingMode.rawValue)") }
-        if display.scalingFilter != dd.scalingFilter { diffs.append("scalingFilter=\(display.scalingFilter.rawValue)") }
+        if display.scalingFilter != dd.scalingFilter { diffs.append("scalingFilter=\(display.scalingFilter.label)") }
         if display.aspectRatioOverride != dd.aspectRatioOverride { diffs.append("aspectRatio=\(display.aspectRatioOverride.rawValue)") }
         if abs(display.overscanX - dd.overscanX) > 0.0001 || abs(display.overscanY - dd.overscanY) > 0.0001 {
             diffs.append(String(format: "overscan=%.1f%%,%.1f%%", display.overscanX * 100, display.overscanY * 100))
         }
-        if display.colorRangeOverride != dd.colorRangeOverride { diffs.append("colorRange=\(display.colorRangeOverride.rawValue)") }
-        if display.colorSpaceMode != dd.colorSpaceMode { diffs.append("colorSpace=\(display.colorSpaceMode.rawValue)") }
-        if display.deinterlaceMode != dd.deinterlaceMode { diffs.append("deinterlace=\(display.deinterlaceMode.rawValue)") }
-        if display.compositeFilter != dd.compositeFilter { diffs.append("compositeFilter=\(display.compositeFilter.rawValue)") }
+        if display.colorRangeOverride != dd.colorRangeOverride { diffs.append("colorRange=\(display.colorRangeOverride.label)") }
+        if display.colorSpaceMode != dd.colorSpaceMode { diffs.append("colorSpace=\(display.colorSpaceMode.label)") }
+        if display.deinterlaceMode != dd.deinterlaceMode { diffs.append("deinterlace=\(display.deinterlaceMode.label)") }
+        if display.compositeFilter != dd.compositeFilter { diffs.append("compositeFilter=\(display.compositeFilter.label)") }
         if abs(display.sharpness - dd.sharpness) > 0.001 { diffs.append(String(format: "sharpness=%.0f%%", display.sharpness * 100)) }
         if display.vsyncEnabled != dd.vsyncEnabled { diffs.append("vsync=\(display.vsyncEnabled)") }
         let activeEffects = display.effects.activeKinds.map(\.label)

@@ -26,8 +26,8 @@
     </ul>
 
     <figure class="visual-aid">
-        <img src="images/shot-effects-crt.jxl" width="1400" height="787" alt="Prism Capture Filter Effects popover with CRT Scanlines and CRT Phosphor active on a live demo frame" />
-        <figcaption>CRT Scanlines &amp; Phosphor rendered on the GPU with the Filter Effects popover showing per-effect latency badges.</figcaption>
+        <img src="images/shot-effects-crt.jxl" width="1400" height="787" alt="Prism Capture Effects panel with CRT Scanlines and CRT Phosphor active on a live demo frame" />
+        <figcaption>CRT Scanlines &amp; Phosphor rendered on the GPU with the Effects panel open (earlier layout).</figcaption>
     </figure>
 
     <h2>No Added Frame Latency <span class="badge badge-zero">0 frames</span></h2>
@@ -79,8 +79,11 @@ fragment float4 fragmentCustomEffect(
 }</code></pre>
     <div class="callout">
         <div class="callout-title">HDR-Compatible Custom Shaders</div>
-        <p>Built-in Picture, Vivid, Monochrome, LCD Grid, and <code>.cube</code> LUT effects operate SDR-referred in Rec. 709 primaries during HDR10/HLG playback with unclipped highlights above 203 nits. In HDR modes (both live EDR preview and HDR10 PQ recordings, replays, and snapshots), custom shaders receive <strong>extended-range linear light</strong> in Display P3 primaries (<code>1.0</code> = 203 nits, highlights <code>&gt; 1.0</code>), <strong>not</strong> sRGB-encoded <code>[0, 1]</code> values. HDR10 recordings are converted to BT.2020 PQ after the custom shader (and LCD Ghosting), so the same shader math gives the same colors in the preview and in recordings. Colors outside Display P3 reach the shader as small negative values; return them unclamped to keep them.</p>
-        <p>Existing <code>[[buffer(0)]]</code>-only shaders still compile and run in HDR, but because they receive linear light rather than sRGB, clamping to <code>[0, 1]</code> clips highlights above 203 nits and sRGB-tuned math will look different than in SDR. For HDR-aware shaders, bind the optional <code>[[buffer(1)]]</code> extension struct:</p>
+        <ul>
+            <li><strong>Built-in effects:</strong> Picture, Vivid, Monochrome, LCD Grid, and <code>.cube</code> LUTs run SDR-referred in Rec. 709 primaries during HDR10/HLG playback with unclipped highlights above 203 nits.</li>
+            <li><strong>Custom shader input in HDR:</strong> Both live EDR preview and HDR10 PQ recordings, replays, and snapshots pass <strong>extended-range linear light</strong> in Display P3 primaries (<code>1.0</code> = 203 nits, highlights <code>&gt; 1.0</code>, wide-gamut colors slightly negative), <strong>not</strong> sRGB-encoded <code>[0, 1]</code> values. HDR10 conversion to BT.2020 PQ runs after your shader (and LCD Ghosting), so preview and recordings match.</li>
+            <li><strong>Compatibility &amp; optional metadata:</strong> Existing <code>[[buffer(0)]]</code>-only shaders still compile and run in HDR, though clamping to <code>[0, 1]</code> clips highlights and sRGB math looks different. Bind the optional <code>[[buffer(1)]]</code> struct below to handle HDR explicitly:</li>
+        </ul>
         <pre><code>struct CustomEffectHDRExtension {
     uint isLinearHDR;  // 1 = extended linear HDR (1.0 = 203 nits), 0 = SDR [0, 1]
     uint outputMode;   // 0=sRGB, 1=P3, 2=EDR linear P3, 3=HDR10 linear P3 (BT.2020 PQ-encoded after shader)

@@ -26,7 +26,7 @@ jobs:
     timeout-minutes: 60
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v5
+        uses: actions/checkout@v7
 
       - name: Record toolchain key
         id: toolchain
@@ -37,7 +37,7 @@ jobs:
           echo "key=$key" >> "$GITHUB_OUTPUT"
 
       - name: Cache SwiftPM debug build
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: .build
           key: ${{ runner.os }}-debug-${{ steps.toolchain.outputs.key }}-${{ hashFiles('Package.swift', 'Sources/**', 'Tests/**') }}
@@ -95,7 +95,7 @@ jobs:
 
       - name: Cache SwiftPM Thread Sanitizer build
         if: always()
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: .build-tsan
           key: ${{ runner.os }}-tsan-${{ steps.toolchain.outputs.key }}-${{ hashFiles('Package.swift', 'Sources/**', 'Tests/**') }}
@@ -111,7 +111,7 @@ jobs:
 
       - name: Upload soak and TSan logs
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: soak-logs
           retention-days: 14

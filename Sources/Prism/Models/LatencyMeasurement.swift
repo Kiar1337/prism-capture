@@ -240,16 +240,7 @@ public struct LatencyMeasurementResult: Sendable, Equatable {
         lines.append("- macOS: \(snapshot.osVersion)")
         lines.append("- Model: \(snapshot.macModel)")
         lines.append("- GPU: \(snapshot.gpuName)")
-        let sourceName: String = {
-            guard let kind = snapshot.sourceConnectionKind, let uid = snapshot.sourceUniqueID else {
-                return "None"
-            }
-            if includeDeviceNames, let name = snapshot.sourceDisplayName {
-                return "\(name) (\(kind.label))"
-            }
-            return DiagnosticsScrubber.maskDeviceName(connectionKind: kind, uniqueID: uid)
-        }()
-        lines.append("- Source: \(sourceName)")
+        lines.append("- Source: \(snapshot.formattedSourceName(includeDeviceNames: includeDeviceNames))")
         lines.append("- Format: \(snapshot.formatSummary) (\(snapshot.fourCC))")
         lines.append("- USB Tier: \(snapshot.usbTier)")
         lines.append("- VSync: \(vsyncEnabled ? "On" : "Off")")

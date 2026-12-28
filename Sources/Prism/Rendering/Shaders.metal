@@ -60,24 +60,30 @@ vertex VertexOut vertexPassThrough(uint vertexID [[vertex_id]],
 
 // MARK: - Color Space & YCbCr Conversion
 
+constant float PRISM_PQ_M1 = 0.1593017578125;
+constant float PRISM_PQ_M2 = 78.84375;
+constant float PRISM_PQ_C1 = 0.8359375;
+constant float PRISM_PQ_C2 = 18.8515625;
+constant float PRISM_PQ_C3 = 18.6875;
+
 inline half3 ycbcrToRGBHalf(half y, half cb, half cr, uint32_t rangeMode, uint32_t matrixMode) {
     float yf = float(y);
     float cbf = float(cb);
     float crf = float(cr);
     float yAdj, cbAdj, crAdj;
 
-    if (rangeMode == 2u) {
+    if (rangeMode == PRISM_RANGE_VIDEO_10BIT) {
         // 10-bit MSB-aligned video range (CoreVideo x420 / x422 in r16Unorm/rg16Unorm):
         // Y: [64<<6 .. 940<<6] = [4096 .. 60160] (span 56064); CbCr: [64<<6 .. 960<<6], zero = 512<<6 = 32768 (span 57344)
         yAdj = (yf - (4096.0 / 65535.0)) * (65535.0 / 56064.0);
         cbAdj = (cbf - (32768.0 / 65535.0)) * (65535.0 / 57344.0);
         crAdj = (crf - (32768.0 / 65535.0)) * (65535.0 / 57344.0);
-    } else if (rangeMode == 3u) {
+    } else if (rangeMode == PRISM_RANGE_FULL_10BIT) {
         // 10-bit MSB-aligned full range (CoreVideo xf20 / xf22): [0 .. 1023<<6] = [0 .. 65472], zero = 32768
         yAdj = yf * (65535.0 / 65472.0);
         cbAdj = (cbf - (32768.0 / 65535.0)) * (65535.0 / 65472.0);
         crAdj = (crf - (32768.0 / 65535.0)) * (65535.0 / 65472.0);
-    } else if (rangeMode == 1u) {
+    } else if (rangeMode == PRISM_RANGE_FULL_8BIT) {
         // 8-bit full range (420f): CoreVideo neutral chroma is 128/255 (~0.50196), not 0.5
         yAdj = yf;
         cbAdj = cbf - (128.0 / 255.0);
@@ -90,12 +96,12 @@ inline half3 ycbcrToRGBHalf(half y, half cb, half cr, uint32_t rangeMode, uint32
     }
 
     float r, g, b;
-    if (matrixMode == 1u) {
+    if (matrixMode == PRISM_MATRIX_BT601) {
         // BT.601 (SD / NTSC / PAL)
         r = yAdj + 1.402 * crAdj;
         g = yAdj - 0.344136 * cbAdj - 0.714136 * crAdj;
         b = yAdj + 1.772 * cbAdj;
-    } else if (matrixMode == 2u) {
+    } else if (matrixMode == PRISM_MATRIX_BT2020) {
         // BT.2020 (UHD / HDR10 / HLG)
         r = yAdj + 1.4746 * crAdj;
         g = yAdj - 0.164553 * cbAdj - 0.571353 * crAdj;
@@ -136,16 +142,10 @@ inline float3 linearToSRGB(float3 c) {
 }
 
 inline float3 pqToLinearEDR(float3 pq) {
-    const float m1 = 0.1593017578125;
-    const float m2 = 78.84375;
-    const float c1 = 0.8359375;
-    const float c2 = 18.8515625;
-    const float c3 = 18.6875;
-
-    float3 v = pow(clamp(pq, 0.0, 1.0), 1.0 / m2);
-    float3 num = max(v - c1, 0.0);
-    float3 den = max(c2 - c3 * v, 1e-6);
-    float3 linearNits01 = pow(num / den, 1.0 / m1);
+    float3 v = pow(clamp(pq, 0.0, 1.0), 1.0 / PRISM_PQ_M2);
+    float3 num = max(v - PRISM_PQ_C1, 0.0);
+    float3 den = max(PRISM_PQ_C2 - PRISM_PQ_C3 * v, 1e-6);
+    float3 linearNits01 = pow(num / den, 1.0 / PRISM_PQ_M1);
     return linearNits01 * (10000.0 / 203.0);
 }
 
@@ -166,14 +166,14 @@ inline float3 hlgToLinearEDR(float3 hlg) {
 }
 
 inline float3 convertGamut(float3 linearRGB, uint32_t srcPrimaries, uint32_t dstTarget) {
-    if (dstTarget == 0u) {
-        if (srcPrimaries == 2u) {
+    if (dstTarget == PRISM_OUTPUT_SDR_SRGB) {
+        if (srcPrimaries == PRISM_PRIMARIES_REC2020) {
             return float3(
                 1.660491 * linearRGB.r - 0.587641 * linearRGB.g - 0.072850 * linearRGB.b,
                 -0.124550 * linearRGB.r + 1.132900 * linearRGB.g - 0.008349 * linearRGB.b,
                 -0.018151 * linearRGB.r - 0.100579 * linearRGB.g + 1.118730 * linearRGB.b
             );
-        } else if (srcPrimaries == 1u) {
+        } else if (srcPrimaries == PRISM_PRIMARIES_P3) {
             return float3(
                 1.224940 * linearRGB.r - 0.224940 * linearRGB.g,
                 -0.042057 * linearRGB.r + 1.042057 * linearRGB.g,
@@ -181,16 +181,16 @@ inline float3 convertGamut(float3 linearRGB, uint32_t srcPrimaries, uint32_t dst
             );
         }
         return linearRGB;
-    } else if (dstTarget == 3u) {
+    } else if (dstTarget == PRISM_OUTPUT_BT2020_PQ) {
         // Linear BT.2020 target for HDR10 PQ recordings/snapshots. Deferred-PQ mode 4 takes the
         // Display P3 branch below and reaches BT.2020 in fragmentEncodePQ.
-        if (srcPrimaries == 0u) {
+        if (srcPrimaries == PRISM_PRIMARIES_REC709) {
             return float3(
                 0.627404 * linearRGB.r + 0.329283 * linearRGB.g + 0.043313 * linearRGB.b,
                 0.069097 * linearRGB.r + 0.919540 * linearRGB.g + 0.011362 * linearRGB.b,
                 0.016391 * linearRGB.r + 0.088013 * linearRGB.g + 0.895595 * linearRGB.b
             );
-        } else if (srcPrimaries == 1u) {
+        } else if (srcPrimaries == PRISM_PRIMARIES_P3) {
             return float3(
                 0.753833 * linearRGB.r + 0.198597 * linearRGB.g + 0.047570 * linearRGB.b,
                 0.045744 * linearRGB.r + 0.941777 * linearRGB.g + 0.012479 * linearRGB.b,
@@ -199,13 +199,13 @@ inline float3 convertGamut(float3 linearRGB, uint32_t srcPrimaries, uint32_t dst
         }
         return linearRGB;
     } else {
-        if (srcPrimaries == 0u) {
+        if (srcPrimaries == PRISM_PRIMARIES_REC709) {
             return float3(
                 0.822462 * linearRGB.r + 0.177538 * linearRGB.g,
                 0.033194 * linearRGB.r + 0.966806 * linearRGB.g,
                 0.017083 * linearRGB.r + 0.072397 * linearRGB.g + 0.910520 * linearRGB.b
             );
-        } else if (srcPrimaries == 2u) {
+        } else if (srcPrimaries == PRISM_PRIMARIES_REC2020) {
             return float3(
                 1.343578 * linearRGB.r - 0.282180 * linearRGB.g - 0.061399 * linearRGB.b,
                 -0.065297 * linearRGB.r + 1.075788 * linearRGB.g - 0.010491 * linearRGB.b,
@@ -246,20 +246,20 @@ inline float3 sdrReferredToLinear(float3 c) {
 inline half3 finalizeLinearColorSpaceHalf(float3 linearRGB, uint32_t srcPrimaries, constant RenderUniforms &u) {
     float headroom = max(u.edrHeadroom, 1.0);
     linearRGB = convertGamut(linearRGB, srcPrimaries, u.outputMode);
-    if (u.outputMode == 4u) {
+    if (u.outputMode == PRISM_OUTPUT_LINEAR_P3_DEFERRED_PQ) {
         // Deferred PQ: linear Display P3, matching what custom shaders see in the preview. Signed
         // values keep BT.2020 colors outside P3 intact until fragmentEncodePQ.
         return half3(linearRGB);
     }
     // Mode 5 (EDR preview feeding a custom shader) keeps signed values too, so the shader sees the
     // same colors as in a recording. The preview layer is extended-linear, so negatives are valid.
-    if (u.outputMode != 5u) {
+    if (u.outputMode != PRISM_OUTPUT_EDR_P3_SIGNED) {
         linearRGB = max(linearRGB, 0.0);
     }
 
     // Smooth C1-continuous Reinhard shoulder for display/snapshot targets (modes 0-2 and 5).
     // PQ recordings (mode 3) preserve full 10,000-nit headroom.
-    if (u.transferMode != 0u && u.outputMode != 3u) {
+    if (u.transferMode != PRISM_TRANSFER_SDR && u.outputMode != PRISM_OUTPUT_BT2020_PQ) {
         float peak = max3(linearRGB.r, linearRGB.g, linearRGB.b);
         float knee = headroom * 0.8;
         if (peak > knee) {
@@ -270,7 +270,7 @@ inline half3 finalizeLinearColorSpaceHalf(float3 linearRGB, uint32_t srcPrimarie
         }
     }
 
-    if (u.outputMode >= 2u) {
+    if (u.outputMode >= PRISM_OUTPUT_EDR_P3) {
         return half3(linearRGB);
     }
     return half3(linearToSRGB(linearRGB));
@@ -287,9 +287,9 @@ inline half3 finalizeColorSpaceHalf(half3 signalRGB, constant RenderUniforms &u)
 
     float3 sig = float3(signalRGB);
     float3 linearRGB;
-    if (u.transferMode == 1u) {
+    if (u.transferMode == PRISM_TRANSFER_PQ) {
         linearRGB = pqToLinearEDR(sig);
-    } else if (u.transferMode == 2u) {
+    } else if (u.transferMode == PRISM_TRANSFER_HLG) {
         linearRGB = hlgToLinearEDR(sig);
     } else {
         linearRGB = srgbToLinear(clamp(sig, 0.0, 1.0));
@@ -300,23 +300,105 @@ inline half3 finalizeColorSpaceHalf(half3 signalRGB, constant RenderUniforms &u)
 // Callers must pass finite values (see sanitizeFiniteHalf3).
 inline half3 linearBT2020ToPQHalf(float3 linear2020) {
     float3 bt2020 = max(linear2020, 0.0);
-    const float m1 = 0.1593017578125;
-    const float m2 = 78.84375;
-    const float c1 = 0.8359375;
-    const float c2 = 18.8515625;
-    const float c3 = 18.6875;
-    float3 y = pow(clamp(bt2020 * (203.0 / 10000.0), 0.0, 1.0), m1);
-    float3 pq = pow((c1 + c2 * y) / (1.0 + c3 * y), m2);
+    float3 y = pow(clamp(bt2020 * (203.0 / 10000.0), 0.0, 1.0), PRISM_PQ_M1);
+    float3 pq = pow((PRISM_PQ_C1 + PRISM_PQ_C2 * y) / (1.0 + PRISM_PQ_C3 * y), PRISM_PQ_M2);
     return half3(clamp(pq, 0.0, 1.0));
 }
 
 // Final output encoding, applied after effects and CRT optics. Modes 0-2, 5 and deferred-PQ mode 4
 // pass through unchanged; mode 3 encodes extended-linear BT.2020 (1.0 = 203-nit white) to ST.2084 PQ.
 inline half3 encodeOutputHalf(half3 color, constant RenderUniforms &u) {
-    if (u.outputMode != 3u) {
+    if (u.outputMode != PRISM_OUTPUT_BT2020_PQ) {
         return color;
     }
     return linearBT2020ToPQHalf(float3(sanitizeFiniteHalf3(color)));
+}
+
+// MARK: - Shared Interpolation & Composite Helpers
+
+inline half4 catmullRomWeightsHalf(float f) {
+    float f2 = f * f;
+    float f3 = f2 * f;
+    return half4(
+        half(-0.5 * f + f2 - 0.5 * f3),
+        half(1.0 - 2.5 * f2 + 1.5 * f3),
+        half(0.5 * f + 2.0 * f2 - 1.5 * f3),
+        half(-0.5 * f2 + 0.5 * f3)
+    );
+}
+
+struct BicubicTaps {
+    float u0, u12, u3;
+    float v0, v12, v3;
+    half4 wx;
+    half4 wy;
+    half wx12;
+    half wy12;
+};
+
+inline BicubicTaps makeBicubicTaps(float2 coord,
+                                   float texWidth,
+                                   float texHeight,
+                                   float2 uvOrigin,
+                                   float2 uvSize) {
+    float w = max(texWidth, 1.0);
+    float h = max(texHeight, 1.0);
+    float invW = 1.0 / w;
+    float invH = 1.0 / h;
+    float2 halfTexel = float2(0.5 * invW, 0.5 * invH);
+    float2 uvMin = uvOrigin + halfTexel;
+    float2 uvMax = max(uvMin, uvOrigin + uvSize - halfTexel);
+
+    float px = coord.x * w - 0.5;
+    float py = coord.y * h - 0.5;
+    float ix = floor(px);
+    float iy = floor(py);
+    half4 wx = catmullRomWeightsHalf(px - ix);
+    half4 wy = catmullRomWeightsHalf(py - iy);
+    half wx12 = wx.y + wx.z;
+    half wy12 = wy.y + wy.z;
+
+    BicubicTaps t;
+    t.u0 = clamp((ix - 0.5) * invW, uvMin.x, uvMax.x);
+    t.u12 = clamp((ix + 0.5 + float(wx.z / wx12)) * invW, uvMin.x, uvMax.x);
+    t.u3 = clamp((ix + 2.5) * invW, uvMin.x, uvMax.x);
+    t.v0 = clamp((iy - 0.5) * invH, uvMin.y, uvMax.y);
+    t.v12 = clamp((iy + 0.5 + float(wy.z / wy12)) * invH, uvMin.y, uvMax.y);
+    t.v3 = clamp((iy + 2.5) * invH, uvMin.y, uvMax.y);
+    t.wx = wx;
+    t.wy = wy;
+    t.wx12 = wx12;
+    t.wy12 = wy12;
+    return t;
+}
+
+inline half2 sampleChromaBicubicHalf(texture2d<half, access::sample> tex,
+                                     float2 coord,
+                                     float2 uvOrigin,
+                                     float2 uvSize) {
+    // 9-tap hardware-bilinear Catmull-Rom (44% fewer fetches than 4x4 discrete reads).
+    constexpr sampler linearS(mag_filter::linear, min_filter::linear, address::clamp_to_edge);
+    BicubicTaps t = makeBicubicTaps(coord, float(tex.get_width()), float(tex.get_height()), uvOrigin, uvSize);
+    half2 r0 = tex.sample(linearS, float2(t.u0,  t.v0 )).rg * t.wx.x
+             + tex.sample(linearS, float2(t.u12, t.v0 )).rg * t.wx12
+             + tex.sample(linearS, float2(t.u3,  t.v0 )).rg * t.wx.w;
+    half2 r1 = tex.sample(linearS, float2(t.u0,  t.v12)).rg * t.wx.x
+             + tex.sample(linearS, float2(t.u12, t.v12)).rg * t.wx12
+             + tex.sample(linearS, float2(t.u3,  t.v12)).rg * t.wx.w;
+    half2 r2 = tex.sample(linearS, float2(t.u0,  t.v3 )).rg * t.wx.x
+             + tex.sample(linearS, float2(t.u12, t.v3 )).rg * t.wx12
+             + tex.sample(linearS, float2(t.u3,  t.v3 )).rg * t.wx.w;
+    return clamp(r0 * t.wy.x + r1 * t.wy12 + r2 * t.wy.w, half(0.0), half(1.0));
+}
+
+template <typename T>
+inline T compositeFilterChromaMild(T l, T c, T r) {
+    return half(0.25) * l + half(0.50) * c + half(0.25) * r;
+}
+
+template <typename T>
+inline T compositeFilterChromaStrong(T l2, T l, T c, T r, T r2) {
+    return half(0.15) * l2 + half(0.20) * l + half(0.30) * c + half(0.20) * r + half(0.15) * r2;
 }
 
 // MARK: - Stage A: Source-Resolution Decode, Deinterlace & Composite Sharpness
@@ -377,9 +459,9 @@ inline half3 decodePacked422Pixel(texture2d<half, access::sample> packedTex,
         if (FC_COMPOSITE_MODE == 2u) {
             half4 cL2 = packedTex.sample(linearS, chromaCoord - float2(2.0 * cdx, 0.0));
             half4 cR2 = packedTex.sample(linearS, chromaCoord + float2(2.0 * cdx, 0.0));
-            chroma = half(0.15) * cL2 + half(0.20) * cL + half(0.30) * chroma + half(0.20) * cR + half(0.15) * cR2;
+            chroma = compositeFilterChromaStrong(cL2, cL, chroma, cR, cR2);
         } else {
-            chroma = half(0.25) * cL + half(0.50) * chroma + half(0.25) * cR;
+            chroma = compositeFilterChromaMild(cL, chroma, cR);
         }
     }
 
@@ -418,61 +500,13 @@ inline half3 decodeNV12Pixel(texture2d<half, access::sample> yTex,
         if (FC_COMPOSITE_MODE == 2u) {
             half2 uvL2 = uvTex.sample(linearS, coord - float2(2.0 * cdx, 0.0)).rg;
             half2 uvR2 = uvTex.sample(linearS, coord + float2(2.0 * cdx, 0.0)).rg;
-            uv = half(0.15) * uvL2 + half(0.20) * uvL + half(0.30) * uv + half(0.20) * uvR + half(0.15) * uvR2;
+            uv = compositeFilterChromaStrong(uvL2, uvL, uv, uvR, uvR2);
         } else {
-            uv = half(0.25) * uvL + half(0.50) * uv + half(0.25) * uvR;
+            uv = compositeFilterChromaMild(uvL, uv, uvR);
         }
     } else if (FC_FILTER_MODE == 0u) {
         // 9-tap Catmull-Rom chroma reconstruction prevents blocky/blurred 4:2:0 color edges.
-        float cw = max(float(uvTex.get_width()), 1.0);
-        float ch = max(float(uvTex.get_height()), 1.0);
-        float cinvW = 1.0 / cw;
-        float cinvH = 1.0 / ch;
-        float2 halfTexel = float2(0.5 * cinvW, 0.5 * cinvH);
-        float2 uvMax = max(halfTexel, float2(1.0) - halfTexel);
-
-        float px = coord.x * cw - 0.5;
-        float py = coord.y * ch - 0.5;
-        float ix = floor(px);
-        float iy = floor(py);
-        float f = px - ix;
-        float f2 = f * f;
-        float f3 = f2 * f;
-        half4 wx = half4(
-            half(-0.5 * f + f2 - 0.5 * f3),
-            half(1.0 - 2.5 * f2 + 1.5 * f3),
-            half(0.5 * f + 2.0 * f2 - 1.5 * f3),
-            half(-0.5 * f2 + 0.5 * f3)
-        );
-        float g = py - iy;
-        float g2 = g * g;
-        float g3 = g2 * g;
-        half4 wy = half4(
-            half(-0.5 * g + g2 - 0.5 * g3),
-            half(1.0 - 2.5 * g2 + 1.5 * g3),
-            half(0.5 * g + 2.0 * g2 - 1.5 * g3),
-            half(-0.5 * g2 + 0.5 * g3)
-        );
-
-        half wx12 = wx.y + wx.z;
-        half wy12 = wy.y + wy.z;
-        float u0 = clamp((ix - 0.5) * cinvW, halfTexel.x, uvMax.x);
-        float u12 = clamp((ix + 0.5 + float(wx.z / wx12)) * cinvW, halfTexel.x, uvMax.x);
-        float u3 = clamp((ix + 2.5) * cinvW, halfTexel.x, uvMax.x);
-        float v0 = clamp((iy - 0.5) * cinvH, halfTexel.y, uvMax.y);
-        float v12 = clamp((iy + 0.5 + float(wy.z / wy12)) * cinvH, halfTexel.y, uvMax.y);
-        float v3 = clamp((iy + 2.5) * cinvH, halfTexel.y, uvMax.y);
-
-        half2 r0 = uvTex.sample(linearS, float2(u0,  v0 )).rg * wx.x
-                 + uvTex.sample(linearS, float2(u12, v0 )).rg * wx12
-                 + uvTex.sample(linearS, float2(u3,  v0 )).rg * wx.w;
-        half2 r1 = uvTex.sample(linearS, float2(u0,  v12)).rg * wx.x
-                 + uvTex.sample(linearS, float2(u12, v12)).rg * wx12
-                 + uvTex.sample(linearS, float2(u3,  v12)).rg * wx.w;
-        half2 r2 = uvTex.sample(linearS, float2(u0,  v3 )).rg * wx.x
-                 + uvTex.sample(linearS, float2(u12, v3 )).rg * wx12
-                 + uvTex.sample(linearS, float2(u3,  v3 )).rg * wx.w;
-        uv = clamp(r0 * wy.x + r1 * wy12 + r2 * wy.w, half(0.0), half(1.0));
+        uv = sampleChromaBicubicHalf(uvTex, coord, float2(0.0), float2(1.0));
     } else {
         uv = uvTex.sample(linearS, coord).rg;
     }
@@ -509,59 +543,48 @@ inline half3 decodeBGRAPixel(texture2d<half, access::sample> tex,
         half3 cR2 = tex.read(uint2(uint(min(sx + 2, maxX)), uint(sy))).rgb;
         half3 chromaL2 = cL2 - dot(cL2, lumaW);
         half3 chromaR2 = cR2 - dot(cR2, lumaW);
-        chromaSmooth = half(0.15) * chromaL2 + half(0.20) * chromaL + half(0.30) * chromaC + half(0.20) * chromaR + half(0.15) * chromaR2;
+        chromaSmooth = compositeFilterChromaStrong(chromaL2, chromaL, chromaC, chromaR, chromaR2);
     } else {
-        chromaSmooth = half(0.25) * chromaL + half(0.50) * chromaC + half(0.25) * chromaR;
+        chromaSmooth = compositeFilterChromaMild(chromaL, chromaC, chromaR);
     }
     return clamp(chromaSmooth + ySharp, half(0.0), half(1.0));
+}
+
+inline half4 unpackPacked422(float2 texCoord,
+                             texture2d<half, access::sample> packedTex,
+                             constant RenderUniforms &u,
+                             bool isUYVY) {
+    int maxX = max(int(u.videoWidth) - 1, 0);
+    int maxY = max(int(u.videoHeight) - 1, 0);
+    float invW = 1.0 / max(float(u.videoWidth), 1.0);
+    float invH = 1.0 / max(float(u.videoHeight), 1.0);
+    int sx = clamp(int(floor(texCoord.x * float(u.videoWidth))), 0, maxX);
+    int sy = clamp(int(floor(texCoord.y * float(u.videoHeight))), 0, maxY);
+    uint32_t rangeMode = u.ycbcrRangeMode;
+    uint32_t matrix = u.ycbcrMatrixMode;
+
+    if (FC_DEINTERLACE_MODE == 2u) {
+        int evenY = min((sy & ~1), maxY);
+        return half4(decodePacked422Pixel(packedTex, sx, evenY, maxX, maxY, invW, invH, u.chromaOffset, rangeMode, matrix, isUYVY), half(1.0));
+    } else if (FC_DEINTERLACE_MODE == 1u) {
+        half3 c0 = decodePacked422Pixel(packedTex, sx, max(sy - 1, 0), maxX, maxY, invW, invH, u.chromaOffset, rangeMode, matrix, isUYVY);
+        half3 c1 = decodePacked422Pixel(packedTex, sx, sy, maxX, maxY, invW, invH, u.chromaOffset, rangeMode, matrix, isUYVY);
+        half3 c2 = decodePacked422Pixel(packedTex, sx, min(sy + 1, maxY), maxX, maxY, invW, invH, u.chromaOffset, rangeMode, matrix, isUYVY);
+        return half4(half(0.25) * c0 + half(0.5) * c1 + half(0.25) * c2, half(1.0));
+    }
+    return half4(decodePacked422Pixel(packedTex, sx, sy, maxX, maxY, invW, invH, u.chromaOffset, rangeMode, matrix, isUYVY), half(1.0));
 }
 
 fragment half4 fragmentUnpackYUY2(VertexOut in [[stage_in]],
                                   texture2d<half, access::sample> packedTex [[texture(0)]],
                                   constant RenderUniforms &u [[buffer(0)]]) {
-    int maxX = max(int(u.videoWidth) - 1, 0);
-    int maxY = max(int(u.videoHeight) - 1, 0);
-    float invW = 1.0 / max(float(u.videoWidth), 1.0);
-    float invH = 1.0 / max(float(u.videoHeight), 1.0);
-    int sx = clamp(int(floor(in.texCoord.x * float(u.videoWidth))), 0, maxX);
-    int sy = clamp(int(floor(in.texCoord.y * float(u.videoHeight))), 0, maxY);
-    uint32_t rangeMode = u.ycbcrRangeMode;
-    uint32_t matrix = u.ycbcrMatrixMode;
-
-    if (FC_DEINTERLACE_MODE == 2u) {
-        int evenY = min((sy & ~1), maxY);
-        return half4(decodePacked422Pixel(packedTex, sx, evenY, maxX, maxY, invW, invH, u.chromaOffset, rangeMode, matrix, false), half(1.0));
-    } else if (FC_DEINTERLACE_MODE == 1u) {
-        half3 c0 = decodePacked422Pixel(packedTex, sx, max(sy - 1, 0), maxX, maxY, invW, invH, u.chromaOffset, rangeMode, matrix, false);
-        half3 c1 = decodePacked422Pixel(packedTex, sx, sy, maxX, maxY, invW, invH, u.chromaOffset, rangeMode, matrix, false);
-        half3 c2 = decodePacked422Pixel(packedTex, sx, min(sy + 1, maxY), maxX, maxY, invW, invH, u.chromaOffset, rangeMode, matrix, false);
-        return half4(half(0.25) * c0 + half(0.5) * c1 + half(0.25) * c2, half(1.0));
-    }
-    return half4(decodePacked422Pixel(packedTex, sx, sy, maxX, maxY, invW, invH, u.chromaOffset, rangeMode, matrix, false), half(1.0));
+    return unpackPacked422(in.texCoord, packedTex, u, false);
 }
 
 fragment half4 fragmentUnpackUYVY(VertexOut in [[stage_in]],
                                   texture2d<half, access::sample> packedTex [[texture(0)]],
                                   constant RenderUniforms &u [[buffer(0)]]) {
-    int maxX = max(int(u.videoWidth) - 1, 0);
-    int maxY = max(int(u.videoHeight) - 1, 0);
-    float invW = 1.0 / max(float(u.videoWidth), 1.0);
-    float invH = 1.0 / max(float(u.videoHeight), 1.0);
-    int sx = clamp(int(floor(in.texCoord.x * float(u.videoWidth))), 0, maxX);
-    int sy = clamp(int(floor(in.texCoord.y * float(u.videoHeight))), 0, maxY);
-    uint32_t rangeMode = u.ycbcrRangeMode;
-    uint32_t matrix = u.ycbcrMatrixMode;
-
-    if (FC_DEINTERLACE_MODE == 2u) {
-        int evenY = min((sy & ~1), maxY);
-        return half4(decodePacked422Pixel(packedTex, sx, evenY, maxX, maxY, invW, invH, u.chromaOffset, rangeMode, matrix, true), half(1.0));
-    } else if (FC_DEINTERLACE_MODE == 1u) {
-        half3 c0 = decodePacked422Pixel(packedTex, sx, max(sy - 1, 0), maxX, maxY, invW, invH, u.chromaOffset, rangeMode, matrix, true);
-        half3 c1 = decodePacked422Pixel(packedTex, sx, sy, maxX, maxY, invW, invH, u.chromaOffset, rangeMode, matrix, true);
-        half3 c2 = decodePacked422Pixel(packedTex, sx, min(sy + 1, maxY), maxX, maxY, invW, invH, u.chromaOffset, rangeMode, matrix, true);
-        return half4(half(0.25) * c0 + half(0.5) * c1 + half(0.25) * c2, half(1.0));
-    }
-    return half4(decodePacked422Pixel(packedTex, sx, sy, maxX, maxY, invW, invH, u.chromaOffset, rangeMode, matrix, true), half(1.0));
+    return unpackPacked422(in.texCoord, packedTex, u, true);
 }
 
 fragment half4 fragmentUnpackNV12(VertexOut in [[stage_in]],
@@ -611,17 +634,6 @@ fragment half4 fragmentUnpackBGRA(VertexOut in [[stage_in]],
 
 // MARK: - Stage B: Display-Resolution Upscale, Effects, Color Space & CRT Optics
 
-inline half4 catmullRomWeightsHalf(half f) {
-    half f2 = f * f;
-    half f3 = f2 * f;
-    return half4(
-        half(-0.5) * f + f2 - half(0.5) * f3,
-        half(1.0) - half(2.5) * f2 + half(1.5) * f3,
-        half(0.5) * f + half(2.0) * f2 - half(1.5) * f3,
-        half(-0.5) * f2 + half(0.5) * f3
-    );
-}
-
 inline half3 sampleRGBBicubicHalf(texture2d<half, access::sample> tex,
                                   float2 coord,
                                   uint32_t videoWidth,
@@ -630,83 +642,17 @@ inline half3 sampleRGBBicubicHalf(texture2d<half, access::sample> tex,
                                   float2 uvSize) {
     // 9-tap hardware-bilinear Catmull-Rom (44% fewer fetches than 4x4 discrete reads).
     constexpr sampler linearS(mag_filter::linear, min_filter::linear, address::clamp_to_edge);
-    float w = max(float(videoWidth), 1.0);
-    float h = max(float(videoHeight), 1.0);
-    float invW = 1.0 / w;
-    float invH = 1.0 / h;
-    float2 halfTexel = float2(0.5 * invW, 0.5 * invH);
-    float2 uvMin = uvOrigin + halfTexel;
-    float2 uvMax = max(uvMin, uvOrigin + uvSize - halfTexel);
-
-    float px = coord.x * w - 0.5;
-    float py = coord.y * h - 0.5;
-    float ix = floor(px);
-    float iy = floor(py);
-    half4 wx = catmullRomWeightsHalf(half(px - ix));
-    half4 wy = catmullRomWeightsHalf(half(py - iy));
-
-    half wx12 = wx.y + wx.z;
-    half wy12 = wy.y + wy.z;
-    float u0 = clamp((ix - 0.5) * invW, uvMin.x, uvMax.x);
-    float u12 = clamp((ix + 0.5 + float(wx.z / wx12)) * invW, uvMin.x, uvMax.x);
-    float u3 = clamp((ix + 2.5) * invW, uvMin.x, uvMax.x);
-    float v0 = clamp((iy - 0.5) * invH, uvMin.y, uvMax.y);
-    float v12 = clamp((iy + 0.5 + float(wy.z / wy12)) * invH, uvMin.y, uvMax.y);
-    float v3 = clamp((iy + 2.5) * invH, uvMin.y, uvMax.y);
-
-    half3 r0 = tex.sample(linearS, float2(u0,  v0 )).rgb * wx.x
-             + tex.sample(linearS, float2(u12, v0 )).rgb * wx12
-             + tex.sample(linearS, float2(u3,  v0 )).rgb * wx.w;
-    half3 r1 = tex.sample(linearS, float2(u0,  v12)).rgb * wx.x
-             + tex.sample(linearS, float2(u12, v12)).rgb * wx12
-             + tex.sample(linearS, float2(u3,  v12)).rgb * wx.w;
-    half3 r2 = tex.sample(linearS, float2(u0,  v3 )).rgb * wx.x
-             + tex.sample(linearS, float2(u12, v3 )).rgb * wx12
-             + tex.sample(linearS, float2(u3,  v3 )).rgb * wx.w;
-
-    return max(r0 * wy.x + r1 * wy12 + r2 * wy.w, half(0.0));
-}
-
-inline half2 sampleChromaBicubicHalf(texture2d<half, access::sample> tex,
-                                     float2 coord,
-                                     float2 uvOrigin,
-                                     float2 uvSize) {
-    constexpr sampler linearS(mag_filter::linear, min_filter::linear, address::clamp_to_edge);
-    float w = max(float(tex.get_width()), 1.0);
-    float h = max(float(tex.get_height()), 1.0);
-    float invW = 1.0 / w;
-    float invH = 1.0 / h;
-    float2 halfTexel = float2(0.5 * invW, 0.5 * invH);
-    float2 uvMin = uvOrigin + halfTexel;
-    float2 uvMax = max(uvMin, uvOrigin + uvSize - halfTexel);
-
-    float px = coord.x * w - 0.5;
-    float py = coord.y * h - 0.5;
-    float ix = floor(px);
-    float iy = floor(py);
-    half4 wx = catmullRomWeightsHalf(half(px - ix));
-    half4 wy = catmullRomWeightsHalf(half(py - iy));
-
-    half wx12 = wx.y + wx.z;
-    half wy12 = wy.y + wy.z;
-    float u0 = clamp((ix - 0.5) * invW, uvMin.x, uvMax.x);
-    float u12 = clamp((ix + 0.5 + float(wx.z / wx12)) * invW, uvMin.x, uvMax.x);
-    float u3 = clamp((ix + 2.5) * invW, uvMin.x, uvMax.x);
-    float v0 = clamp((iy - 0.5) * invH, uvMin.y, uvMax.y);
-    float v12 = clamp((iy + 0.5 + float(wy.z / wy12)) * invH, uvMin.y, uvMax.y);
-    float v3 = clamp((iy + 2.5) * invH, uvMin.y, uvMax.y);
-
-    half2 r0 = tex.sample(linearS, float2(u0,  v0 )).rg * wx.x
-             + tex.sample(linearS, float2(u12, v0 )).rg * wx12
-             + tex.sample(linearS, float2(u3,  v0 )).rg * wx.w;
-    half2 r1 = tex.sample(linearS, float2(u0,  v12)).rg * wx.x
-             + tex.sample(linearS, float2(u12, v12)).rg * wx12
-             + tex.sample(linearS, float2(u3,  v12)).rg * wx.w;
-    half2 r2 = tex.sample(linearS, float2(u0,  v3 )).rg * wx.x
-             + tex.sample(linearS, float2(u12, v3 )).rg * wx12
-             + tex.sample(linearS, float2(u3,  v3 )).rg * wx.w;
-
-    return clamp(r0 * wy.x + r1 * wy12 + r2 * wy.w, half(0.0), half(1.0));
+    BicubicTaps t = makeBicubicTaps(coord, float(videoWidth), float(videoHeight), uvOrigin, uvSize);
+    half3 r0 = tex.sample(linearS, float2(t.u0,  t.v0 )).rgb * t.wx.x
+             + tex.sample(linearS, float2(t.u12, t.v0 )).rgb * t.wx12
+             + tex.sample(linearS, float2(t.u3,  t.v0 )).rgb * t.wx.w;
+    half3 r1 = tex.sample(linearS, float2(t.u0,  t.v12)).rgb * t.wx.x
+             + tex.sample(linearS, float2(t.u12, t.v12)).rgb * t.wx12
+             + tex.sample(linearS, float2(t.u3,  t.v12)).rgb * t.wx.w;
+    half3 r2 = tex.sample(linearS, float2(t.u0,  t.v3 )).rgb * t.wx.x
+             + tex.sample(linearS, float2(t.u12, t.v3 )).rgb * t.wx12
+             + tex.sample(linearS, float2(t.u3,  t.v3 )).rgb * t.wx.w;
+    return max(r0 * t.wy.x + r1 * t.wy12 + r2 * t.wy.w, half(0.0));
 }
 
 inline half applyContrastAdaptiveSharpenLumaHalf(half yC,
@@ -743,6 +689,36 @@ inline half3 applyContrastAdaptiveSharpenRGBHalf(texture2d<half, access::sample>
     return clamp(rgbC + (yOut - yC), half(0.0), upper);
 }
 
+inline float3 computeMonochromeTint(float tint) {
+    float t = clamp(tint, 0.0, 1.0);
+    float3 neutralTone = float3(1.0, 1.0, 1.0);
+    float3 greenP1 = float3(0.32, 1.0, 0.45);
+    float3 amberP3 = float3(1.0, 0.68, 0.18);
+    return (t < 0.5)
+        ? mix(neutralTone, greenP1, t * 2.0)
+        : mix(greenP1, amberP3, (t - 0.5) * 2.0);
+}
+
+inline float computeLCDGridFactor(float2 texCoord, constant RenderUniforms &uniforms) {
+    // Computed in source coordinates so rotation and cropping stay pixel-locked.
+    bool swapsAxes = FC_HAS_TRANSFORM && ((uniforms.transformFlags & 1u) != 0u);
+    float quadW = max(float(max(uniforms.targetWidth, 2u)) * uniforms.scale.x, 2.0);
+    float quadH = max(float(max(uniforms.targetHeight, 2u)) * uniforms.scale.y, 2.0);
+    float outAlongSrcX = swapsAxes ? quadH : quadW;
+    float outAlongSrcY = swapsAxes ? quadW : quadH;
+    float visSrcW = max(float(uniforms.videoWidth) * uniforms.uvSize.x, 1.0);
+    float visSrcH = max(float(uniforms.videoHeight) * uniforms.uvSize.y, 1.0);
+    float normSrcX = (texCoord.x - uniforms.uvOrigin.x) / max(uniforms.uvSize.x, 1e-4);
+    float normSrcY = (texCoord.y - uniforms.uvOrigin.y) / max(uniforms.uvSize.y, 1e-4);
+    float gx = (visSrcW * 2.0 <= outAlongSrcX)
+        ? (0.5 + 0.5 * sin(texCoord.x * float(uniforms.videoWidth) * 6.2831853))
+        : (0.5 + 0.5 * sin(normSrcX * outAlongSrcX * 3.14159265));
+    float gy = (visSrcH * 2.0 <= outAlongSrcY)
+        ? (0.5 + 0.5 * sin(texCoord.y * float(uniforms.videoHeight) * 6.2831853))
+        : (0.5 + 0.5 * sin(normSrcY * outAlongSrcY * 3.14159265));
+    return mix(1.0, 0.65 + 0.35 * min(gx, gy), clamp(uniforms.lcdGridIntensity, 0.0, 1.0));
+}
+
 inline half3 applyEffectsHalf(half3 color,
                               float2 texCoord,
                               constant RenderUniforms &uniforms,
@@ -755,7 +731,7 @@ inline half3 applyEffectsHalf(half3 color,
     half3 outColor = color;
 
     // 0. Picture Adjustments (Brightness, Contrast, Gamma, Saturation)
-    if ((flags & 64u) != 0u) {
+    if ((flags & PRISM_FX_PICTURE) != 0u) {
         half con = half(clamp(uniforms.pictureContrast, 0.25, 2.0));
         outColor = clamp((outColor - half(0.5)) * con + half(0.5) + half(uniforms.pictureBrightness), half(0.0), half(1.0));
         float g = clamp(uniforms.pictureGamma, 0.4, 2.5);
@@ -770,7 +746,7 @@ inline half3 applyEffectsHalf(half3 color,
     }
 
     // 1. Open standard .cube 3D LUT (honors DOMAIN_MIN / DOMAIN_MAX)
-    if ((flags & 32u) != 0u && uniforms.lutSize >= 2.0 && uniforms.cubeIntensity > 0.001) {
+    if ((flags & PRISM_FX_CUBE_LUT) != 0u && uniforms.lutSize >= 2.0 && uniforms.cubeIntensity > 0.001) {
         constexpr sampler lutS(mag_filter::linear, min_filter::linear, address::clamp_to_edge);
         float scale = (uniforms.lutSize - 1.0) / uniforms.lutSize;
         float offset = 0.5 / uniforms.lutSize;
@@ -783,7 +759,7 @@ inline half3 applyEffectsHalf(half3 color,
     }
 
     // 2. Vivid (saturation + contrast)
-    if ((flags & 16u) != 0u && uniforms.vividIntensity > 0.001) {
+    if ((flags & PRISM_FX_VIVID) != 0u && uniforms.vividIntensity > 0.001) {
         half satAmt = half(clamp(uniforms.vividIntensity, 0.0, 1.0));
         half conAmt = half(clamp(uniforms.vividContrast, 0.0, 1.0));
         half luma = dot(outColor, half3(0.2126, 0.7152, 0.0722));
@@ -792,36 +768,15 @@ inline half3 applyEffectsHalf(half3 color,
     }
 
     // 3. Monochrome (Neutral -> Green P1 -> Amber P3 phosphor tint)
-    if ((flags & 8u) != 0u && uniforms.monochromeIntensity > 0.001) {
+    if ((flags & PRISM_FX_MONOCHROME) != 0u && uniforms.monochromeIntensity > 0.001) {
         half luma = dot(outColor, half3(0.299, 0.587, 0.114));
-        half t = half(clamp(uniforms.monochromeTint, 0.0, 1.0));
-        half3 neutralTone = half3(1.0, 1.0, 1.0);
-        half3 greenP1 = half3(0.32, 1.0, 0.45);
-        half3 amberP3 = half3(1.0, 0.68, 0.18);
-        half3 tintColor = (t < half(0.5))
-            ? mix(neutralTone, greenP1, t * half(2.0))
-            : mix(greenP1, amberP3, (t - half(0.5)) * half(2.0));
+        half3 tintColor = half3(computeMonochromeTint(uniforms.monochromeTint));
         outColor = mix(outColor, luma * tintColor, half(clamp(uniforms.monochromeIntensity, 0.0, 1.0)));
     }
 
-    // 4. Handheld LCD Grid (computed in source coordinates so rotation and cropping stay pixel-locked)
-    if ((flags & 4u) != 0u && uniforms.lcdGridIntensity > 0.001) {
-        bool swapsAxes = FC_HAS_TRANSFORM && ((uniforms.transformFlags & 1u) != 0u);
-        float quadW = max(float(max(uniforms.targetWidth, 2u)) * uniforms.scale.x, 2.0);
-        float quadH = max(float(max(uniforms.targetHeight, 2u)) * uniforms.scale.y, 2.0);
-        float outAlongSrcX = swapsAxes ? quadH : quadW;
-        float outAlongSrcY = swapsAxes ? quadW : quadH;
-        float visSrcW = max(float(uniforms.videoWidth) * uniforms.uvSize.x, 1.0);
-        float visSrcH = max(float(uniforms.videoHeight) * uniforms.uvSize.y, 1.0);
-        float normSrcX = (texCoord.x - uniforms.uvOrigin.x) / max(uniforms.uvSize.x, 1e-4);
-        float normSrcY = (texCoord.y - uniforms.uvOrigin.y) / max(uniforms.uvSize.y, 1e-4);
-        half gx = half((visSrcW * 2.0 <= outAlongSrcX)
-            ? (0.5 + 0.5 * sin(texCoord.x * float(uniforms.videoWidth) * 6.2831853))
-            : (0.5 + 0.5 * sin(normSrcX * outAlongSrcX * 3.14159265)));
-        half gy = half((visSrcH * 2.0 <= outAlongSrcY)
-            ? (0.5 + 0.5 * sin(texCoord.y * float(uniforms.videoHeight) * 6.2831853))
-            : (0.5 + 0.5 * sin(normSrcY * outAlongSrcY * 3.14159265)));
-        half grid = mix(half(1.0), half(0.65) + half(0.35) * min(gx, gy), half(clamp(uniforms.lcdGridIntensity, 0.0, 1.0)));
+    // 4. Handheld LCD Grid
+    if ((flags & PRISM_FX_LCD_GRID) != 0u && uniforms.lcdGridIntensity > 0.001) {
+        half grid = half(computeLCDGridFactor(texCoord, uniforms));
         outColor = clamp(outColor * grid, half(0.0), half(1.0));
     }
 
@@ -838,7 +793,7 @@ inline float3 applyEffectsHDRFloat(float3 color,
     float3 outColor = color;
 
     // 0. Picture Adjustments (identity guarded so default 0,1,1,1 is an exact no-op)
-    if ((flags & 64u) != 0u) {
+    if ((flags & PRISM_FX_PICTURE) != 0u) {
         float con = clamp(uniforms.pictureContrast, 0.25, 2.0);
         float bri = uniforms.pictureBrightness;
         if (abs(con - 1.0) > 0.0001 || abs(bri) > 0.0001) {
@@ -858,7 +813,7 @@ inline float3 applyEffectsHDRFloat(float3 color,
     }
 
     // 1. Open standard .cube 3D LUT (preserves signed out-of-gamut residual & highlights above domain max)
-    if ((flags & 32u) != 0u && uniforms.lutSize >= 2.0 && uniforms.cubeIntensity > 0.001) {
+    if ((flags & PRISM_FX_CUBE_LUT) != 0u && uniforms.lutSize >= 2.0 && uniforms.cubeIntensity > 0.001) {
         constexpr sampler lutS(mag_filter::linear, min_filter::linear, address::clamp_to_edge);
         float scale = (uniforms.lutSize - 1.0) / uniforms.lutSize;
         float offset = 0.5 / uniforms.lutSize;
@@ -878,7 +833,7 @@ inline float3 applyEffectsHDRFloat(float3 color,
     }
 
     // 2. Vivid (saturation + contrast, sign-preserving & unclamped highlights)
-    if ((flags & 16u) != 0u && uniforms.vividIntensity > 0.001) {
+    if ((flags & PRISM_FX_VIVID) != 0u && uniforms.vividIntensity > 0.001) {
         float satAmt = clamp(uniforms.vividIntensity, 0.0, 1.0);
         float conAmt = clamp(uniforms.vividContrast, 0.0, 1.0);
         float3 floorBound = min(outColor, 0.0);
@@ -888,37 +843,15 @@ inline float3 applyEffectsHDRFloat(float3 color,
     }
 
     // 3. Monochrome (Neutral -> Green P1 -> Amber P3 phosphor tint)
-    if ((flags & 8u) != 0u && uniforms.monochromeIntensity > 0.001) {
+    if ((flags & PRISM_FX_MONOCHROME) != 0u && uniforms.monochromeIntensity > 0.001) {
         float luma = max(dot(outColor, float3(0.299, 0.587, 0.114)), 0.0);
-        float t = clamp(uniforms.monochromeTint, 0.0, 1.0);
-        float3 neutralTone = float3(1.0, 1.0, 1.0);
-        float3 greenP1 = float3(0.32, 1.0, 0.45);
-        float3 amberP3 = float3(1.0, 0.68, 0.18);
-        float3 tintColor = (t < 0.5)
-            ? mix(neutralTone, greenP1, t * 2.0)
-            : mix(greenP1, amberP3, (t - 0.5) * 2.0);
+        float3 tintColor = computeMonochromeTint(uniforms.monochromeTint);
         outColor = mix(outColor, luma * tintColor, clamp(uniforms.monochromeIntensity, 0.0, 1.0));
     }
 
     // 4. Handheld LCD Grid
-    if ((flags & 4u) != 0u && uniforms.lcdGridIntensity > 0.001) {
-        bool swapsAxes = FC_HAS_TRANSFORM && ((uniforms.transformFlags & 1u) != 0u);
-        float quadW = max(float(max(uniforms.targetWidth, 2u)) * uniforms.scale.x, 2.0);
-        float quadH = max(float(max(uniforms.targetHeight, 2u)) * uniforms.scale.y, 2.0);
-        float outAlongSrcX = swapsAxes ? quadH : quadW;
-        float outAlongSrcY = swapsAxes ? quadW : quadH;
-        float visSrcW = max(float(uniforms.videoWidth) * uniforms.uvSize.x, 1.0);
-        float visSrcH = max(float(uniforms.videoHeight) * uniforms.uvSize.y, 1.0);
-        float normSrcX = (texCoord.x - uniforms.uvOrigin.x) / max(uniforms.uvSize.x, 1e-4);
-        float normSrcY = (texCoord.y - uniforms.uvOrigin.y) / max(uniforms.uvSize.y, 1e-4);
-        float gx = (visSrcW * 2.0 <= outAlongSrcX)
-            ? (0.5 + 0.5 * sin(texCoord.x * float(uniforms.videoWidth) * 6.2831853))
-            : (0.5 + 0.5 * sin(normSrcX * outAlongSrcX * 3.14159265));
-        float gy = (visSrcH * 2.0 <= outAlongSrcY)
-            ? (0.5 + 0.5 * sin(texCoord.y * float(uniforms.videoHeight) * 6.2831853))
-            : (0.5 + 0.5 * sin(normSrcY * outAlongSrcY * 3.14159265));
-        float grid = mix(1.0, 0.65 + 0.35 * min(gx, gy), clamp(uniforms.lcdGridIntensity, 0.0, 1.0));
-        outColor = outColor * grid;
+    if ((flags & PRISM_FX_LCD_GRID) != 0u && uniforms.lcdGridIntensity > 0.001) {
+        outColor = outColor * computeLCDGridFactor(texCoord, uniforms);
     }
 
     return outColor;
@@ -931,19 +864,19 @@ inline half3 applyEffectsAndFinalizeColorSpaceHalf(half3 signalRGB,
     if (!FC_HAS_EFFECTS) {
         return finalizeColorSpaceHalf(signalRGB, u);
     }
-    if (!FC_HAS_COLOR_CONV || u.transferMode == 0u) {
+    if (!FC_HAS_COLOR_CONV || u.transferMode == PRISM_TRANSFER_SDR) {
         return finalizeColorSpaceHalf(applyEffectsHalf(signalRGB, texCoord, u, lutTex), u);
     }
-    float3 linearRGB = (u.transferMode == 1u)
+    float3 linearRGB = (u.transferMode == PRISM_TRANSFER_PQ)
         ? pqToLinearEDR(float3(signalRGB))
         : hlgToLinearEDR(float3(signalRGB));
     // Run SDR-referred effects in Rec.709 primaries while preserving signed out-of-gamut coordinates.
-    float3 linear709 = convertGamut(linearRGB, u.colorPrimariesMode, 0u);
+    float3 linear709 = convertGamut(linearRGB, u.colorPrimariesMode, PRISM_OUTPUT_SDR_SRGB);
     float3 sdrReferred = linearToSDRReferred(linear709);
     float3 graded = applyEffectsHDRFloat(sdrReferred, texCoord, u, lutTex);
     // Clamp before pow(..., 2.4) and in linear space so extreme adjustments never overflow or yield Inf.
     float3 gradedLinear709 = clamp(sdrReferredToLinear(clamp(graded, -20.0, 20.0)), -1000.0, 1000.0);
-    return finalizeLinearColorSpaceHalf(gradedLinear709, 0u, u);
+    return finalizeLinearColorSpaceHalf(gradedLinear709, PRISM_PRIMARIES_REC709, u);
 }
 
 // Quarter-resolution optical faceplate halation prepass (runs at W/4 x H/4, ~0.04 ms on M1).
@@ -972,7 +905,7 @@ fragment half4 fragmentCRTHalation(VertexOut in [[stage_in]],
     );
     half3 halationSignal = half(0.62) * inner + half(0.38) * outer;
     half3 gradedHalo = applyEffectsAndFinalizeColorSpaceHalf(halationSignal, uv, uniforms, lutTex);
-    bool isLinearHDR = FC_HAS_COLOR_CONV && (uniforms.outputMode >= 2u);
+    bool isLinearHDR = FC_HAS_COLOR_CONV && (uniforms.outputMode >= PRISM_OUTPUT_EDR_P3);
     half3 haloLin = isLinearHDR ? max(gradedHalo, half(0.0)) : srgbToLinearHalf(clamp(gradedHalo, half(0.0), half(1.0)));
     half pGlow = half(clamp(uniforms.phosphorGlow, 0.0, 1.0));
     half3 warmGlassTint = half3(1.06, 0.95, 0.84);
@@ -993,7 +926,7 @@ inline half3 applyCRTOpticsHalf(half3 displayRGB,
     }
 
     uint32_t flags = u.effectFlags;
-    bool isLinearHDR = FC_HAS_COLOR_CONV && (u.outputMode >= 2u);
+    bool isLinearHDR = FC_HAS_COLOR_CONV && (u.outputMode >= PRISM_OUTPUT_EDR_P3);
 
     half pInt = FC_CRT_PHOSPHOR ? half(clamp(u.phosphorIntensity, 0.0, 1.0)) : half(0.0);
     half pGlow = FC_CRT_PHOSPHOR ? half(clamp(u.phosphorGlow, 0.0, 1.0)) : half(0.0);
@@ -1017,7 +950,7 @@ inline half3 applyCRTOpticsHalf(half3 displayRGB,
         linearCol = half3(pow(base, exponent));
     }
 
-    if (!FC_HAS_EFFECTS || (flags & 8u) == 0u || u.monochromeIntensity < 0.05) {
+    if (!FC_HAS_EFFECTS || (flags & PRISM_FX_MONOCHROME) == 0u || u.monochromeIntensity < 0.05) {
         linearCol *= mix(half3(1.0), half3(1.03, 1.00, 0.96), crtStrength);
     }
 
@@ -1155,41 +1088,17 @@ inline half sampleLumaBicubicHalf(texture2d<half, access::sample> tex,
                                   float2 uvSize) {
     // Same 9-tap hardware-bilinear Catmull-Rom as sampleRGBBicubicHalf, on the luma plane only.
     constexpr sampler linearS(mag_filter::linear, min_filter::linear, address::clamp_to_edge);
-    float w = max(float(videoWidth), 1.0);
-    float h = max(float(videoHeight), 1.0);
-    float invW = 1.0 / w;
-    float invH = 1.0 / h;
-    float2 halfTexel = float2(0.5 * invW, 0.5 * invH);
-    float2 uvMin = uvOrigin + halfTexel;
-    float2 uvMax = max(uvMin, uvOrigin + uvSize - halfTexel);
-
-    float px = coord.x * w - 0.5;
-    float py = coord.y * h - 0.5;
-    float ix = floor(px);
-    float iy = floor(py);
-    half4 wx = catmullRomWeightsHalf(half(px - ix));
-    half4 wy = catmullRomWeightsHalf(half(py - iy));
-
-    half wx12 = wx.y + wx.z;
-    half wy12 = wy.y + wy.z;
-    float u0 = clamp((ix - 0.5) * invW, uvMin.x, uvMax.x);
-    float u12 = clamp((ix + 0.5 + float(wx.z / wx12)) * invW, uvMin.x, uvMax.x);
-    float u3 = clamp((ix + 2.5) * invW, uvMin.x, uvMax.x);
-    float v0 = clamp((iy - 0.5) * invH, uvMin.y, uvMax.y);
-    float v12 = clamp((iy + 0.5 + float(wy.z / wy12)) * invH, uvMin.y, uvMax.y);
-    float v3 = clamp((iy + 2.5) * invH, uvMin.y, uvMax.y);
-
-    half r0 = tex.sample(linearS, float2(u0,  v0 )).r * wx.x
-            + tex.sample(linearS, float2(u12, v0 )).r * wx12
-            + tex.sample(linearS, float2(u3,  v0 )).r * wx.w;
-    half r1 = tex.sample(linearS, float2(u0,  v12)).r * wx.x
-            + tex.sample(linearS, float2(u12, v12)).r * wx12
-            + tex.sample(linearS, float2(u3,  v12)).r * wx.w;
-    half r2 = tex.sample(linearS, float2(u0,  v3 )).r * wx.x
-            + tex.sample(linearS, float2(u12, v3 )).r * wx12
-            + tex.sample(linearS, float2(u3,  v3 )).r * wx.w;
-
-    return clamp(r0 * wy.x + r1 * wy12 + r2 * wy.w, half(0.0), half(1.0));
+    BicubicTaps t = makeBicubicTaps(coord, float(videoWidth), float(videoHeight), uvOrigin, uvSize);
+    half r0 = tex.sample(linearS, float2(t.u0,  t.v0 )).r * t.wx.x
+            + tex.sample(linearS, float2(t.u12, t.v0 )).r * t.wx12
+            + tex.sample(linearS, float2(t.u3,  t.v0 )).r * t.wx.w;
+    half r1 = tex.sample(linearS, float2(t.u0,  t.v12)).r * t.wx.x
+            + tex.sample(linearS, float2(t.u12, t.v12)).r * t.wx12
+            + tex.sample(linearS, float2(t.u3,  t.v12)).r * t.wx.w;
+    half r2 = tex.sample(linearS, float2(t.u0,  t.v3 )).r * t.wx.x
+            + tex.sample(linearS, float2(t.u12, t.v3 )).r * t.wx12
+            + tex.sample(linearS, float2(t.u3,  t.v3 )).r * t.wx.w;
+    return clamp(r0 * t.wy.x + r1 * t.wy12 + r2 * t.wy.w, half(0.0), half(1.0));
 }
 
 fragment half4 fragmentDisplayNV12(VertexOut in [[stage_in]],
@@ -1280,5 +1189,5 @@ fragment half4 fragmentEncodePQ(VertexOut in [[stage_in]],
                                 texture2d<half, access::sample> srcTex [[texture(0)]]) {
     constexpr sampler s(mag_filter::nearest, min_filter::nearest, address::clamp_to_edge);
     float3 linearP3 = float3(sanitizeFiniteHalf3(srcTex.sample(s, in.texCoord).rgb));
-    return half4(linearBT2020ToPQHalf(convertGamut(linearP3, 1u, 3u)), half(1.0));
+    return half4(linearBT2020ToPQHalf(convertGamut(linearP3, PRISM_PRIMARIES_P3, PRISM_OUTPUT_BT2020_PQ)), half(1.0));
 }

@@ -292,51 +292,24 @@ extension CaptureEngine {
 
         let colStep = max(1, width / 640)
         let rowStep = max(1, height / 360)
-        let sampledCols = (width + colStep - 1) / colStep
-        let sampledRows = (height + rowStep - 1) / rowStep
-        var colMax = [UInt8](repeating: 0, count: sampledCols)
-        var rowMax = [UInt8](repeating: 0, count: sampledRows)
-
-        let lumaThreshold: UInt8 = 26 // Cleanly above video-range black (16) + analog noise
+        let bounds: (firstCol: Int, lastCol: Int, firstRow: Int, lastRow: Int)?
 
         if fmt == kCVPixelFormatType_422YpCbCr8_yuvs || fmt == kCVPixelFormatType_422YpCbCr8 {
             guard let base = CVPixelBufferGetBaseAddress(pixelBuffer) else { return nil }
             let bpr = CVPixelBufferGetBytesPerRow(pixelBuffer)
             let ptr = base.assumingMemoryBound(to: UInt8.self)
             let isUYVY = (fmt == kCVPixelFormatType_422YpCbCr8)
-            var ry = 0
-            for y in stride(from: 0, to: height, by: rowStep) {
-                let row = ptr.advanced(by: y * bpr)
-                var rMax: UInt8 = 0
-                var cx = 0
-                for x in stride(from: 0, to: width, by: colStep) {
-                    let byteIdx = (x & ~1) * 2 + (isUYVY ? ((x & 1) == 0 ? 1 : 3) : ((x & 1) == 0 ? 0 : 2))
-                    let luma = row[byteIdx]
-                    if luma > rMax { rMax = luma }
-                    if luma > colMax[cx] { colMax[cx] = luma }
-                    cx += 1
-                }
-                rowMax[ry] = rMax
-                ry += 1
+            bounds = Self.scanLumaBounds(width: width, height: height, rowStep: rowStep, colStep: colStep) { x, y in
+                let byteIdx = (x & ~1) * 2 + (isUYVY ? ((x & 1) == 0 ? 1 : 3) : ((x & 1) == 0 ? 0 : 2))
+                return ptr[y * bpr + byteIdx]
             }
         } else if fmt == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
             || fmt == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange {
             guard let yBase = CVPixelBufferGetBaseAddressOfPlane(pixelBuffer, 0) else { return nil }
             let yBpr = CVPixelBufferGetBytesPerRowOfPlane(pixelBuffer, 0)
             let yPtr = yBase.assumingMemoryBound(to: UInt8.self)
-            var ry = 0
-            for y in stride(from: 0, to: height, by: rowStep) {
-                let row = yPtr.advanced(by: y * yBpr)
-                var rMax: UInt8 = 0
-                var cx = 0
-                for x in stride(from: 0, to: width, by: colStep) {
-                    let luma = row[x]
-                    if luma > rMax { rMax = luma }
-                    if luma > colMax[cx] { colMax[cx] = luma }
-                    cx += 1
-                }
-                rowMax[ry] = rMax
-                ry += 1
+            bounds = Self.scanLumaBounds(width: width, height: height, rowStep: rowStep, colStep: colStep) { x, y in
+                yPtr[y * yBpr + x]
             }
         } else if fmt == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
             || fmt == kCVPixelFormatType_420YpCbCr10BiPlanarFullRange
@@ -344,50 +317,25 @@ extension CaptureEngine {
             || fmt == kCVPixelFormatType_422YpCbCr10BiPlanarFullRange {
             guard let yBase = CVPixelBufferGetBaseAddressOfPlane(pixelBuffer, 0) else { return nil }
             let yBpr = CVPixelBufferGetBytesPerRowOfPlane(pixelBuffer, 0)
-            var ry = 0
-            for y in stride(from: 0, to: height, by: rowStep) {
-                let row = yBase.advanced(by: y * yBpr).assumingMemoryBound(to: UInt16.self)
-                var rMax: UInt8 = 0
-                var cx = 0
-                for x in stride(from: 0, to: width, by: colStep) {
-                    let luma = UInt8(row[x] >> 8)
-                    if luma > rMax { rMax = luma }
-                    if luma > colMax[cx] { colMax[cx] = luma }
-                    cx += 1
-                }
-                rowMax[ry] = rMax
-                ry += 1
+            bounds = Self.scanLumaBounds(width: width, height: height, rowStep: rowStep, colStep: colStep) { x, y in
+                UInt8(yBase.advanced(by: y * yBpr).assumingMemoryBound(to: UInt16.self)[x] >> 8)
             }
         } else if fmt == kCVPixelFormatType_32BGRA {
             guard let base = CVPixelBufferGetBaseAddress(pixelBuffer) else { return nil }
             let bpr = CVPixelBufferGetBytesPerRow(pixelBuffer)
             let ptr = base.assumingMemoryBound(to: UInt8.self)
-            var ry = 0
-            for y in stride(from: 0, to: height, by: rowStep) {
-                let row = ptr.advanced(by: y * bpr)
-                var rMax: UInt8 = 0
-                var cx = 0
-                for x in stride(from: 0, to: width, by: colStep) {
-                    let px = x * 4
-                    let b = Int(row[px + 0])
-                    let g = Int(row[px + 1])
-                    let r = Int(row[px + 2])
-                    let luma = UInt8(min(255, (54 * r + 183 * g + 18 * b) >> 8))
-                    if luma > rMax { rMax = luma }
-                    if luma > colMax[cx] { colMax[cx] = luma }
-                    cx += 1
-                }
-                rowMax[ry] = rMax
-                ry += 1
+            bounds = Self.scanLumaBounds(width: width, height: height, rowStep: rowStep, colStep: colStep) { x, y in
+                let px = y * bpr + x * 4
+                let b = Int(ptr[px + 0])
+                let g = Int(ptr[px + 1])
+                let r = Int(ptr[px + 2])
+                return UInt8(min(255, (54 * r + 183 * g + 18 * b) >> 8))
             }
         } else {
             return nil
         }
 
-        guard let firstCol = colMax.firstIndex(where: { $0 > lumaThreshold }),
-              let lastCol = colMax.lastIndex(where: { $0 > lumaThreshold }),
-              let firstRow = rowMax.firstIndex(where: { $0 > lumaThreshold }),
-              let lastRow = rowMax.lastIndex(where: { $0 > lumaThreshold }) else {
+        guard let (firstCol, lastCol, firstRow, lastRow) = bounds else {
             return nil
         }
 
@@ -421,5 +369,41 @@ extension CaptureEngine {
         let roundedX = (rawX * 1000).rounded() / 1000
         let roundedY = (rawY * 1000).rounded() / 1000
         return (roundedX, roundedY)
+    }
+
+    private nonisolated static func scanLumaBounds(
+        width: Int,
+        height: Int,
+        rowStep: Int,
+        colStep: Int,
+        lumaThreshold: UInt8 = 26, // Cleanly above video-range black (16) + analog noise
+        lumaAt: (_ x: Int, _ y: Int) -> UInt8
+    ) -> (firstCol: Int, lastCol: Int, firstRow: Int, lastRow: Int)? {
+        let sampledCols = (width + colStep - 1) / colStep
+        let sampledRows = (height + rowStep - 1) / rowStep
+        var colMax = [UInt8](repeating: 0, count: sampledCols)
+        var rowMax = [UInt8](repeating: 0, count: sampledRows)
+
+        var ry = 0
+        for y in stride(from: 0, to: height, by: rowStep) {
+            var rMax: UInt8 = 0
+            var cx = 0
+            for x in stride(from: 0, to: width, by: colStep) {
+                let luma = lumaAt(x, y)
+                if luma > rMax { rMax = luma }
+                if luma > colMax[cx] { colMax[cx] = luma }
+                cx += 1
+            }
+            rowMax[ry] = rMax
+            ry += 1
+        }
+
+        guard let firstCol = colMax.firstIndex(where: { $0 > lumaThreshold }),
+              let lastCol = colMax.lastIndex(where: { $0 > lumaThreshold }),
+              let firstRow = rowMax.firstIndex(where: { $0 > lumaThreshold }),
+              let lastRow = rowMax.lastIndex(where: { $0 > lumaThreshold }) else {
+            return nil
+        }
+        return (firstCol, lastCol, firstRow, lastRow)
     }
 }

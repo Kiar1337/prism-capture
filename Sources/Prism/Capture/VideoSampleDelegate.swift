@@ -154,6 +154,19 @@ final class VideoSampleDelegate: NSObject, AVCaptureVideoDataOutputSampleBufferD
         )
     }
 
+    private static func copyRows(
+        from srcBase: UnsafeRawPointer,
+        srcStride: Int,
+        to dstBase: UnsafeMutableRawPointer,
+        dstStride: Int,
+        height: Int
+    ) {
+        let copyBytes = min(srcStride, dstStride)
+        for row in 0..<height {
+            memcpy(dstBase.advanced(by: row * dstStride), srcBase.advanced(by: row * srcStride), copyBytes)
+        }
+    }
+
     /// Deep-copies a capture-pool `CVPixelBuffer` (and its color attachments) into a standalone
     /// buffer so holding a frozen frame never pins an `AVCaptureVideoDataOutput` pool IOSurface.
     private static func copyPixelBuffer(_ source: CVPixelBuffer) -> CVPixelBuffer? {
@@ -183,25 +196,27 @@ final class VideoSampleDelegate: NSObject, AVCaptureVideoDataOutputSampleBufferD
                   let dstBase = CVPixelBufferGetBaseAddress(dst) else {
                 return nil
             }
-            let srcStride = CVPixelBufferGetBytesPerRow(source)
-            let dstStride = CVPixelBufferGetBytesPerRow(dst)
-            let copyBytes = min(srcStride, dstStride)
-            for row in 0..<height {
-                memcpy(dstBase.advanced(by: row * dstStride), srcBase.advanced(by: row * srcStride), copyBytes)
-            }
+            copyRows(
+                from: srcBase,
+                srcStride: CVPixelBufferGetBytesPerRow(source),
+                to: dstBase,
+                dstStride: CVPixelBufferGetBytesPerRow(dst),
+                height: height
+            )
         } else {
             for plane in 0..<planeCount {
                 guard let srcBase = CVPixelBufferGetBaseAddressOfPlane(source, plane),
                       let dstBase = CVPixelBufferGetBaseAddressOfPlane(dst, plane) else {
                     return nil
                 }
-                let srcStride = CVPixelBufferGetBytesPerRowOfPlane(source, plane)
-                let dstStride = CVPixelBufferGetBytesPerRowOfPlane(dst, plane)
                 let planeHeight = min(CVPixelBufferGetHeightOfPlane(source, plane), CVPixelBufferGetHeightOfPlane(dst, plane))
-                let copyBytes = min(srcStride, dstStride)
-                for row in 0..<planeHeight {
-                    memcpy(dstBase.advanced(by: row * dstStride), srcBase.advanced(by: row * srcStride), copyBytes)
-                }
+                copyRows(
+                    from: srcBase,
+                    srcStride: CVPixelBufferGetBytesPerRowOfPlane(source, plane),
+                    to: dstBase,
+                    dstStride: CVPixelBufferGetBytesPerRowOfPlane(dst, plane),
+                    height: planeHeight
+                )
             }
         }
 
@@ -209,54 +224,18 @@ final class VideoSampleDelegate: NSObject, AVCaptureVideoDataOutputSampleBufferD
         return dst
     }
 
-    /// Test helper: awaits until any queued render work on `renderQueue` has completed.
-    func drainRenderQueue() async {
-        await withCheckedContinuation { cont in
-            renderQueue.async { cont.resume() }
+    private func scheduleOffPoolFreezeCopy(of buffer: UncheckedSendableBox<CVPixelBuffer>, generation: UInt64) {
+        snapshotQueue.async { [weak self] in
+            guard let self else { return }
+            let boxedCopy = Self.copyPixelBuffer(buffer.value).map(UncheckedSendableBox.init)
+            self.controlState.withLock { state in
+                if state.isFrozen && state.freezeGeneration == generation {
+                    // Replace with off-pool copy, or drop the pool reference if allocation failed
+                    // so a failed copy never pins an AVFoundation capture-pool buffer indefinitely.
+                    state.frozenPixelBuffer = boxedCopy
+                }
+            }
         }
-    }
-
-    /// Test helper: awaits until any queued snapshot/freeze copy work on `snapshotQueue` has completed.
-    func drainSnapshotQueue() async {
-        await withCheckedContinuation { cont in
-            snapshotQueue.async { cont.resume() }
-        }
-    }
-
-    /// Test helpers for verifying off-pool freeze-frame handoff.
-    var hasLastRenderedPixelBuffer: Bool {
-        lastRenderedPixelBufferIdentity != nil
-    }
-
-    var lastRenderedPixelBufferIdentity: ObjectIdentifier? {
-        controlState.withLock { $0.lastRenderedPixelBuffer.map { ObjectIdentifier($0.value) } }
-    }
-
-    /// Test helper: runs `body` while the render thread takes no frames, as if it were still busy.
-    func withRenderingHeldForTesting(_ body: () throws -> Void) rethrows {
-        renderTrigger.suspend()
-        defer { renderTrigger.resume() }
-        try body()
-    }
-
-    var frozenPixelBufferIdentity: ObjectIdentifier? {
-        controlState.withLock { $0.frozenPixelBuffer.map { ObjectIdentifier($0.value) } }
-    }
-
-    func seedLastRenderedPixelBufferForTesting(_ buffer: CVPixelBuffer) {
-        let boxed = UncheckedSendableBox(buffer)
-        controlState.withLock { $0.lastRenderedPixelBuffer = boxed }
-    }
-
-    func enqueueForTesting(_ buffer: CVPixelBuffer, arrivalMediaTime: Double = CACurrentMediaTime()) {
-        enqueueLatestForRender(buffer, arrivalMediaTime: arrivalMediaTime)
-    }
-
-    func enqueueAndDrainForTesting(_ buffer: CVPixelBuffer) {
-        let boxed = UncheckedSendableBox(buffer)
-        let slot = MailboxSlot(pixelBuffer: boxed, arrivalMediaTime: CACurrentMediaTime())
-        mailbox.withLock { $0 = slot }
-        drainLatestRenderFrame()
     }
 
     /// Stops frame delivery before the session is reconfigured, so frames the old source sends
@@ -315,17 +294,7 @@ final class VideoSampleDelegate: NSObject, AVCaptureVideoDataOutputSampleBufferD
         if let copyJob {
             // Immediately replace the pool-backed reference with an off-pool copy so freezing
             // indefinitely never starves AVFoundation's capture buffer pool.
-            snapshotQueue.async { [weak self] in
-                guard let self else { return }
-                let boxedCopy = Self.copyPixelBuffer(copyJob.buffer.value).map(UncheckedSendableBox.init)
-                self.controlState.withLock { state in
-                    if state.isFrozen && state.freezeGeneration == copyJob.generation {
-                        // Replace with off-pool copy, or drop the pool reference if allocation failed
-                        // so a failed copy never pins an AVFoundation capture-pool buffer indefinitely.
-                        state.frozenPixelBuffer = boxedCopy
-                    }
-                }
-            }
+            scheduleOffPoolFreezeCopy(of: copyJob.buffer, generation: copyJob.generation)
         }
     }
 
@@ -368,64 +337,82 @@ final class VideoSampleDelegate: NSObject, AVCaptureVideoDataOutputSampleBufferD
         }
     }
 
-    func requestSnapshot(includeEffects: Bool, forceSDR: Bool = false, _ completion: @escaping @Sendable (CGImage?) -> Void) {
+    private func enqueueOrRenderScreenshot(_ request: ScreenshotRequest) {
         let frozenBox: UncheckedSendableBox<CVPixelBuffer>? = controlState.withLock { state in
             if state.isFrozen, let frozen = state.frozenPixelBuffer {
                 return frozen
             }
-            state.pendingScreenshots.append(
-                ScreenshotRequest(
-                    includeEffects: includeEffects,
-                    forceSDR: forceSDR,
-                    includeHDRPair: false,
-                    completion: { primary, _ in completion(primary) }
-                )
-            )
+            state.pendingScreenshots.append(request)
             return nil
         }
         if let frozenBox {
             let context = self.ciContext
             let renderer = self.renderer
             snapshotQueue.async {
-                completion(
-                    Self.renderCGImage(
-                        from: frozenBox.value,
-                        includeEffects: includeEffects,
-                        forceSDR: forceSDR,
-                        renderer: renderer,
-                        ciContext: context.value
-                    )
-                )
+                Self.deliverScreenshots([request], from: frozenBox.value, renderer: renderer, ciContext: context.value)
             }
         }
     }
 
+    private static func deliverScreenshots(
+        _ requests: [ScreenshotRequest],
+        from pixelBuffer: CVPixelBuffer,
+        renderer: MetalRenderer?,
+        ciContext: CIContext
+    ) {
+        struct RenderCacheKey: Hashable {
+            let includeEffects: Bool
+            let forceSDR: Bool
+        }
+        var cache: [RenderCacheKey: CGImage] = [:]
+        func image(includeEffects: Bool, forceSDR: Bool) -> CGImage? {
+            let key = RenderCacheKey(includeEffects: includeEffects, forceSDR: forceSDR)
+            if let hit = cache[key] { return hit }
+            let rendered = renderCGImage(
+                from: pixelBuffer,
+                includeEffects: includeEffects,
+                forceSDR: forceSDR,
+                renderer: renderer,
+                ciContext: ciContext
+            )
+            if let rendered { cache[key] = rendered }
+            return rendered
+        }
+        for req in requests {
+            if let size = req.smallSize {
+                req.completion(renderSmallPicture(
+                    from: pixelBuffer, covering: size, renderer: renderer, ciContext: ciContext
+                ), nil)
+                continue
+            }
+            let primary = image(includeEffects: req.includeEffects, forceSDR: req.forceSDR)
+            let hdr = req.includeHDRPair ? image(includeEffects: req.includeEffects, forceSDR: false) : nil
+            req.completion(primary, hdr)
+        }
+    }
+
+    func requestSnapshot(includeEffects: Bool, forceSDR: Bool = false, _ completion: @escaping @Sendable (CGImage?) -> Void) {
+        enqueueOrRenderScreenshot(
+            ScreenshotRequest(
+                includeEffects: includeEffects,
+                forceSDR: forceSDR,
+                includeHDRPair: false,
+                completion: { primary, _ in completion(primary) }
+            )
+        )
+    }
+
     /// A small SDR picture without effects that covers `size` (in pixels), made from the next frame.
     func requestSmallPicture(covering size: CGSize, _ completion: @escaping @Sendable (CGImage?) -> Void) {
-        let frozenBox: UncheckedSendableBox<CVPixelBuffer>? = controlState.withLock { state in
-            if state.isFrozen, let frozen = state.frozenPixelBuffer {
-                return frozen
-            }
-            state.pendingScreenshots.append(
-                ScreenshotRequest(
-                    includeEffects: false,
-                    forceSDR: true,
-                    includeHDRPair: false,
-                    smallSize: size,
-                    completion: { picture, _ in completion(picture) }
-                )
+        enqueueOrRenderScreenshot(
+            ScreenshotRequest(
+                includeEffects: false,
+                forceSDR: true,
+                includeHDRPair: false,
+                smallSize: size,
+                completion: { picture, _ in completion(picture) }
             )
-            return nil
-        }
-        if let frozenBox {
-            let context = self.ciContext
-            let renderer = self.renderer
-            snapshotQueue.async {
-                completion(Self.renderSmallPicture(
-                    from: frozenBox.value, covering: size, renderer: renderer, ciContext: context.value
-                ))
-            }
-        }
+        )
     }
 
     private static func renderSmallPicture(
@@ -450,43 +437,14 @@ final class VideoSampleDelegate: NSObject, AVCaptureVideoDataOutputSampleBufferD
         isHDRCapture: Bool,
         _ completion: @escaping @Sendable (_ sdrImage: CGImage?, _ hdrImage: CGImage?) -> Void
     ) {
-        let frozenBox: UncheckedSendableBox<CVPixelBuffer>? = controlState.withLock { state in
-            if state.isFrozen, let frozen = state.frozenPixelBuffer {
-                return frozen
-            }
-            state.pendingScreenshots.append(
-                ScreenshotRequest(
-                    includeEffects: includeEffects,
-                    forceSDR: true,
-                    includeHDRPair: isHDRCapture,
-                    completion: completion
-                )
+        enqueueOrRenderScreenshot(
+            ScreenshotRequest(
+                includeEffects: includeEffects,
+                forceSDR: true,
+                includeHDRPair: isHDRCapture,
+                completion: completion
             )
-            return nil
-        }
-        if let frozenBox {
-            let context = self.ciContext
-            let renderer = self.renderer
-            snapshotQueue.async {
-                let sdr = Self.renderCGImage(
-                    from: frozenBox.value,
-                    includeEffects: includeEffects,
-                    forceSDR: true,
-                    renderer: renderer,
-                    ciContext: context.value
-                )
-                let hdr = isHDRCapture
-                    ? Self.renderCGImage(
-                        from: frozenBox.value,
-                        includeEffects: includeEffects,
-                        forceSDR: false,
-                        renderer: renderer,
-                        ciContext: context.value
-                    )
-                    : nil
-                completion(sdr, hdr)
-            }
-        }
+        )
     }
 
     static func renderCGImage(
@@ -602,16 +560,7 @@ final class VideoSampleDelegate: NSObject, AVCaptureVideoDataOutputSampleBufferD
         }
 
         if captureFreezeFrame && frozen {
-            snapshotQueue.async { [weak self] in
-                guard let self else { return }
-                let boxedCopy = Self.copyPixelBuffer(boxedPixelBuffer.value).map(UncheckedSendableBox.init)
-                self.controlState.withLock { state in
-                    if state.isFrozen && state.freezeGeneration == freezeGen {
-                        // Replace with off-pool copy, or release the pool buffer if copying failed.
-                        state.frozenPixelBuffer = boxedCopy
-                    }
-                }
-            }
+            scheduleOffPoolFreezeCopy(of: boxedPixelBuffer, generation: freezeGen)
         }
 
         // Hand off immediately to the dedicated Metal render thread via a 1-slot latest-frame
@@ -643,51 +592,7 @@ final class VideoSampleDelegate: NSObject, AVCaptureVideoDataOutputSampleBufferD
         }
 
         if captureFreezeFrame || !screenshotRequests.isEmpty {
-            let context = self.ciContext
-            let renderer = self.renderer
-            snapshotQueue.async { [weak self] in
-                var lateFreezeRequests: [ScreenshotRequest] = []
-                if captureFreezeFrame, let self {
-                    lateFreezeRequests = self.controlState.withLock { state in
-                        guard state.isFrozen else { return [] }
-                        let pending = state.pendingScreenshots
-                        state.pendingScreenshots.removeAll()
-                        return pending
-                    }
-                }
-                let allRequests = screenshotRequests + lateFreezeRequests
-                guard !allRequests.isEmpty else { return }
-
-                struct RenderCacheKey: Hashable {
-                    let includeEffects: Bool
-                    let forceSDR: Bool
-                }
-                var cache: [RenderCacheKey: CGImage] = [:]
-                func image(includeEffects: Bool, forceSDR: Bool) -> CGImage? {
-                    let key = RenderCacheKey(includeEffects: includeEffects, forceSDR: forceSDR)
-                    if let hit = cache[key] { return hit }
-                    let rendered = Self.renderCGImage(
-                        from: boxedPixelBuffer.value,
-                        includeEffects: includeEffects,
-                        forceSDR: forceSDR,
-                        renderer: renderer,
-                        ciContext: context.value
-                    )
-                    if let rendered { cache[key] = rendered }
-                    return rendered
-                }
-                for req in allRequests {
-                    if let size = req.smallSize {
-                        req.completion(Self.renderSmallPicture(
-                            from: boxedPixelBuffer.value, covering: size, renderer: renderer, ciContext: context.value
-                        ), nil)
-                        continue
-                    }
-                    let primary = image(includeEffects: req.includeEffects, forceSDR: req.forceSDR)
-                    let hdr = req.includeHDRPair ? image(includeEffects: req.includeEffects, forceSDR: false) : nil
-                    req.completion(primary, hdr)
-                }
-            }
+            fulfillScreenshotRequests(screenshotRequests, with: boxedPixelBuffer, captureFreezeFrame: captureFreezeFrame)
         }
 
         let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
@@ -704,11 +609,87 @@ final class VideoSampleDelegate: NSObject, AVCaptureVideoDataOutputSampleBufferD
         )
     }
 
+    private func fulfillScreenshotRequests(
+        _ screenshotRequests: [ScreenshotRequest],
+        with pixelBuffer: UncheckedSendableBox<CVPixelBuffer>,
+        captureFreezeFrame: Bool
+    ) {
+        let context = self.ciContext
+        let renderer = self.renderer
+        snapshotQueue.async { [weak self] in
+            var lateFreezeRequests: [ScreenshotRequest] = []
+            if captureFreezeFrame, let self {
+                lateFreezeRequests = self.controlState.withLock { state in
+                    guard state.isFrozen else { return [] }
+                    let pending = state.pendingScreenshots
+                    state.pendingScreenshots.removeAll()
+                    return pending
+                }
+            }
+            let allRequests = screenshotRequests + lateFreezeRequests
+            guard !allRequests.isEmpty else { return }
+            Self.deliverScreenshots(allRequests, from: pixelBuffer.value, renderer: renderer, ciContext: context.value)
+        }
+    }
+
     func captureOutput(
         _ output: AVCaptureOutput,
         didDrop sampleBuffer: CMSampleBuffer,
         from connection: AVCaptureConnection
     ) {
         latencyTracker.recordDroppedFrame()
+    }
+}
+
+// MARK: - Testing
+
+extension VideoSampleDelegate {
+    /// Awaits until any queued render work on `renderQueue` has completed.
+    func drainRenderQueue() async {
+        await withCheckedContinuation { cont in
+            renderQueue.async { cont.resume() }
+        }
+    }
+
+    /// Awaits until any queued snapshot/freeze copy work on `snapshotQueue` has completed.
+    func drainSnapshotQueue() async {
+        await withCheckedContinuation { cont in
+            snapshotQueue.async { cont.resume() }
+        }
+    }
+
+    var hasLastRenderedPixelBuffer: Bool {
+        lastRenderedPixelBufferIdentity != nil
+    }
+
+    var lastRenderedPixelBufferIdentity: ObjectIdentifier? {
+        controlState.withLock { $0.lastRenderedPixelBuffer.map { ObjectIdentifier($0.value) } }
+    }
+
+    /// Runs `body` while the render thread takes no frames, as if it were still busy.
+    func withRenderingHeldForTesting(_ body: () throws -> Void) rethrows {
+        renderTrigger.suspend()
+        defer { renderTrigger.resume() }
+        try body()
+    }
+
+    var frozenPixelBufferIdentity: ObjectIdentifier? {
+        controlState.withLock { $0.frozenPixelBuffer.map { ObjectIdentifier($0.value) } }
+    }
+
+    func seedLastRenderedPixelBufferForTesting(_ buffer: CVPixelBuffer) {
+        let boxed = UncheckedSendableBox(buffer)
+        controlState.withLock { $0.lastRenderedPixelBuffer = boxed }
+    }
+
+    func enqueueForTesting(_ buffer: CVPixelBuffer, arrivalMediaTime: Double = CACurrentMediaTime()) {
+        enqueueLatestForRender(buffer, arrivalMediaTime: arrivalMediaTime)
+    }
+
+    func enqueueAndDrainForTesting(_ buffer: CVPixelBuffer) {
+        let boxed = UncheckedSendableBox(buffer)
+        let slot = MailboxSlot(pixelBuffer: boxed, arrivalMediaTime: CACurrentMediaTime())
+        mailbox.withLock { $0 = slot }
+        drainLatestRenderFrame()
     }
 }

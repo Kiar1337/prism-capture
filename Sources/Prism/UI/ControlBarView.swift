@@ -306,6 +306,7 @@ private struct SourcePopoverButton: View, Equatable {
     let onRefresh: () -> Void
 
     @State private var searchText = ""
+    @Environment(\.colorScheme) private var colorScheme
     @Environment(\.prismAccent) private var prismAccent
 
     nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
@@ -344,6 +345,8 @@ private struct SourcePopoverButton: View, Equatable {
         }
         .layoutPriority(-1)
         .buttonStyle(ToolbarPillButtonStyle(isActive: isPresented))
+        .accessibilityLabel("Capture source")
+        .accessibilityValue(selectedDeviceName)
         .help("Switch capture source, refresh devices, or return to the start screen")
         .popover(
             isPresented: Binding(get: { isPresented }, set: { onSetPresented($0) }),
@@ -416,7 +419,7 @@ private struct SourcePopoverButton: View, Equatable {
 
                                             Text(device.connectionSubtitle)
                                                 .font(.caption2)
-                                                .foregroundStyle(isBottlenecked ? Color.orange : Color.primary.opacity(0.76))
+                                                .foregroundStyle(isBottlenecked ? DesignSurfaceTokens.warningText(for: colorScheme) : Color.primary.opacity(0.76))
                                                 .lineLimit(1)
                                         }
 
@@ -493,6 +496,8 @@ private struct FormatPopoverButton: View, Equatable {
             .fixedSize(horizontal: true, vertical: false)
         }
         .buttonStyle(ContrastedCapsulePillStyle(isActive: isPresented))
+        .accessibilityLabel("Video format")
+        .accessibilityValue(selectedFormatLabel)
         .help(bottleneckStatusMessage ?? "Filter by capture priority (Lowest Latency, Best Quality, Low Bandwidth) and pick resolution, FPS & encoding")
         .popover(
             isPresented: Binding(get: { isPresented }, set: { onSetPresented($0) }),
@@ -525,6 +530,8 @@ private struct AudioLevelMeterView: View {
                 .fill(level > 0.85 ? Color.red : (level > 0.6 ? Color.yellow : Color.green))
                 .frame(width: max(3, 28 * level), height: 5)
         }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("Audio level meter")
         .accessibilityValue(
             engine.selectedAudioDeviceID == nil
                 ? "No input"

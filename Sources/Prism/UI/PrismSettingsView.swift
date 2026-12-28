@@ -1,21 +1,13 @@
 import AppKit
 import SwiftUI
 
-enum SettingsReplayDuration: Int, CaseIterable, Identifiable, Hashable {
-    case sec15 = 15
-    case sec30 = 30
-    case sec60 = 60
-
-    var id: Int { rawValue }
-    var label: String { "\(rawValue)s" }
-}
-
 struct PrismSettingsView: View {
     @Bindable var engine: CaptureEngine
     @Bindable var settings: SettingsModel
     @Binding var appearanceMode: AppearanceMode
     @Binding var accentColor: AccentColorPreference
 
+    @Environment(\.colorScheme) var colorScheme
     @Environment(\.prismAccent) var prismAccent
     @AppStorage("prism.animatedHomeBackdrop") private var animatedHomeBackdrop: Bool = true
     @State var draftCustomBitrate: Int?
@@ -103,7 +95,6 @@ struct PrismSettingsView: View {
                     AnimatedSegmentedControl(
                         options: AppearanceMode.allCases,
                         selection: $appearanceMode,
-                        useCapsule: false,
                         label: { $0.rawValue }
                     )
                     .frame(width: 216)
@@ -141,6 +132,7 @@ struct PrismSettingsView: View {
                             }
                             .buttonStyle(.plain)
                             .accessibilityLabel(option.label)
+                            .accessibilityAddTraits(isSelected ? .isSelected : [])
                             .help(option == .system ? "System (match macOS System Settings accent color)" : "\(option.label) accent override")
                         }
                     }
@@ -283,7 +275,7 @@ struct PrismSettingsView: View {
                 Text("Denied")
             }
             .font(.caption.weight(.semibold))
-            .foregroundStyle(.orange)
+            .foregroundStyle(DesignSurfaceTokens.warningText(for: colorScheme))
         case .unknown:
             HStack(spacing: 4) {
                 Image(systemName: "questionmark.circle")

@@ -15,11 +15,7 @@ extension AudioEngine {
                 if newDefault != state.activeOutputDeviceID || state.audioEngine?.isRunning != true {
                     let newName = Self.stringProperty(selector: kAudioObjectPropertyName, on: newDefault) ?? "unknown"
                     PrismLog.audio.info("Default audio output route changed to \(newName, privacy: .private); rebuilding")
-                    ringBuffer.clear()
-                    resetAdaptiveAudioLatencyLocked(&state)
-                    state.startupRetryCount = 0
-                    resetRebuildBackoffLocked(&state)
-                    scheduleRebuildLocked(&state, delayMs: 80)
+                    resetRouteAndScheduleRebuildLocked(&state, delayMs: 80)
                 }
             }
         }
@@ -33,11 +29,7 @@ extension AudioEngine {
             if state.shouldBeRunning, let uid = state.selectedOutputDeviceUID, Self.deviceID(forUID: uid) == nil {
                 PrismLog.audio.warning("Selected audio output device disconnected; falling back to system default")
                 state.selectedOutputDeviceUID = nil
-                ringBuffer.clear()
-                resetAdaptiveAudioLatencyLocked(&state)
-                state.startupRetryCount = 0
-                resetRebuildBackoffLocked(&state)
-                scheduleRebuildLocked(&state, delayMs: 80)
+                resetRouteAndScheduleRebuildLocked(&state, delayMs: 80)
             }
         }
     }
@@ -175,27 +167,21 @@ extension AudioEngine {
     }
 
     static func defaultOutputDeviceID() -> AudioDeviceID? {
-        var deviceID = AudioDeviceID(kAudioObjectUnknown)
-        var size = UInt32(MemoryLayout<AudioDeviceID>.size)
-        var address = AudioObjectPropertyAddress(
-            mSelector: kAudioHardwarePropertyDefaultOutputDevice,
-            mScope: kAudioObjectPropertyScopeGlobal,
-            mElement: kAudioObjectPropertyElementMain
-        )
-        let status = AudioObjectGetPropertyData(
-            AudioObjectID(kAudioObjectSystemObject),
-            &address,
-            0,
-            nil,
-            &size,
-            &deviceID
-        )
-        guard status == noErr, deviceID != kAudioObjectUnknown else { return nil }
+        guard let deviceID = getProperty(
+            kAudioHardwarePropertyDefaultOutputDevice,
+            on: AudioObjectID(kAudioObjectSystemObject),
+            initial: AudioDeviceID(kAudioObjectUnknown)
+        ), deviceID != kAudioObjectUnknown else {
+            return nil
+        }
         return deviceID
     }
 
     static func deviceID(forUID uid: String) -> AudioDeviceID? {
-        availableOutputDevices().first(where: { $0.id == uid })?.deviceID
+        guard let deviceID = deviceID(forInputUID: uid), outputChannelCount(for: deviceID) > 0 else {
+            return nil
+        }
+        return deviceID
     }
 
     static func deviceID(forInputUID uid: String) -> AudioDeviceID? {
@@ -239,23 +225,12 @@ extension AudioEngine {
     /// Asks CoreAudio for smaller buffers than its default 512 frames. The size belongs to this
     /// process only (other apps keep theirs); a device that refuses keeps its current size.
     static func requestSmallBuffers(on deviceID: AudioDeviceID, preferred: Int) {
-        func read<T>(_ selector: AudioObjectPropertySelector, _ value: T) -> T? {
-            var addr = AudioObjectPropertyAddress(
-                mSelector: selector, mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain
-            )
-            var out = value
-            var size = UInt32(MemoryLayout<T>.size)
-            let status = withUnsafeMutablePointer(to: &out) {
-                AudioObjectGetPropertyData(deviceID, &addr, 0, nil, &size, $0)
-            }
-            return status == noErr ? out : nil
-        }
-        guard let current = read(kAudioDevicePropertyBufferFrameSize, UInt32(0)),
-              let range = read(kAudioDevicePropertyBufferFrameSizeRange, AudioValueRange()),
+        guard let current = getProperty(kAudioDevicePropertyBufferFrameSize, on: deviceID, initial: UInt32(0)),
+              let range = getProperty(kAudioDevicePropertyBufferFrameSizeRange, on: deviceID, initial: AudioValueRange()),
               range.mMinimum >= 1, range.mMaximum >= range.mMinimum, range.mMaximum <= 1_048_576 else {
             return
         }
-        let rate = read(kAudioDevicePropertyNominalSampleRate, Float64(0)) ?? 48_000
+        let rate = getProperty(kAudioDevicePropertyNominalSampleRate, on: deviceID, initial: Float64(0)) ?? 48_000
         let wanted = bufferFrames(
             preferred: preferred,
             sampleRate: rate,
@@ -317,16 +292,33 @@ extension AudioEngine {
         return value as String
     }
 
-    private static func isBluetoothDevice(_ deviceID: AudioDeviceID) -> Bool {
-        var transportType: UInt32 = 0
-        var size = UInt32(MemoryLayout<UInt32>.size)
-        var address = AudioObjectPropertyAddress(
-            mSelector: kAudioDevicePropertyTransportType,
-            mScope: kAudioObjectPropertyScopeGlobal,
+    private static func getProperty<T>(
+        _ selector: AudioObjectPropertySelector,
+        on objectID: AudioObjectID,
+        scope: AudioObjectPropertyScope = kAudioObjectPropertyScopeGlobal,
+        initial: T
+    ) -> T? {
+        var addr = AudioObjectPropertyAddress(
+            mSelector: selector,
+            mScope: scope,
             mElement: kAudioObjectPropertyElementMain
         )
-        let status = AudioObjectGetPropertyData(deviceID, &address, 0, nil, &size, &transportType)
-        guard status == noErr else { return false }
+        var value = initial
+        var size = UInt32(MemoryLayout<T>.size)
+        let status = withUnsafeMutablePointer(to: &value) {
+            AudioObjectGetPropertyData(objectID, &addr, 0, nil, &size, $0)
+        }
+        return status == noErr ? value : nil
+    }
+
+    private static func isBluetoothDevice(_ deviceID: AudioDeviceID) -> Bool {
+        guard let transportType = getProperty(
+            kAudioDevicePropertyTransportType,
+            on: deviceID,
+            initial: UInt32(0)
+        ) else {
+            return false
+        }
         return transportType == kAudioDeviceTransportTypeBluetooth
             || transportType == kAudioDeviceTransportTypeBluetoothLE
     }

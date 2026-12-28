@@ -1,6 +1,7 @@
 import CoreVideo
 import Foundation
 import Metal
+import PrismShaderTypes
 import QuartzCore
 
 extension MetalRenderer {
@@ -154,7 +155,7 @@ extension MetalRenderer {
         configState.withLock { state in
             if state.display.colorSpaceMode.isHDR { return state.display.colorSpaceMode }
             guard state.detectedHDRSignal else { return nil }
-            return state.detectedHDRTransfer == 2 ? .hlg : .hdr10PQ
+            return state.detectedHDRTransfer == PRISM_TRANSFER_HLG ? .hlg : .hdr10PQ
         }
     }
 
@@ -264,27 +265,10 @@ extension MetalRenderer {
         // With VSync on, a source slightly faster than the display makes frames wait in line longer and
         // longer. Leaving out the frame that is one too many keeps the delay down (see VSyncQueueGuard).
         let trackVSyncBuildup = layer.displaySyncEnabled
-        let layerFormat = layer.pixelFormat
-        if trackVSyncBuildup {
-            let shouldTrim = presentStateLock.withLock { st -> Bool in
-                if st.drawableSize != drawableSize {
-                    // Full screen and windows need different lead times, so learn it again.
-                    st.drawableSize = drawableSize
-                    st.queue.startOver(sameSource: true)
-                    st.delayLog.restart(.sizeChanged, at: startMediaTime)
-                }
-                if st.pixelFormat != layerFormat {
-                    if st.pixelFormat != .invalid { st.queue.didSwitchFormat(at: startMediaTime) }
-                    st.pixelFormat = layerFormat
-                }
-                st.delayLog.didArrive(at: frameArrival)
-                guard st.queue.shouldTrim(arrival: frameArrival, now: startMediaTime) else { return false }
-                st.vsyncSkips += 1
-                return true
-            }
-            if shouldTrim {
-                return nil
-            }
+        if trackVSyncBuildup,
+           shouldTrimBeforeRender(layerFormat: layer.pixelFormat, drawableSize: drawableSize,
+                                  frameArrival: frameArrival, startMediaTime: startMediaTime) {
+            return nil
         }
 
         let width = CVPixelBufferGetWidth(pixelBuffer)
@@ -296,24 +280,8 @@ extension MetalRenderer {
         }
 
         return previewPath.withLock { pathState -> Double? in
-            if latestConfig.colorResetGen != pathState.colorCache.renderedColorResetGeneration {
-                pathState.colorCache = ColorDetectionCache(renderedColorResetGeneration: latestConfig.colorResetGen)
-                pathState.lastDrawnConfig = nil
-            }
-
-            if width != pathState.colorCache.lastMatrixWidth
-                || height != pathState.colorCache.lastMatrixHeight
-                || pixelFormat != pathState.colorCache.lastMatrixPixelFormat {
-                pathState.colorCache.lastMatrixWidth = width
-                pathState.colorCache.lastMatrixHeight = height
-                pathState.colorCache.lastMatrixPixelFormat = pixelFormat
-                pathState.colorCache.checkCounter = 0
-                pathState.colorCache.lastObservedMatrixMode = nil
-                pathState.colorCache.lastObservedPrimariesMode = nil
-                pathState.colorCache.lastObservedTransferMode = nil
-                pathState.colorCache.lastObservedChromaOffset = nil
-                pathState.passState.hasPrevious = false
-            }
+            syncColorCache(colorResetGen: latestConfig.colorResetGen, width: width, height: height,
+                           pixelFormat: pixelFormat, pathState: &pathState)
 
             // Acquire CAMetalDrawable as late as possible (after Stage A unpack + Stage A2 halation)
             // so the drawable is never held during setup or offscreen prepasses.
@@ -350,7 +318,7 @@ extension MetalRenderer {
                 colorCache: &pathState.colorCache
             )
 
-            let detectedP3 = (!resolvedColor.isHDR && resolvedColor.primaries == 1)
+            let detectedP3 = (!resolvedColor.isHDR && resolvedColor.primaries == PRISM_PRIMARIES_P3)
             if resolvedColor.isHDR != latestConfig.prevDetectedHDR
                 || resolvedColor.transfer != latestConfig.prevDetectedTransfer
                 || detectedP3 != latestConfig.prevDetectedDisplayP3 {
@@ -391,52 +359,16 @@ extension MetalRenderer {
             }
             semaphoreTransferred = true
 
-            if trackVSyncBuildup {
-                let commitNow = CACurrentMediaTime()
-                let decision = presentStateLock.withLock { st -> (isTooLate: Bool, probe: (time: Double, refresh: Double)?) in
-                    if st.queue.missesDeadline(arrival: frameArrival, now: commitNow) {
-                        st.vsyncSkips += 1
-                        return (true, nil)
-                    }
-                    st.queue.didCommit(arrival: frameArrival, now: commitNow)
-                    let probe = st.queue.nextProbe(now: commitNow).map { ($0, st.queue.refreshSeconds) }
-                    return (false, probe)
-                }
-                if decision.isTooLate {
-                    // Still rendered, because effects such as ghosting build on the previous frame; just not shown.
-                    commandBuffer.commit()
-                    CVMetalTextureCacheFlush(pathState.textureCache, 0)
-                    return nil
-                }
-                if let probe = decision.probe {
-                    let presentLock = presentStateLock
-                    presentProbe?.send(at: probe.time, refresh: probe.refresh) { sentAt, shownAt in
-                        presentLock.withLock { $0.queue.didProbe(sentAt: sentAt, shownAt: shownAt) }
-                    }
-                }
+            guard commitAndTrackPresentation(
+                commandBuffer: commandBuffer,
+                drawable: drawable,
+                frameArrival: frameArrival,
+                trackVSyncBuildup: trackVSyncBuildup,
+                pathState: &pathState,
+                onPresented: onPresented
+            ) else {
+                return nil
             }
-            if trackVSyncBuildup || onPresented != nil {
-                let presentLock = presentStateLock
-                drawable.addPresentedHandler { presentedDrawable in
-                    let shownAt = presentedDrawable.presentedTime
-                    if trackVSyncBuildup {
-                        presentLock.withLock { st in
-                            st.queue.didShow(arrival: frameArrival, shownAt: shownAt)
-                            st.delayLog.didShow(
-                                arrival: frameArrival, shownAt: shownAt, refresh: st.queue.refreshSeconds
-                            )
-                        }
-                    }
-                    onPresented?(shownAt, frameArrival)
-                }
-            }
-
-            commandBuffer.present(drawable)
-            commandBuffer.commit()
-
-            // Flush unused entries every frame so completed CVPixelBuffers return immediately
-            // to AVCaptureVideoDataOutput's IOSurface pool (active frame stays pinned until GPU completes).
-            CVMetalTextureCacheFlush(pathState.textureCache, 0)
 
             let encodeElapsed = CFAbsoluteTimeGetCurrent() - startTime
             let shouldLogFirst = hasLoggedFirstPreviewFrame.withLock { logged -> Bool in
@@ -451,5 +383,116 @@ extension MetalRenderer {
             }
             return encodeElapsed
         }
+    }
+
+    private func shouldTrimBeforeRender(
+        layerFormat: MTLPixelFormat,
+        drawableSize: CGSize,
+        frameArrival: Double,
+        startMediaTime: Double
+    ) -> Bool {
+        presentStateLock.withLock { st -> Bool in
+            if st.drawableSize != drawableSize {
+                // Full screen and windows need different lead times, so learn it again.
+                st.drawableSize = drawableSize
+                st.queue.startOver(sameSource: true)
+                st.delayLog.restart(.sizeChanged, at: startMediaTime)
+            }
+            if st.pixelFormat != layerFormat {
+                if st.pixelFormat != .invalid { st.queue.didSwitchFormat(at: startMediaTime) }
+                st.pixelFormat = layerFormat
+            }
+            st.delayLog.didArrive(at: frameArrival)
+            guard st.queue.shouldTrim(arrival: frameArrival, now: startMediaTime) else { return false }
+            st.vsyncSkips += 1
+            return true
+        }
+    }
+
+    private func syncColorCache(
+        colorResetGen: UInt64,
+        width: Int,
+        height: Int,
+        pixelFormat: OSType,
+        pathState: inout RenderPathState
+    ) {
+        if colorResetGen != pathState.colorCache.renderedColorResetGeneration {
+            pathState.colorCache = ColorDetectionCache(renderedColorResetGeneration: colorResetGen)
+            pathState.lastDrawnConfig = nil
+        }
+
+        if width != pathState.colorCache.lastMatrixWidth
+            || height != pathState.colorCache.lastMatrixHeight
+            || pixelFormat != pathState.colorCache.lastMatrixPixelFormat {
+            pathState.colorCache.lastMatrixWidth = width
+            pathState.colorCache.lastMatrixHeight = height
+            pathState.colorCache.lastMatrixPixelFormat = pixelFormat
+            pathState.colorCache.checkCounter = 0
+            pathState.colorCache.shouldInspectChroma = true
+            pathState.colorCache.lastObservedMatrixMode = nil
+            pathState.colorCache.lastObservedPrimariesMode = nil
+            pathState.colorCache.lastObservedTransferMode = nil
+            pathState.colorCache.lastObservedChromaOffset = nil
+            pathState.passState.hasPrevious = false
+        }
+    }
+
+    /// Commits `commandBuffer`, tracks VSync presentation/probes, and flushes the texture cache.
+    /// Returns `false` if the frame missed its VSync deadline and was committed without presenting.
+    private func commitAndTrackPresentation(
+        commandBuffer: MTLCommandBuffer,
+        drawable: CAMetalDrawable,
+        frameArrival: Double,
+        trackVSyncBuildup: Bool,
+        pathState: inout RenderPathState,
+        onPresented: (@Sendable (_ presentedTime: Double, _ arrivalTime: Double) -> Void)?
+    ) -> Bool {
+        if trackVSyncBuildup {
+            let commitNow = CACurrentMediaTime()
+            let decision = presentStateLock.withLock { st -> (isTooLate: Bool, probe: (time: Double, refresh: Double)?) in
+                if st.queue.missesDeadline(arrival: frameArrival, now: commitNow) {
+                    st.vsyncSkips += 1
+                    return (true, nil)
+                }
+                st.queue.didCommit(arrival: frameArrival, now: commitNow)
+                let probe = st.queue.nextProbe(now: commitNow).map { ($0, st.queue.refreshSeconds) }
+                return (false, probe)
+            }
+            if decision.isTooLate {
+                // Still rendered, because effects such as ghosting build on the previous frame; just not shown.
+                commandBuffer.commit()
+                CVMetalTextureCacheFlush(pathState.textureCache, 0)
+                return false
+            }
+            if let probe = decision.probe {
+                let presentLock = presentStateLock
+                presentProbe?.send(at: probe.time, refresh: probe.refresh) { sentAt, shownAt in
+                    presentLock.withLock { $0.queue.didProbe(sentAt: sentAt, shownAt: shownAt) }
+                }
+            }
+        }
+        if trackVSyncBuildup || onPresented != nil {
+            let presentLock = presentStateLock
+            drawable.addPresentedHandler { presentedDrawable in
+                let shownAt = presentedDrawable.presentedTime
+                if trackVSyncBuildup {
+                    presentLock.withLock { st in
+                        st.queue.didShow(arrival: frameArrival, shownAt: shownAt)
+                        st.delayLog.didShow(
+                            arrival: frameArrival, shownAt: shownAt, refresh: st.queue.refreshSeconds
+                        )
+                    }
+                }
+                onPresented?(shownAt, frameArrival)
+            }
+        }
+
+        commandBuffer.present(drawable)
+        commandBuffer.commit()
+
+        // Flush unused entries every frame so completed CVPixelBuffers return immediately
+        // to AVCaptureVideoDataOutput's IOSurface pool (active frame stays pinned until GPU completes).
+        CVMetalTextureCacheFlush(pathState.textureCache, 0)
+        return true
     }
 }

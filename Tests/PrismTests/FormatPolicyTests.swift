@@ -333,7 +333,7 @@ extension PrismTests {
         #expect(inferred == .continuityCamera)
     }
 
-    @Test("T14 regression: BandwidthMonitor does not downgrade healthy steady 30 fps sources on fast USB links")
+    @Test("BandwidthMonitor does not downgrade healthy steady 30 fps sources on fast USB links")
     func bandwidthMonitorDoesNotDowngradeHealthy30FPSSource() {
         var monitor = BandwidthMonitor()
         let t0 = Date(timeIntervalSince1970: 1_000)

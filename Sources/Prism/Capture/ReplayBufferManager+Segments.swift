@@ -2,7 +2,6 @@ import AVFoundation
 import CoreMedia
 import Foundation
 import os
-import VideoToolbox
 
 extension ReplayBufferManager {
     // MARK: - Video Segment Writer (writerQueue only)
@@ -40,6 +39,17 @@ extension ReplayBufferManager {
         )
     }
 
+    /// Rotates before appending when the active segment reaches `segmentDurationSeconds`, so the
+    /// incoming frame starts the next segment cleanly and segments stay contiguous.
+    private func rotateIfSegmentExpiredLocked(at pts: CMTime, state: WriterState) {
+        dispatchPrecondition(condition: .onQueue(writerQueue))
+        if let seg = state.activeSegment,
+           seg.writer.status == .writing, seg.startPTS.isValid,
+           CMTimeGetSeconds(CMTimeSubtract(pts, seg.startPTS)) >= segmentDurationSeconds {
+            rotateActiveSegmentLocked(boundary: pts, completion: nil, state: state)
+        }
+    }
+
     func handleVideoSampleLocked(_ sampleBuffer: CMSampleBuffer, state: WriterState) {
         dispatchPrecondition(condition: .onQueue(writerQueue))
         let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
@@ -49,13 +59,7 @@ extension ReplayBufferManager {
             state.sourceFormat = Self.sourceFormat(of: pixelBuffer)
         }
 
-        // Rotate before appending, so this frame is the next segment's first frame and the old
-        // segment ends exactly where the new one starts (segments stay contiguous).
-        if let seg = state.activeSegment,
-           seg.writer.status == .writing, seg.startPTS.isValid,
-           CMTimeGetSeconds(CMTimeSubtract(pts, seg.startPTS)) >= segmentDurationSeconds {
-            rotateActiveSegmentLocked(boundary: pts, completion: nil, state: state)
-        }
+        rotateIfSegmentExpiredLocked(at: pts, state: state)
 
         if state.activeSegment == nil {
             activateNextSegmentLocked(state: state)
@@ -102,11 +106,7 @@ extension ReplayBufferManager {
         dispatchPrecondition(condition: .onQueue(writerQueue))
         guard pts.isValid else { return false }
 
-        if let seg = state.activeSegment,
-           seg.writer.status == .writing, seg.startPTS.isValid,
-           CMTimeGetSeconds(CMTimeSubtract(pts, seg.startPTS)) >= segmentDurationSeconds {
-            rotateActiveSegmentLocked(boundary: pts, completion: nil, state: state)
-        }
+        rotateIfSegmentExpiredLocked(at: pts, state: state)
 
         if state.activeSegment == nil {
             activateNextSegmentLocked(state: state)
@@ -145,64 +145,15 @@ extension ReplayBufferManager {
         ) { [weak self] success in
             guard let self else { return }
             self.writerState.async { [weak self] state in
-                guard let self else { return }
-                let targetSegment = boxedSegment.value
-                defer {
-                    self.fastState.withLock { fast in
-                        if fast.ingressGeneration == ingressGeneration {
-                            fast.pendingVideoFrames = max(0, fast.pendingVideoFrames - 1)
-                        }
-                    }
-                    targetSegment.inFlightGPUFrames = max(0, targetSegment.inFlightGPUFrames - 1)
-                    if targetSegment.inFlightGPUFrames == 0,
-                       targetSegment.pendingFinalization != nil,
-                       !targetSegment.isCancelled {
-                        self.finalizeSegmentLocked(targetSegment, state: state)
-                    }
-                }
-                guard success else {
-                    if targetSegment.generation == state.sessionGeneration,
-                       self.fastState.withLock({ $0.isArmed }) {
-                        self.noteDrop(.gpuFailed)
-                    }
-                    return
-                }
-                guard targetSegment.generation == state.sessionGeneration,
-                      !targetSegment.isCancelled,
-                      self.fastState.withLock({ $0.isArmed }),
-                      targetSegment.writer.status == .writing,
-                      let pSink = targetSegment.pixelSink else {
-                    if targetSegment.generation == state.sessionGeneration,
-                       self.fastState.withLock({ $0.isArmed }) {
-                        self.noteDrop(.writerMismatch)
-                    }
-                    return
-                }
-                if let fin = targetSegment.pendingFinalization, pts >= fin.boundary {
-                    self.noteDrop(.writerMismatch)
-                    return
-                }
-                if targetSegment.lastVideoPTS.isValid, pts <= targetSegment.lastVideoPTS {
-                    self.noteDrop(.nonMonotonicPTS)
-                    return
-                }
-                do {
-                    if try pSink.appendImmediately(boxedRendered.value, with: pts) {
-                        state.consecutiveSegmentFailures = 0
-                        targetSegment.lastVideoPTS = pts
-                        if duration.isValid, duration.isNumeric, duration > .zero {
-                            targetSegment.lastVideoDuration = duration
-                        }
-                        if targetSegment === state.activeSegment {
-                            self.prepareSpareIfJoinIsNearLocked(pts: pts, state: state)
-                        }
-                    } else {
-                        self.noteDrop(.encoderBackpressure)
-                    }
-                } catch {
-                    self.cancelSegmentLocked(targetSegment, state: state)
-                    self.recordSegmentFailureLocked(state: state)
-                }
+                self?.finishProcessedFrameLocked(
+                    success: success,
+                    renderedBuffer: boxedRendered.value,
+                    segment: boxedSegment.value,
+                    pts: pts,
+                    duration: duration,
+                    ingressGeneration: ingressGeneration,
+                    state: state
+                )
             }
         }
         if submitted {
@@ -222,6 +173,74 @@ extension ReplayBufferManager {
             noteDrop(.gpuFailed)
         }
         return submitted
+    }
+
+    private func finishProcessedFrameLocked(
+        success: Bool,
+        renderedBuffer: CVPixelBuffer,
+        segment targetSegment: ActiveSegment,
+        pts: CMTime,
+        duration: CMTime,
+        ingressGeneration: UInt64,
+        state: WriterState
+    ) {
+        dispatchPrecondition(condition: .onQueue(writerQueue))
+        defer {
+            fastState.withLock { fast in
+                if fast.ingressGeneration == ingressGeneration {
+                    fast.pendingVideoFrames = max(0, fast.pendingVideoFrames - 1)
+                }
+            }
+            targetSegment.inFlightGPUFrames = max(0, targetSegment.inFlightGPUFrames - 1)
+            if targetSegment.inFlightGPUFrames == 0,
+               targetSegment.pendingFinalization != nil,
+               !targetSegment.isCancelled {
+                finalizeSegmentLocked(targetSegment, state: state)
+            }
+        }
+        guard success else {
+            if targetSegment.generation == state.sessionGeneration,
+               fastState.withLock({ $0.isArmed }) {
+                noteDrop(.gpuFailed)
+            }
+            return
+        }
+        guard targetSegment.generation == state.sessionGeneration,
+              !targetSegment.isCancelled,
+              fastState.withLock({ $0.isArmed }),
+              targetSegment.writer.status == .writing,
+              let pSink = targetSegment.pixelSink else {
+            if targetSegment.generation == state.sessionGeneration,
+               fastState.withLock({ $0.isArmed }) {
+                noteDrop(.writerMismatch)
+            }
+            return
+        }
+        if let fin = targetSegment.pendingFinalization, pts >= fin.boundary {
+            noteDrop(.writerMismatch)
+            return
+        }
+        if targetSegment.lastVideoPTS.isValid, pts <= targetSegment.lastVideoPTS {
+            noteDrop(.nonMonotonicPTS)
+            return
+        }
+        do {
+            if try pSink.appendImmediately(renderedBuffer, with: pts) {
+                state.consecutiveSegmentFailures = 0
+                targetSegment.lastVideoPTS = pts
+                if duration.isValid, duration.isNumeric, duration > .zero {
+                    targetSegment.lastVideoDuration = duration
+                }
+                if targetSegment === state.activeSegment {
+                    prepareSpareIfJoinIsNearLocked(pts: pts, state: state)
+                }
+            } else {
+                noteDrop(.encoderBackpressure)
+            }
+        } catch {
+            cancelSegmentLocked(targetSegment, state: state)
+            recordSegmentFailureLocked(state: state)
+        }
     }
 
     /// Ensures the segment's underlying `AVAssetWriter` is in `.writing` state (populating pools)
@@ -363,28 +382,11 @@ extension ReplayBufferManager {
         let isProcessedHDR = state.includeEffects && isHDR
         let useTenBit = state.includeEffects ? isProcessedHDR : (state.sourceFormat?.isTenBit ?? false)
         let effectiveCodec = RecordingManager.resolvedCodec(for: state.codec, isHDR: isHDR || useTenBit)
-        let codecType: AVVideoCodecType = (effectiveCodec == .hevc) ? .hevc : .h264
-
-        var compression: [String: Any] = [
-            AVVideoAverageBitRateKey: state.bitrateMbps * 1_000_000,
-            AVVideoExpectedSourceFrameRateKey: 60,
-            AVVideoMaxKeyFrameIntervalKey: 60,
-            AVVideoAllowFrameReorderingKey: false
-        ]
-        if effectiveCodec == .hevc, useTenBit {
-            compression[AVVideoProfileLevelKey] = kVTProfileLevel_HEVC_Main10_AutoLevel as String
-        }
-
         let segWidth = state.includeEffects ? state.processedWidth : (state.sourceFormat?.width ?? state.processedWidth)
         let segHeight = state.includeEffects ? state.processedHeight : (state.sourceFormat?.height ?? state.processedHeight)
-        var videoSettings: [String: Any] = [
-            AVVideoCodecKey: codecType,
-            AVVideoWidthKey: segWidth,
-            AVVideoHeightKey: segHeight,
-            AVVideoCompressionPropertiesKey: compression
-        ]
+        let colorProperties: [String: Any]?
         if state.includeEffects {
-            videoSettings[AVVideoColorPropertiesKey] = isProcessedHDR
+            colorProperties = isProcessedHDR
                 ? RecordingManager.videoColorProperties(for: .hdr10PQ)
                 : RecordingManager.videoColorProperties(
                     for: state.colorSpaceMode,
@@ -392,9 +394,20 @@ extension ReplayBufferManager {
                     detectedHDRMode: state.detectedHDRMode,
                     displayP3SignalDetected: state.displayP3SignalDetected
                 )
-        } else if let colorProperties = state.sourceFormat?.colorProperties {
-            videoSettings[AVVideoColorPropertiesKey] = colorProperties
+        } else {
+            colorProperties = state.sourceFormat?.colorProperties
         }
+        let videoSettings = RecordingManager.makeVideoSettings(
+            codec: effectiveCodec,
+            width: segWidth,
+            height: segHeight,
+            bitrateBitsPerSecond: state.bitrateMbps * 1_000_000,
+            useTenBitHEVC: useTenBit,
+            includeH264HighProfile: false,
+            expectedFrameRate: 60,
+            maxKeyFrameInterval: 60,
+            colorProperties: colorProperties
+        )
 
         return SegmentSpec(
             url: url,

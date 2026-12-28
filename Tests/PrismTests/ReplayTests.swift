@@ -7,6 +7,7 @@ import QuartzCore
 import Testing
 @testable import Prism
 
+
 extension PrismVideoEncoderTests {
     @Test("ReplayBufferManager selects recent segments, deduplicates URLs, and saves valid MP4 replays")
     func replayBufferSegmentSelectionAndExport() async throws {
@@ -274,173 +275,7 @@ extension PrismVideoEncoderTests {
         }
         #expect(!replay.hasActiveExport)
     }
-}
 
-extension PrismTests {
-    @Test("Replay stale directory sweep removes dead old sessions and preserves live or recent ones")
-    func replayStaleDirectorySweep() throws {
-        let fm = FileManager.default
-        let tmpRoot = fm.temporaryDirectory.appendingPathComponent("PrismSweepTest-\(UUID().uuidString)", isDirectory: true)
-        let replayRoot = tmpRoot.appendingPathComponent("PrismReplay", isDirectory: true)
-        defer { try? fm.removeItem(at: tmpRoot) }
-
-        let deadOldDir = replayRoot.appendingPathComponent("dead-old", isDirectory: true)
-        let aliveOldDir = replayRoot.appendingPathComponent("alive-old", isDirectory: true)
-        let recentDir = replayRoot.appendingPathComponent("recent", isDirectory: true)
-        let oldExportDir = tmpRoot.appendingPathComponent("PrismReplayExport-old", isDirectory: true)
-
-        for dir in [deadOldDir, aliveOldDir, recentDir, oldExportDir] {
-            try fm.createDirectory(at: dir, withIntermediateDirectories: true)
-        }
-        // Write our own PID to aliveOldDir so liveness check keeps it even when aged.
-        try "\(ProcessInfo.processInfo.processIdentifier)".write(
-            to: aliveOldDir.appendingPathComponent("owner.pid"),
-            atomically: true,
-            encoding: .utf8
-        )
-        let twoHoursAgo = Date().addingTimeInterval(-7200)
-        for dir in [deadOldDir, aliveOldDir, oldExportDir] {
-            try fm.setAttributes([.modificationDate: twoHoursAgo], ofItemAtPath: dir.path)
-            if let children = try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil) {
-                for child in children {
-                    try fm.setAttributes([.modificationDate: twoHoursAgo], ofItemAtPath: child.path)
-                }
-            }
-        }
-
-        ReplayBufferManager.sweepStaleReplayDirectories(
-            excluding: nil,
-            maxAgeSeconds: 3600,
-            baseDirectory: tmpRoot
-        )
-
-        #expect(!fm.fileExists(atPath: deadOldDir.path))
-        #expect(!fm.fileExists(atPath: oldExportDir.path))
-        #expect(fm.fileExists(atPath: aliveOldDir.path))
-        #expect(fm.fileExists(atPath: recentDir.path))
-    }
-
-    @Test("Critical memory pressure suspends Instant Replay for session and auto-resumes after stable normal pressure")
-    @MainActor
-    func criticalMemoryPressureSuspendsAndResumesInstantReplay() async {
-        let engine = CaptureEngine()
-        engine.replayBufferEnabled = false
-        engine.handleMemoryPressureEvent(.critical)
-        #expect(!engine.isReplaySuspendedForMemoryPressure)
-        #expect(engine.notices.isEmpty)
-
-        // Critical pressure suspends replay without overwriting the saved preference.
-        engine.replayBufferEnabled = true
-        engine.handleMemoryPressureEvent(.critical)
-        #expect(engine.replayBufferEnabled)
-        #expect(engine.isReplaySuspendedForMemoryPressure)
-        #expect(engine.notices.contains { $0.source == .replay && $0.severity == .warning && $0.message.localizedCaseInsensitiveContains("memory pressure") })
-
-        // Pressing Save Instant Replay while paused posts an explanatory notice instead of doing nothing silently.
-        engine.clearNotices(for: .replay)
-        engine.saveInstantReplay()
-        #expect(engine.notices.contains { $0.source == .replay && $0.severity == .warning && $0.message.localizedCaseInsensitiveContains("paused") })
-
-        // A warning event during the normal recovery window cancels auto-resume.
-        engine.handleMemoryPressureEvent(.normal, recoveryDelay: .milliseconds(80))
-        engine.handleMemoryPressureEvent(.warning)
-        try? await Task.sleep(for: .milliseconds(120))
-        #expect(engine.isReplaySuspendedForMemoryPressure)
-
-        // Sustained normal pressure resumes Instant Replay and posts an info notice.
-        engine.handleMemoryPressureEvent(.normal, recoveryDelay: .milliseconds(40))
-        #expect(await waitUntil {
-            await MainActor.run { !engine.isReplaySuspendedForMemoryPressure }
-        })
-        #expect(engine.replayBufferEnabled)
-        #expect(engine.notices.contains { $0.source == .replay && $0.severity == .info && $0.message.localizedCaseInsensitiveContains("resumed") })
-    }
-
-    @Test("S4 regression: replay restart requested during an active save is deferred until save completion")
-    @MainActor
-    func replayRestartDuringActiveSaveIsDeferredUntilCompletion() async {
-        let engine = CaptureEngine()
-        // Arm the preference while stopped so replayBufferManager stays idle until the deferred restart runs.
-        engine.replayBufferEnabled = true
-        engine.isRunning = true
-        engine.isReplayBufferActive = true
-        engine.isSavingReplay = true
-
-        // Simulate an HDR signal switch triggering a forced replay restart while saveReplay is in flight.
-        engine.isHDRSignalDetected = true
-        engine.syncReplayBufferState(forceRestart: true)
-        #expect(engine.pendingReplayRestartAfterSave == true)
-        #expect(!engine.replayBufferManager.isArmed, "Must not tear down/restart replay buffer while save is in flight")
-
-        // Once the in-flight save completes, the deferred restart executes automatically.
-        let dummyURL = FileManager.default.temporaryDirectory.appendingPathComponent("prism-s4-test.mp4")
-        engine.finishInstantReplaySave(.success(dummyURL))
-        #expect(!engine.isSavingReplay)
-        #expect(!engine.pendingReplayRestartAfterSave)
-        #expect(engine.replayBufferManager.isArmed, "Deferred replay restart must run once the save finishes")
-
-        // Clean up background replay session.
-        engine.replayBufferEnabled = false
-        engine.isRunning = false
-        #expect(!engine.replayBufferManager.isArmed)
-    }
-
-    @Test("T11 regression: stopSession, turning Replay off, and memory pressure defer teardown while a Replay save is in flight")
-    @MainActor
-    func replaySaveSurvivesStopDisarmAndDefersTeardown() {
-        let engine = CaptureEngine()
-        engine.isRunning = true
-        engine.replayBufferEnabled = true
-        engine.isReplayBufferActive = true
-        engine.isSavingReplay = true
-
-        // Turning Replay off during an active save must NOT call stop() immediately — it defers until save finishes.
-        engine.replayBufferEnabled = false
-        #expect(engine.pendingReplayStopAfterSave == true)
-        #expect(!engine.isReplayBufferActive)
-
-        // Going Home during an active save also preserves the deferred stop.
-        engine.stopSession()
-        #expect(engine.pendingReplayStopAfterSave == true)
-
-        // Finishing the save clears the deferred flag cleanly.
-        let dummyURL = FileManager.default.temporaryDirectory.appendingPathComponent("prism-t11-test.mp4")
-        engine.finishInstantReplaySave(.success(dummyURL))
-        #expect(!engine.isSavingReplay)
-        #expect(!engine.pendingReplayStopAfterSave)
-    }
-
-    @Test("T5 & T12 regression: stopping an empty recording posts an error notice, and switching source cancels pending HDR split")
-    @MainActor
-    func emptyStopPostsErrorAndDeviceSwitchCancelsHDRSplit() async {
-        let engine = CaptureEngine()
-        let tempDir = FileManager.default.temporaryDirectory
-            .appendingPathComponent("prism-t5-t12-\(UUID().uuidString)", isDirectory: true)
-        try? FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: tempDir) }
-
-        engine.isRunning = true
-        engine.recordingConfig.customDirectory = tempDir
-        engine.recordingConfig.includeAudio = false
-        engine.startRecording()
-        await engine.recordingManager.drainWriteQueue()
-
-        // Stopping before any frame arrives returns nil -> T5 requires an error notice.
-        engine.stopRecording()
-        #expect(await waitUntil {
-            await MainActor.run { !engine.isFinalizingRecording }
-        })
-        #expect(engine.notices.contains { $0.source == .recording && $0.severity == .error })
-
-        // T12: switching away (going Home / selecting nil) during a pending HDR split cancels the split restart.
-        engine.isSplittingRecordingForHDR = true
-        engine.cancelPendingHDRSplitRestart = false
-        engine.selectVideoDevice(id: nil)
-        #expect(engine.cancelPendingHDRSplitRestart == true)
-    }
-}
-
-extension PrismVideoEncoderTests {
     @Test("ReplayBufferManager renders processed GPU frames when includeEffectsInRecordings is enabled")
     func replayBufferProcessedFramesEndToEnd() async throws {
         let renderer = try #require(MetalRenderer())
@@ -516,92 +351,7 @@ extension PrismVideoEncoderTests {
             manager.stop { cont.resume() }
         }
     }
-}
 
-extension PrismTests {
-    @Test("ReplayBufferManager audio encoder ignores stray mismatched-format PCM buffers instead of failing with -12737")
-    func replayBufferAudioEncoderFiltersMismatchedPCMFormat() async throws {
-        func makePCM(asbd: AudioStreamBasicDescription, sampleCount: Int, byteCount: Int, pts: CMTime) throws -> CMSampleBuffer {
-            var mutableASBD = asbd
-            var fmt: CMAudioFormatDescription?
-            #expect(CMAudioFormatDescriptionCreate(
-                allocator: kCFAllocatorDefault,
-                asbd: &mutableASBD,
-                layoutSize: 0,
-                layout: nil,
-                magicCookieSize: 0,
-                magicCookie: nil,
-                extensions: nil,
-                formatDescriptionOut: &fmt
-            ) == noErr)
-            var block: CMBlockBuffer?
-            #expect(CMBlockBufferCreateWithMemoryBlock(
-                allocator: kCFAllocatorDefault,
-                memoryBlock: nil,
-                blockLength: byteCount,
-                blockAllocator: kCFAllocatorDefault,
-                customBlockSource: nil,
-                offsetToData: 0,
-                dataLength: byteCount,
-                flags: 0,
-                blockBufferOut: &block
-            ) == kCMBlockBufferNoErr)
-            var sb: CMSampleBuffer?
-            #expect(CMAudioSampleBufferCreateReadyWithPacketDescriptions(
-                allocator: kCFAllocatorDefault,
-                dataBuffer: try #require(block),
-                formatDescription: try #require(fmt),
-                sampleCount: sampleCount,
-                presentationTimeStamp: pts,
-                packetDescriptions: nil,
-                sampleBufferOut: &sb
-            ) == noErr)
-            return try #require(sb)
-        }
-
-        let interleaved = AudioStreamBasicDescription(
-            mSampleRate: 48_000, mFormatID: kAudioFormatLinearPCM,
-            mFormatFlags: kAudioFormatFlagIsSignedInteger | kAudioFormatFlagIsPacked,
-            mBytesPerPacket: 4, mFramesPerPacket: 1, mBytesPerFrame: 4,
-            mChannelsPerFrame: 2, mBitsPerChannel: 16, mReserved: 0
-        )
-        let planar = AudioStreamBasicDescription(
-            mSampleRate: 48_000, mFormatID: kAudioFormatLinearPCM,
-            mFormatFlags: kAudioFormatFlagIsSignedInteger | kAudioFormatFlagIsPacked | kAudioFormatFlagIsNonInterleaved,
-            mBytesPerPacket: 2, mFramesPerPacket: 1, mBytesPerFrame: 2,
-            mChannelsPerFrame: 2, mBitsPerChannel: 16, mReserved: 0
-        )
-
-        var buffers: [CMSampleBuffer] = [
-            try makePCM(asbd: planar, sampleCount: 1024, byteCount: 1024 * 4, pts: CMTime(value: 0, timescale: 48_000))
-        ]
-        for i in 1..<8 {
-            buffers.append(
-                try makePCM(
-                    asbd: interleaved,
-                    sampleCount: 1024,
-                    byteCount: 1024 * 4,
-                    pts: CMTime(value: CMTimeValue(i * 1024), timescale: 48_000)
-                )
-            )
-        }
-
-        let outURL = FileManager.default.temporaryDirectory
-            .appendingPathComponent("prism-audio-filter-\(UUID().uuidString).m4a")
-        defer { try? FileManager.default.removeItem(at: outURL) }
-
-        let issue = await ReplayBufferManager.encodeAudioTrack(
-            buffers,
-            start: .zero,
-            end: CMTime(value: 8 * 1024, timescale: 48_000),
-            to: outURL
-        )
-        #expect(issue == nil)
-        #expect(FileManager.default.fileExists(atPath: outURL.path))
-    }
-}
-
-extension PrismVideoEncoderTests {
     @Test(
         "ReplayBufferManager drains in-flight GPU frames across joins without writer-mismatch drops and tracks drop counts",
         .tags(.realtime)
@@ -948,7 +698,7 @@ extension PrismVideoEncoderTests {
         return (missingFrames, maxGapMs, worstTime)
     }
 
-    @Test("Y1 & Y2 regression: Instant Replay audio stays within 1 ms across leading buffers, trims, late starts, mid-clip gaps, skipped formats, and matches recording elst/sgpd atoms")
+    @Test("Instant Replay audio stays within 1 ms across leading buffers, trims, late starts, mid-clip gaps, skipped formats, and matches recording elst/sgpd atoms")
     func replayAudioSyncAndMP4PrimingAtoms() async throws {
         let tempDir = FileManager.default.temporaryDirectory
             .appendingPathComponent("PrismReplaySyncTest-\(UUID().uuidString)", isDirectory: true)
@@ -1414,7 +1164,7 @@ extension PrismVideoEncoderTests {
         #expect(hdrExts?[kCVImageBufferTransferFunctionKey as String] as? String == (kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ as String))
     }
 
-    @Test("Z1 regression: steady tone with audio timestamps wobbling up to 3 ms saves with zero audible ticks")
+    @Test("Steady tone with audio timestamps wobbling up to 3 ms saves with zero audible ticks")
     func replayAudioWobblingTimestampsProducesNoTicks() async throws {
         let tempDir = FileManager.default.temporaryDirectory
             .appendingPathComponent("PrismReplayWobbleTest-\(UUID().uuidString)", isDirectory: true)
@@ -1667,11 +1417,266 @@ extension PrismVideoEncoderTests {
         }
         return (nil, false)
     }
+
+    @Test("Processed Instant Replay restarts as Display P3 once Auto detects a P3 source", .tags(.realtime))
+    @MainActor
+    func processedReplayFollowsDetectedDisplayP3() async throws {
+        let engine = CaptureEngine()
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("prism-r16-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let layer = CAMetalLayer()
+        layer.drawableSize = CGSize(width: 64, height: 64)
+        engine.renderer?.attach(metalLayer: layer)
+        var config = RecordingConfig()
+        config.includeEffectsInRecordings = true
+        config.codec = .hevc
+        config.customDirectory = directory
+        engine.recordingConfig = config
+        let output = AVCaptureVideoDataOutput()
+        let connection = AVCaptureConnection(inputPorts: [], output: output)
+
+        // The buffer starts before the first frame, as it does after a source switch.
+        engine.isRunning = true
+        engine.replayBufferEnabled = true
+        var index: Int64 = 0
+        func feed(_ count: Int, until done: () -> Bool = { false }) async throws {
+            for _ in 0..<count where !done() {
+                let sample = try PrismTests.makeSwitchSample(width: 640, height: 360, index: index, primaries: kCVImageBufferColorPrimaries_P3_D65)
+                index += 1
+                engine.videoDelegate.captureOutput(output, didOutput: sample, from: connection)
+                try await Task.sleep(for: .milliseconds(16))
+            }
+        }
+        try await feed(600) { engine.isDisplayP3SignalDetected }
+        #expect(engine.isDisplayP3SignalDetected)
+        // Let the restarted buffer prepare its encoder before counting on its frames.
+        try await feed(30)
+        try await feed(600) { engine.replayBufferManager.hasPreparedSegment }
+        try await feed(60)
+        engine.saveInstantReplay()
+        for _ in 0..<1000 where engine.lastSavedMediaURL == nil { try await Task.sleep(for: .milliseconds(20)) }
+        let url = try #require(engine.lastSavedMediaURL)
+        let track = try #require(try await AVURLAsset(url: url).loadTracks(withMediaType: .video).first)
+        let description = try #require(try await track.load(.formatDescriptions).first)
+        let primaries = CMFormatDescriptionGetExtension(description, extensionKey: kCMFormatDescriptionExtension_ColorPrimaries) as? String
+        #expect(primaries == kCMFormatDescriptionColorPrimaries_P3_D65 as String)
+        engine.replayBufferEnabled = false
+        engine.isRunning = false
+    }
 }
 
-// MARK: - Source switching (R15) and Display P3 replay (R16)
+// MARK: - Core Replay, Source Switching & Duration Guards
 
 extension PrismTests {
+    @Test("Replay stale directory sweep removes dead old sessions and preserves live or recent ones")
+    func replayStaleDirectorySweep() throws {
+        let fm = FileManager.default
+        let tmpRoot = fm.temporaryDirectory.appendingPathComponent("PrismSweepTest-\(UUID().uuidString)", isDirectory: true)
+        let replayRoot = tmpRoot.appendingPathComponent("PrismReplay", isDirectory: true)
+        defer { try? fm.removeItem(at: tmpRoot) }
+
+        let deadOldDir = replayRoot.appendingPathComponent("dead-old", isDirectory: true)
+        let aliveOldDir = replayRoot.appendingPathComponent("alive-old", isDirectory: true)
+        let recentDir = replayRoot.appendingPathComponent("recent", isDirectory: true)
+        let oldExportDir = tmpRoot.appendingPathComponent("PrismReplayExport-old", isDirectory: true)
+
+        for dir in [deadOldDir, aliveOldDir, recentDir, oldExportDir] {
+            try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        }
+        // Write our own PID to aliveOldDir so liveness check keeps it even when aged.
+        try "\(ProcessInfo.processInfo.processIdentifier)".write(
+            to: aliveOldDir.appendingPathComponent("owner.pid"),
+            atomically: true,
+            encoding: .utf8
+        )
+        let twoHoursAgo = Date().addingTimeInterval(-7200)
+        for dir in [deadOldDir, aliveOldDir, oldExportDir] {
+            try fm.setAttributes([.modificationDate: twoHoursAgo], ofItemAtPath: dir.path)
+            if let children = try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil) {
+                for child in children {
+                    try fm.setAttributes([.modificationDate: twoHoursAgo], ofItemAtPath: child.path)
+                }
+            }
+        }
+
+        ReplayBufferManager.sweepStaleReplayDirectories(
+            excluding: nil,
+            maxAgeSeconds: 3600,
+            baseDirectory: tmpRoot
+        )
+
+        #expect(!fm.fileExists(atPath: deadOldDir.path))
+        #expect(!fm.fileExists(atPath: oldExportDir.path))
+        #expect(fm.fileExists(atPath: aliveOldDir.path))
+        #expect(fm.fileExists(atPath: recentDir.path))
+    }
+
+    @Test("Critical memory pressure suspends Instant Replay for session and auto-resumes after stable normal pressure")
+    @MainActor
+    func criticalMemoryPressureSuspendsAndResumesInstantReplay() async {
+        let engine = CaptureEngine()
+        engine.replayBufferEnabled = false
+        engine.handleMemoryPressureEvent(.critical)
+        #expect(!engine.isReplaySuspendedForMemoryPressure)
+        #expect(engine.notices.isEmpty)
+
+        // Critical pressure suspends replay without overwriting the saved preference.
+        engine.replayBufferEnabled = true
+        engine.handleMemoryPressureEvent(.critical)
+        #expect(engine.replayBufferEnabled)
+        #expect(engine.isReplaySuspendedForMemoryPressure)
+        #expect(engine.notices.contains { $0.source == .replay && $0.severity == .warning && $0.message.localizedCaseInsensitiveContains("memory pressure") })
+
+        // Pressing Save Instant Replay while paused posts an explanatory notice instead of doing nothing silently.
+        engine.clearNotices(for: .replay)
+        engine.saveInstantReplay()
+        #expect(engine.notices.contains { $0.source == .replay && $0.severity == .warning && $0.message.localizedCaseInsensitiveContains("paused") })
+
+        // A warning event during the normal recovery window cancels auto-resume.
+        engine.handleMemoryPressureEvent(.normal, recoveryDelay: .milliseconds(80))
+        engine.handleMemoryPressureEvent(.warning)
+        try? await Task.sleep(for: .milliseconds(120))
+        #expect(engine.isReplaySuspendedForMemoryPressure)
+
+        // Sustained normal pressure resumes Instant Replay and posts an info notice.
+        engine.handleMemoryPressureEvent(.normal, recoveryDelay: .milliseconds(40))
+        #expect(await waitUntil {
+            await MainActor.run { !engine.isReplaySuspendedForMemoryPressure }
+        })
+        #expect(engine.replayBufferEnabled)
+        #expect(engine.notices.contains { $0.source == .replay && $0.severity == .info && $0.message.localizedCaseInsensitiveContains("resumed") })
+    }
+
+    @Test("Replay restart requested during an active save is deferred until save completion")
+    @MainActor
+    func replayRestartDuringActiveSaveIsDeferredUntilCompletion() async {
+        let engine = CaptureEngine()
+        // Arm the preference while stopped so replayBufferManager stays idle until the deferred restart runs.
+        engine.replayBufferEnabled = true
+        engine.isRunning = true
+        engine.isReplayBufferActive = true
+        engine.isSavingReplay = true
+
+        // Simulate an HDR signal switch triggering a forced replay restart while saveReplay is in flight.
+        engine.isHDRSignalDetected = true
+        engine.syncReplayBufferState(forceRestart: true)
+        #expect(engine.pendingReplayRestartAfterSave == true)
+        #expect(!engine.replayBufferManager.isArmed, "Must not tear down/restart replay buffer while save is in flight")
+
+        // Once the in-flight save completes, the deferred restart executes automatically.
+        let dummyURL = FileManager.default.temporaryDirectory.appendingPathComponent("prism-s4-test.mp4")
+        engine.finishInstantReplaySave(.success(dummyURL))
+        #expect(!engine.isSavingReplay)
+        #expect(!engine.pendingReplayRestartAfterSave)
+        #expect(engine.replayBufferManager.isArmed, "Deferred replay restart must run once the save finishes")
+
+        // Clean up background replay session.
+        engine.replayBufferEnabled = false
+        engine.isRunning = false
+        #expect(!engine.replayBufferManager.isArmed)
+    }
+
+    @Test("StopSession, turning Replay off, and memory pressure defer teardown while a Replay save is in flight")
+    @MainActor
+    func replaySaveSurvivesStopDisarmAndDefersTeardown() {
+        let engine = CaptureEngine()
+        engine.isRunning = true
+        engine.replayBufferEnabled = true
+        engine.isReplayBufferActive = true
+        engine.isSavingReplay = true
+
+        // Turning Replay off during an active save must NOT call stop() immediately — it defers until save finishes.
+        engine.replayBufferEnabled = false
+        #expect(engine.pendingReplayStopAfterSave == true)
+        #expect(!engine.isReplayBufferActive)
+
+        // Going Home during an active save also preserves the deferred stop.
+        engine.stopSession()
+        #expect(engine.pendingReplayStopAfterSave == true)
+
+        // Finishing the save clears the deferred flag cleanly.
+        let dummyURL = FileManager.default.temporaryDirectory.appendingPathComponent("prism-t11-test.mp4")
+        engine.finishInstantReplaySave(.success(dummyURL))
+        #expect(!engine.isSavingReplay)
+        #expect(!engine.pendingReplayStopAfterSave)
+    }
+
+    @Test("Stopping an empty recording posts an error notice, and switching source cancels pending HDR split")
+    @MainActor
+    func emptyStopPostsErrorAndDeviceSwitchCancelsHDRSplit() async {
+        let engine = CaptureEngine()
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("prism-t5-t12-\(UUID().uuidString)", isDirectory: true)
+        try? FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        engine.isRunning = true
+        engine.recordingConfig.customDirectory = tempDir
+        engine.recordingConfig.includeAudio = false
+        engine.startRecording()
+        await engine.recordingManager.drainWriteQueue()
+
+        // Stopping before any frame arrives returns nil -> T5 requires an error notice.
+        engine.stopRecording()
+        #expect(await waitUntil {
+            await MainActor.run { !engine.isFinalizingRecording }
+        })
+        #expect(engine.notices.contains { $0.source == .recording && $0.severity == .error })
+
+        // T12: switching away (going Home / selecting nil) during a pending HDR split cancels the split restart.
+        engine.isSplittingRecordingForHDR = true
+        engine.cancelPendingHDRSplitRestart = false
+        engine.selectVideoDevice(id: nil)
+        #expect(engine.cancelPendingHDRSplitRestart == true)
+    }
+
+    @Test("ReplayBufferManager audio encoder ignores stray mismatched-format PCM buffers instead of failing with -12737")
+    func replayBufferAudioEncoderFiltersMismatchedPCMFormat() async throws {
+        func makePCM(asbd: AudioStreamBasicDescription, sampleCount: Int, byteCount: Int, pts: CMTime) throws -> CMSampleBuffer {
+            try TestMediaFactories.makePCMSampleBuffer(asbd: asbd, sampleCount: sampleCount, byteCount: byteCount, pts: pts)
+        }
+
+        let interleaved = AudioStreamBasicDescription(
+            mSampleRate: 48_000, mFormatID: kAudioFormatLinearPCM,
+            mFormatFlags: kAudioFormatFlagIsSignedInteger | kAudioFormatFlagIsPacked,
+            mBytesPerPacket: 4, mFramesPerPacket: 1, mBytesPerFrame: 4,
+            mChannelsPerFrame: 2, mBitsPerChannel: 16, mReserved: 0
+        )
+        let planar = AudioStreamBasicDescription(
+            mSampleRate: 48_000, mFormatID: kAudioFormatLinearPCM,
+            mFormatFlags: kAudioFormatFlagIsSignedInteger | kAudioFormatFlagIsPacked | kAudioFormatFlagIsNonInterleaved,
+            mBytesPerPacket: 2, mFramesPerPacket: 1, mBytesPerFrame: 2,
+            mChannelsPerFrame: 2, mBitsPerChannel: 16, mReserved: 0
+        )
+
+        var buffers: [CMSampleBuffer] = [
+            try makePCM(asbd: planar, sampleCount: 1024, byteCount: 1024 * 4, pts: CMTime(value: 0, timescale: 48_000))
+        ]
+        for i in 1..<8 {
+            buffers.append(
+                try makePCM(
+                    asbd: interleaved,
+                    sampleCount: 1024,
+                    byteCount: 1024 * 4,
+                    pts: CMTime(value: CMTimeValue(i * 1024), timescale: 48_000)
+                )
+            )
+        }
+
+        let outURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("prism-audio-filter-\(UUID().uuidString).m4a")
+        defer { try? FileManager.default.removeItem(at: outURL) }
+
+        let issue = await ReplayBufferManager.encodeAudioTrack(
+            buffers,
+            start: .zero,
+            end: CMTime(value: 8 * 1024, timescale: 48_000),
+            to: outURL
+        )
+        #expect(issue == nil)
+        #expect(FileManager.default.fileExists(atPath: outURL.path))
+    }
+
     /// A solid red BGRA (or unfilled/zeroed YUV) sample, optionally tagged with colour primaries.
     static func makeSwitchSample(
         width: Int,
@@ -1704,7 +1709,7 @@ extension PrismTests {
         return try #require(sample)
     }
 
-    @Test("R15 regression: late frames from the old source leave nothing behind after a switch")
+    @Test("Late frames from the old source leave nothing behind after a switch")
     func lateFramesDoNotSurviveSourceSwitch() async throws {
         let renderer = try #require(MetalRenderer(useDefaultArchive: false))
         let layer = CAMetalLayer()
@@ -1749,7 +1754,7 @@ extension PrismTests {
         #expect(!renderer.isDisplayP3SignalDetected, "The old source's colours must not stick")
     }
 
-    @Test("R15: rapid source switches under constant frames never hang or lose the delegate")
+    @Test("Rapid source switches under constant frames never hang or lose the delegate")
     func rapidSourceSwitchesNeverHang() async throws {
         let renderer = try #require(MetalRenderer(useDefaultArchive: false))
         let delegate = VideoSampleDelegate(session: AVCaptureSession(), renderer: renderer, latencyTracker: LatencyTracker(),
@@ -1773,52 +1778,16 @@ extension PrismTests {
         }
         #expect(output.value.sampleBufferDelegate === delegate)
     }
-}
 
-extension PrismVideoEncoderTests {
-    @Test("R16 regression: processed Instant Replay restarts as Display P3 once Auto detects a P3 source", .tags(.realtime))
+    @Test("CaptureEngine clamps unsupported replayBufferSeconds cleanly")
     @MainActor
-    func processedReplayFollowsDetectedDisplayP3() async throws {
+    func captureEngineClampsUnsupportedReplayDuration() {
         let engine = CaptureEngine()
-        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("prism-r16-\(UUID().uuidString)")
-        defer { try? FileManager.default.removeItem(at: directory) }
-        let layer = CAMetalLayer()
-        layer.drawableSize = CGSize(width: 64, height: 64)
-        engine.renderer?.attach(metalLayer: layer)
-        var config = RecordingConfig()
-        config.includeEffectsInRecordings = true
-        config.codec = .hevc
-        config.customDirectory = directory
-        engine.recordingConfig = config
-        let output = AVCaptureVideoDataOutput()
-        let connection = AVCaptureConnection(inputPorts: [], output: output)
-
-        // The buffer starts before the first frame, as it does after a source switch.
-        engine.isRunning = true
-        engine.replayBufferEnabled = true
-        var index: Int64 = 0
-        func feed(_ count: Int, until done: () -> Bool = { false }) async throws {
-            for _ in 0..<count where !done() {
-                let sample = try PrismTests.makeSwitchSample(width: 640, height: 360, index: index, primaries: kCVImageBufferColorPrimaries_P3_D65)
-                index += 1
-                engine.videoDelegate.captureOutput(output, didOutput: sample, from: connection)
-                try await Task.sleep(for: .milliseconds(16))
-            }
-        }
-        try await feed(600) { engine.isDisplayP3SignalDetected }
-        #expect(engine.isDisplayP3SignalDetected)
-        // Let the restarted buffer prepare its encoder before counting on its frames.
-        try await feed(30)
-        try await feed(600) { engine.replayBufferManager.hasPreparedSegment }
-        try await feed(60)
-        engine.saveInstantReplay()
-        for _ in 0..<1000 where engine.lastSavedMediaURL == nil { try await Task.sleep(for: .milliseconds(20)) }
-        let url = try #require(engine.lastSavedMediaURL)
-        let track = try #require(try await AVURLAsset(url: url).loadTracks(withMediaType: .video).first)
-        let description = try #require(try await track.load(.formatDescriptions).first)
-        let primaries = CMFormatDescriptionGetExtension(description, extensionKey: kCMFormatDescriptionExtension_ColorPrimaries) as? String
-        #expect(primaries == kCMFormatDescriptionColorPrimaries_P3_D65 as String)
-        engine.replayBufferEnabled = false
-        engine.isRunning = false
+        engine.replayBufferSeconds = 15
+        #expect(engine.replayBufferSeconds == 15)
+        engine.replayBufferSeconds = 99
+        #expect(engine.replayBufferSeconds == 30)
+        engine.replayBufferSeconds = -5
+        #expect(engine.replayBufferSeconds == 30)
     }
 }

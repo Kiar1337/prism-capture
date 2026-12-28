@@ -212,7 +212,7 @@ struct LatencyMeasurementTests {
         #expect(named.contains("Personal HDMI Card"))
     }
 
-    @Test("R11 regression: overlay display counts as changed only when it is gone, moved, or resized")
+    @Test("Overlay display counts as changed only when it is gone, moved, or resized")
     func overlayDisplayChangeDetection() {
         let main = OverlayDisplay(id: 1, frame: CGRect(x: 0, y: 0, width: 1512, height: 982))
         let target = OverlayDisplay(id: 2, frame: CGRect(x: 1512, y: 0, width: 1920, height: 1080))
@@ -238,7 +238,7 @@ struct LatencyMeasurementTests {
         #expect(!LatencyCableTest.shouldGiveUp(flashes: 20, detected: 1))
     }
 
-    @Test("R8 regression: late armToggle retroactively matches buffered loopback edges and previews")
+    @Test("Late armToggle retroactively matches buffered loopback edges and previews")
     func lateArmToggleRetroactivelyMatchesBufferedSamplesAndPreviews() {
         // 1. LoopbackEdgeDetector retroactive match
         var detector = LoopbackEdgeDetector(riseThreshold: 0.45, fallThreshold: 0.25, minDeltaFromBaseline: 0.25, maxWindowSeconds: 0.40)
@@ -314,22 +314,6 @@ struct LatencyMeasurementTests {
     }
 
     private func makeBGRA(width: Int, height: Int, value: UInt8) throws -> CVPixelBuffer {
-        var pb: CVPixelBuffer?
-        let status = CVPixelBufferCreate(kCFAllocatorDefault, width, height, kCVPixelFormatType_32BGRA, nil, &pb)
-        let buffer = try #require(status == kCVReturnSuccess ? pb : nil)
-        CVPixelBufferLockBaseAddress(buffer, [])
-        defer { CVPixelBufferUnlockBaseAddress(buffer, []) }
-        let base = try #require(CVPixelBufferGetBaseAddress(buffer))
-        let stride = CVPixelBufferGetBytesPerRow(buffer)
-        for y in 0..<height {
-            let row = base.advanced(by: y * stride).assumingMemoryBound(to: UInt8.self)
-            for x in 0..<width {
-                row[x * 4 + 0] = value
-                row[x * 4 + 1] = value
-                row[x * 4 + 2] = value
-                row[x * 4 + 3] = 255
-            }
-        }
-        return buffer
+        try TestMediaFactories.makeBGRABuffer(width: width, height: height, metalCompatible: false, value: value)
     }
 }

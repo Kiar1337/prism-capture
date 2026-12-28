@@ -445,3 +445,181 @@ struct ScrollOverlayObserver: NSViewRepresentable {
         }
     }
 }
+
+// MARK: - Popover Resize Handle
+
+struct PopoverResizeGrip: NSViewRepresentable {
+    let currentHeight: CGFloat
+    let minHeight: CGFloat
+    let maxHeight: CGFloat
+    let defaultHeight: CGFloat
+    let onWindowLimitChange: (CGFloat) -> Void
+    let onResize: (CGFloat) -> Void
+    let onCommit: (CGFloat) -> Void
+
+    func makeNSView(context: Context) -> ResizeGripNSView {
+        let view = ResizeGripNSView()
+        update(view)
+        return view
+    }
+
+    func updateNSView(_ nsView: ResizeGripNSView, context: Context) {
+        update(nsView)
+    }
+
+    private func update(_ view: ResizeGripNSView) {
+        view.currentHeight = currentHeight
+        view.minHeight = minHeight
+        view.maxHeight = maxHeight
+        view.defaultHeight = defaultHeight
+        view.onWindowLimitChange = onWindowLimitChange
+        view.onResize = onResize
+        view.onCommit = onCommit
+    }
+
+    final class ResizeGripNSView: NSView {
+        var currentHeight: CGFloat = 440
+        var minHeight: CGFloat = 320
+        var maxHeight: CGFloat = 800
+        var defaultHeight: CGFloat = 440
+        var onWindowLimitChange: ((CGFloat) -> Void)?
+        var onResize: ((CGFloat) -> Void)?
+        var onCommit: ((CGFloat) -> Void)?
+
+        private var isHovered = false {
+            didSet { needsDisplay = true }
+        }
+        private var trackingArea: NSTrackingArea?
+        private nonisolated(unsafe) var windowObservers: [NSObjectProtocol] = []
+        private var dragStartMouseY: CGFloat?
+        private var dragStartHeight: CGFloat?
+        private var lastAppliedHeight: CGFloat?
+
+        override var isFlipped: Bool { true }
+
+        deinit {
+            for observer in windowObservers {
+                NotificationCenter.default.removeObserver(observer)
+            }
+        }
+
+        private func removeWindowObservers() {
+            for observer in windowObservers {
+                NotificationCenter.default.removeObserver(observer)
+            }
+            windowObservers.removeAll()
+        }
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            removeWindowObservers()
+            if let popoverWindow = window {
+                let nc = NotificationCenter.default
+                windowObservers.append(nc.addObserver(
+                    forName: NSWindow.didChangeScreenNotification,
+                    object: popoverWindow,
+                    queue: .main
+                ) { [weak self] _ in
+                    MainActor.assumeIsolated {
+                        self?.reportAvailableWindowHeight()
+                    }
+                })
+                if let parentWindow = popoverWindow.parent {
+                    windowObservers.append(nc.addObserver(
+                        forName: NSWindow.didResizeNotification,
+                        object: parentWindow,
+                        queue: .main
+                    ) { [weak self] _ in
+                        MainActor.assumeIsolated {
+                            self?.reportAvailableWindowHeight()
+                        }
+                    })
+                }
+                reportAvailableWindowHeight()
+            }
+        }
+
+        func reportAvailableWindowHeight() {
+            guard let popoverWindow = window else { return }
+            let screenTop = (popoverWindow.screen ?? NSScreen.main)?.visibleFrame.maxY ?? 1000
+            let parentTop = popoverWindow.parent?.frame.maxY ?? screenTop
+            // Keep the popover strictly inside the parent window & screen above the bottom control bar
+            // so NSPopover never flips sideways out of the frame.
+            let upperCeiling = min(parentTop - 44, screenTop - 24)
+            let available = max(upperCeiling - popoverWindow.frame.minY - 32, minHeight)
+            DispatchQueue.main.async { [weak self] in
+                self?.onWindowLimitChange?(available)
+            }
+        }
+
+        override func updateTrackingAreas() {
+            super.updateTrackingAreas()
+            if let existing = trackingArea {
+                removeTrackingArea(existing)
+            }
+            let area = NSTrackingArea(
+                rect: bounds,
+                options: [.mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect],
+                owner: self,
+                userInfo: nil
+            )
+            addTrackingArea(area)
+            trackingArea = area
+        }
+
+        override func resetCursorRects() {
+            addCursorRect(bounds, cursor: .resizeUpDown)
+        }
+
+        override func mouseEntered(with event: NSEvent) {
+            isHovered = true
+        }
+
+        override func mouseExited(with event: NSEvent) {
+            isHovered = false
+        }
+
+        override func draw(_ dirtyRect: NSRect) {
+            let pillWidth: CGFloat = 36
+            let pillHeight: CGFloat = 3.5
+            let pillRect = NSRect(
+                x: (bounds.width - pillWidth) * 0.5,
+                y: (bounds.height - pillHeight) * 0.5 + 1.5,
+                width: pillWidth,
+                height: pillHeight
+            )
+            let path = NSBezierPath(roundedRect: pillRect, xRadius: pillHeight * 0.5, yRadius: pillHeight * 0.5)
+            NSColor.secondaryLabelColor.withAlphaComponent(isHovered ? 0.65 : 0.28).setFill()
+            path.fill()
+        }
+
+        override func mouseDown(with event: NSEvent) {
+            reportAvailableWindowHeight()
+            if event.clickCount == 2 {
+                let reset = min(max(defaultHeight, minHeight), maxHeight)
+                onCommit?(reset)
+                return
+            }
+            dragStartMouseY = NSEvent.mouseLocation.y
+            dragStartHeight = currentHeight
+            lastAppliedHeight = currentHeight
+        }
+
+        override func mouseDragged(with event: NSEvent) {
+            guard let startY = dragStartMouseY, let startH = dragStartHeight else { return }
+            let deltaY = NSEvent.mouseLocation.y - startY
+            let clamped = min(max(startH + deltaY, minHeight), maxHeight)
+            lastAppliedHeight = clamped
+            onResize?(clamped)
+        }
+
+        override func mouseUp(with event: NSEvent) {
+            if let finalHeight = lastAppliedHeight {
+                onCommit?(finalHeight)
+            }
+            dragStartMouseY = nil
+            dragStartHeight = nil
+            lastAppliedHeight = nil
+        }
+    }
+}

@@ -74,7 +74,7 @@
   <!-- Row 2: Composable Pipeline Diagram (widened green 0f box) -->
   <rect x="20" y="182" width="660" height="70" rx="9" fill="#161e2e" stroke="#2c3950"/>
   <text x="34" y="200" class="sec" fill="#4ade80">FRAME LATENCY PIPELINE</text>
-  <text x="666" y="200" text-anchor="end" class="sub">Total shown in Effects header (excludes card/USB/display delay)</text>
+  <text x="666" y="200" text-anchor="end" class="sub">Total shown at bottom of Effects panel (excludes card/USB/display delay)</text>
 
   <rect x="34" y="210" width="98" height="30" rx="6" fill="#1b263b" stroke="#475569"/>
   <text x="83" y="229" text-anchor="middle" font-size="10" font-weight="600" fill="#e2e8f0">Capture Frame</text>

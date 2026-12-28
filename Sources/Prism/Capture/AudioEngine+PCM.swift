@@ -155,6 +155,24 @@ extension AudioEngine {
 
     // MARK: - PCM Format Conversion
 
+    private static let int16Scale: Float = 1.0 / 32_768.0
+    private static let int24Scale: Float = 1.0 / 8_388_608.0
+    private static let int32Scale: Float = 1.0 / 2_147_483_648.0
+
+    @inline(__always)
+    private static func hasByteCapacity(_ buffer: AudioBuffer, frameCount: Int, bytesPerFrame: Int) -> Bool {
+        let (needed, overflow) = frameCount.multipliedReportingOverflow(by: bytesPerFrame)
+        return !overflow && Int(buffer.mDataByteSize) >= needed
+    }
+
+    @inline(__always)
+    private static func ensureStereoCapacity(frameCount: Int, in destination: inout [Float]) {
+        let neededFloats = frameCount * 2
+        if destination.count < neededFloats {
+            destination = [Float](repeating: 0, count: neededFloats)
+        }
+    }
+
     /// Converts little-endian linear PCM (`Float32`, `Int16`, packed/container `Int24`, or `Int32`)
     /// from an `AudioBufferList` into interleaved stereo `Float` samples in `[-1, 1]`.
     public static func convertPCMToStereoFloat(
@@ -181,59 +199,46 @@ extension AudioEngine {
 
         guard let firstData = abl[0].mData else { return false }
 
-        func ensureDestination() {
-            let neededFloats = frameCount * 2
-            if destination.count < neededFloats {
-                destination = [Float](repeating: 0, count: neededFloats)
-            }
-        }
-
         if isNonInterleaved {
             let rightIdx = abl.count >= 2 ? 1 : 0
             guard let rightData = abl[rightIdx].mData else { return false }
             let bytesPerSample = max(bits / 8, 1)
-            let (minBytesPerChannel, overflow) = frameCount.multipliedReportingOverflow(by: bytesPerSample)
-            guard !overflow,
-                  Int(abl[0].mDataByteSize) >= minBytesPerChannel,
-                  Int(abl[rightIdx].mDataByteSize) >= minBytesPerChannel else {
+            guard hasByteCapacity(abl[0], frameCount: frameCount, bytesPerFrame: bytesPerSample),
+                  hasByteCapacity(abl[rightIdx], frameCount: frameCount, bytesPerFrame: bytesPerSample) else {
                 return false
             }
 
             if isFloat && bits == 32 {
-                ensureDestination()
+                ensureStereoCapacity(frameCount: frameCount, in: &destination)
                 convertNonInterleaved(firstData, rightData, as: Float.self, frameCount: frameCount, into: &destination) { $0 }
                 return true
             } else if isSignedInt && bits == 16 {
-                ensureDestination()
-                let scale: Float = 1.0 / 32768.0
+                ensureStereoCapacity(frameCount: frameCount, in: &destination)
                 convertNonInterleaved(firstData, rightData, as: Int16.self, frameCount: frameCount, into: &destination) {
-                    Float($0) * scale
+                    Float($0) * int16Scale
                 }
                 return true
             } else if isSignedInt && bits == 24 {
                 let bytesPerFrame = Int(asbd.mBytesPerFrame)
                 if bytesPerFrame == 3 || bytesPerFrame == 0 {
-                    ensureDestination()
+                    ensureStereoCapacity(frameCount: frameCount, in: &destination)
                     convertNonInterleavedInt24Packed(firstData, rightData, frameCount: frameCount, into: &destination)
                     return true
                 } else if bytesPerFrame == 4 {
-                    let (minBytes4, ov4) = frameCount.multipliedReportingOverflow(by: 4)
-                    guard !ov4,
-                          Int(abl[0].mDataByteSize) >= minBytes4,
-                          Int(abl[rightIdx].mDataByteSize) >= minBytes4 else {
+                    guard hasByteCapacity(abl[0], frameCount: frameCount, bytesPerFrame: 4),
+                          hasByteCapacity(abl[rightIdx], frameCount: frameCount, bytesPerFrame: 4) else {
                         return false
                     }
-                    ensureDestination()
+                    ensureStereoCapacity(frameCount: frameCount, in: &destination)
                     convertNonInterleaved(firstData, rightData, as: Int32.self, frameCount: frameCount, into: &destination) {
                         decodeContainerInt24($0, alignedHigh: isAlignedHigh)
                     }
                     return true
                 }
             } else if isSignedInt && bits == 32 {
-                ensureDestination()
-                let scale: Float = 1.0 / 2147483648.0
+                ensureStereoCapacity(frameCount: frameCount, in: &destination)
                 convertNonInterleaved(firstData, rightData, as: Int32.self, frameCount: frameCount, into: &destination) {
-                    Float($0) * scale
+                    Float($0) * int32Scale
                 }
                 return true
             }
@@ -244,39 +249,36 @@ extension AudioEngine {
         let (minFrameBytes, chOverflow) = bytesPerSampleContainer.multipliedReportingOverflow(by: channels)
         guard !chOverflow else { return false }
         let bytesPerFrame = max(Int(asbd.mBytesPerFrame), minFrameBytes)
-        let (totalNeededBytes, byteOverflow) = frameCount.multipliedReportingOverflow(by: bytesPerFrame)
-        guard !byteOverflow, Int(abl[0].mDataByteSize) >= totalNeededBytes else {
+        guard hasByteCapacity(abl[0], frameCount: frameCount, bytesPerFrame: bytesPerFrame) else {
             return false
         }
 
         if isFloat && bits == 32 && bytesPerFrame == channels * 4 {
-            ensureDestination()
+            ensureStereoCapacity(frameCount: frameCount, in: &destination)
             convertInterleaved(firstData, as: Float.self, channels: channels, frameCount: frameCount, into: &destination) { $0 }
             return true
         } else if isSignedInt && bits == 16 && bytesPerFrame == channels * 2 {
-            ensureDestination()
-            let scale: Float = 1.0 / 32768.0
+            ensureStereoCapacity(frameCount: frameCount, in: &destination)
             convertInterleaved(firstData, as: Int16.self, channels: channels, frameCount: frameCount, into: &destination) {
-                Float($0) * scale
+                Float($0) * int16Scale
             }
             return true
         } else if isSignedInt && bits == 24 {
             if bytesPerFrame == channels * 3 {
-                ensureDestination()
+                ensureStereoCapacity(frameCount: frameCount, in: &destination)
                 convertInterleavedInt24Packed(firstData, channels: channels, frameCount: frameCount, into: &destination)
                 return true
             } else if bytesPerFrame == channels * 4 {
-                ensureDestination()
+                ensureStereoCapacity(frameCount: frameCount, in: &destination)
                 convertInterleaved(firstData, as: Int32.self, channels: channels, frameCount: frameCount, into: &destination) {
                     decodeContainerInt24($0, alignedHigh: isAlignedHigh)
                 }
                 return true
             }
         } else if isSignedInt && bits == 32 && bytesPerFrame == channels * 4 {
-            ensureDestination()
-            let scale: Float = 1.0 / 2147483648.0
+            ensureStereoCapacity(frameCount: frameCount, in: &destination)
             convertInterleaved(firstData, as: Int32.self, channels: channels, frameCount: frameCount, into: &destination) {
-                Float($0) * scale
+                Float($0) * int32Scale
             }
             return true
         }
@@ -288,17 +290,17 @@ extension AudioEngine {
         let low = Int32(ptr[byteOffset])
         let mid = Int32(ptr[byteOffset + 1]) << 8
         let high = Int32(Int8(bitPattern: ptr[byteOffset + 2])) << 16
-        return Float(high | mid | low) * (1.0 / 8388608.0)
+        return Float(high | mid | low) * int24Scale
     }
 
     @inline(__always)
     private static func decodeContainerInt24(_ sample: Int32, alignedHigh: Bool) -> Float {
         if alignedHigh {
-            return Float(sample) * (1.0 / 2147483648.0)
+            return Float(sample) * int32Scale
         }
         // Sign-extend low 24 bits before normalizing
         let extended = (sample << 8) >> 8
-        return Float(extended) * (1.0 / 8388608.0)
+        return Float(extended) * int24Scale
     }
 
     @inline(__always)

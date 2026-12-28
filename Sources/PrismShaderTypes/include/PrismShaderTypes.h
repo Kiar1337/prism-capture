@@ -23,6 +23,44 @@ typedef simd_float2 prism_float2;
 #define PRISM_FC_HAS_TRANSFORM    7
 #define PRISM_FC_HAS_SHARPNESS    8
 
+/* Output color space / encoding modes (RenderUniforms.outputMode). */
+#define PRISM_OUTPUT_SDR_SRGB              0u
+#define PRISM_OUTPUT_SDR_P3                1u
+#define PRISM_OUTPUT_EDR_P3                2u
+#define PRISM_OUTPUT_BT2020_PQ             3u
+#define PRISM_OUTPUT_LINEAR_P3_DEFERRED_PQ 4u
+#define PRISM_OUTPUT_EDR_P3_SIGNED         5u
+
+/* Effect bitmask flags (RenderUniforms.effectFlags). */
+#define PRISM_FX_SCANLINES    1u  /* 1 << 0 */
+#define PRISM_FX_CRT_PHOSPHOR 2u  /* 1 << 1 */
+#define PRISM_FX_LCD_GRID     4u  /* 1 << 2 */
+#define PRISM_FX_MONOCHROME   8u  /* 1 << 3 */
+#define PRISM_FX_VIVID        16u /* 1 << 4 */
+#define PRISM_FX_CUBE_LUT     32u /* 1 << 5 */
+#define PRISM_FX_PICTURE      64u /* 1 << 6 */
+
+/* Transfer function modes (RenderUniforms.transferMode). */
+#define PRISM_TRANSFER_SDR 0u
+#define PRISM_TRANSFER_PQ  1u
+#define PRISM_TRANSFER_HLG 2u
+
+/* Color primaries modes (RenderUniforms.colorPrimariesMode). */
+#define PRISM_PRIMARIES_REC709  0u
+#define PRISM_PRIMARIES_P3      1u
+#define PRISM_PRIMARIES_REC2020 2u
+
+/* YCbCr matrix modes (RenderUniforms.ycbcrMatrixMode). */
+#define PRISM_MATRIX_BT709  0u
+#define PRISM_MATRIX_BT601  1u
+#define PRISM_MATRIX_BT2020 2u
+
+/* YCbCr range / bit-depth modes (RenderUniforms.ycbcrRangeMode). */
+#define PRISM_RANGE_VIDEO_8BIT  0u
+#define PRISM_RANGE_FULL_8BIT   1u
+#define PRISM_RANGE_VIDEO_10BIT 2u
+#define PRISM_RANGE_FULL_10BIT  3u
+
 typedef struct {
     prism_float2 scale;               /* Aspect-ratio scaling in NDC */
     prism_float2 uvOrigin;            /* Source UV crop origin (0,0 = uncropped) */

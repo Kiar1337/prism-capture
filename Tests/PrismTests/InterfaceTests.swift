@@ -160,4 +160,91 @@ extension PrismTests {
         #expect(RecordingDurationLabel.text(for: 6000) == "100:00")
         #expect(RecordingDurationLabel.text(for: -1) == "00:00")
     }
+
+    @Test("Debug HUD lists only the counters that happened")
+    func hudCounters() {
+        #expect(HUDCounter.skippedFrames(LatencySnapshot()).isEmpty)
+        #expect(HUDCounter.soundProblems(.init()).isEmpty)
+
+        var stats = LatencySnapshot()
+        stats.renderSkippedFrames = 3
+        #expect(HUDCounter.skippedFrames(stats).map(\.title) == ["Render Skips"])
+
+        let sound = HUDCounter.soundProblems(.init(underruns: 2, driftDrops: 7))
+        #expect(sound.map(\.title) == ["Underruns", "Drift Trims"])
+        #expect(sound.map(\.value) == ["2", "7"])
+    }
+
+    @Test("HUD numbers turn red only after 5 seconds of a really bad state and recover by themselves")
+    func hudAlertsNeedLastingProblems() {
+        var good = LatencySnapshot()
+        good.targetFPS = 60
+        good.fps = 60
+        good.deliveryLatencyMs = 18
+        good.screenLatencyMs = 41 // normal with VSync on
+        var bad = good
+        bad.fps = 40
+        bad.frameIntervalMs = 25
+        bad.maxIntervalMs = 50 // frames get lost on the way
+        bad.screenLatencyMs = 90
+
+        var alerts = HUDAlerts()
+        func run(_ s: LatencySnapshot, checks: Int, dropped: Int = 5, recordingDropped: Int = 0) {
+            var s = s
+            s.droppedFrames = dropped
+            for _ in 0..<checks {
+                alerts.check(stats: s, soundDelayMs: 21, soundBreaks: 0, recordingDropped: recordingDropped)
+            }
+        }
+        run(good, checks: 40)
+        #expect(alerts.red.isEmpty)
+        run(bad, checks: 9) // 4.5 s
+        #expect(alerts.red.isEmpty)
+        run(bad, checks: 1)
+        #expect(alerts.red == [.frameRate, .picture])
+        run(good, checks: 5)
+        #expect(alerts.red.isEmpty)
+
+        // One burst of drops stays normal; drops that keep coming turn red.
+        run(good, checks: 20, dropped: 9)
+        #expect(alerts.red.isEmpty)
+        for total in 10..<30 {
+            run(good, checks: 1, dropped: total)
+        }
+        #expect(alerts.red == [.dropped])
+
+        // Back at zero it is normal at once, and recording drops never color the main number.
+        run(good, checks: 1, dropped: 0)
+        #expect(alerts.red.isEmpty)
+        for total in 1..<20 {
+            run(good, checks: 1, dropped: 0, recordingDropped: total)
+        }
+        #expect(alerts.red == [.recordingDropped])
+
+        // A healthy 60 fps source in a 120 fps format is not a problem; no frames at all is one.
+        var half = LatencySnapshot()
+        half.targetFPS = 120
+        half.fps = 60
+        half.frameIntervalMs = 16.7
+        half.maxIntervalMs = 17.5
+        run(half, checks: 40, dropped: 0)
+        #expect(alerts.red.isEmpty)
+        half.fps = 0
+        half.frameIntervalMs = 0
+        run(half, checks: 10, dropped: 0)
+        #expect(alerts.red == [.frameRate])
+        run(good, checks: 10, dropped: 0)
+
+        // One lost frame now and then (every 2.5 s) isn't really bad.
+        for check in 0..<120 {
+            run(good, checks: 1, dropped: 1 + check / 5)
+        }
+        #expect(alerts.red.isEmpty)
+
+        var sound = HUDAlerts()
+        for total in 0..<20 {
+            sound.check(stats: good, soundDelayMs: 21, soundBreaks: UInt64(total), recordingDropped: 0)
+        }
+        #expect(sound.red == [.sound])
+    }
 }

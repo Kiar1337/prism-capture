@@ -82,30 +82,94 @@ struct VSyncQueueGuard: Sendable {
     /// With this many frames unheard of, something is wrong with the display, not with the messages.
     private static let mostUnheard = 7
 
+    // Named timing ratios and durations used across queue estimation and probe scheduling.
+    private static let fastSourceIntervalRatio = 0.985
+    private static let longerLeadRefreshRatio = 0.4
+    private static let lateClearingRefreshRatio = 0.75
+    private static let displaySilentTimeoutSeconds = 0.25
+    private static let unheardShownFraction = 0.25
+    private static let measuredWaitingSpareSeconds = 0.004
+    private static let delayUsualFloorRatio = 1.5
+    private static let delayLevelRatio = 1.25
+    private static let delayBestRatio = 2.5
+    private static let clearPlanLeadRefreshes = 4.0
+    private static let clearQuietRefreshes = 5.0
+    private static let clearPlanQuietRefreshes = 9.0
+    private static let uselessTrimWindowRefreshes = 5.0
+    private static let missedRefreshIntervalRatio = 1.5
+    private static let missedRefreshDelayDropRatio = 0.5
+    private static let probeIntervalSteadySeconds = 0.25
+    private static let probeIntervalWatchingSeconds = 0.1
+    private static let extraRelaxIntervalSeconds = 600.0
+    private static let extraRelaxStep = 0.0005
+    private static let minRelaxationStep = 0.0005
+    private static let fastRefreshResetRatio = 0.75
+    private static let refreshMatchTolerance = 0.1
+    private static let refreshSmoothingGain = 0.05
+    private static let oddIntervalsBeforeSwitch = 120
+
     /// Frames handed to the display that it has not shown yet, as far as heard.
-    private(set) var pending = 0
+    var pending: Int { clock.pending }
     /// Shortest delay from arrival to display that is possible, as far as known.
     private(set) var floorSeconds = initialFloorSeconds
     /// Learned from the times frames were shown; 0 until known.
     private(set) var refreshSeconds = 0.0
 
-    /// Arrival times of the latest frames handed over. The display shows them in order, so the ones after
-    /// the last shown frame are still waiting; counting them again each time can't drift.
-    private var recentArrivals = SIMD8<Double>(repeating: 0)
-    private var lastCommit = 0.0
-    private var lastShown = 0.0
-    private var lastDelay = 0.0
+    private struct QueueClock: Sendable {
+        var pending = 0
+        /// Arrival times of the latest frames handed over. The display shows them in order, so the ones after
+        /// the last shown frame are still waiting; counting them again each time can't drift.
+        var recentArrivals = SIMD8<Double>(repeating: 0)
+        var lastCommit = 0.0
+        var lastShown = 0.0
+        var lastDelay = 0.0
+        var startedAt = 0.0
+        var oddIntervals = 0
+        var lateFrames = 0
+        var hasJustDiscarded = false
+        var lastArrival = 0.0
+        /// Average time between the source's frames; 0 until known.
+        var arrivalInterval = 0.0
+        var countingSince = 0.0
+        var arrivalsCounted = 0
+
+        mutating func resetForQueueRestart() {
+            pending = 0
+            recentArrivals = SIMD8(repeating: 0)
+            lastCommit = 0
+            lastShown = 0
+            lastDelay = 0
+            startedAt = 0
+            lateFrames = 0
+            hasJustDiscarded = false
+            lastArrival = 0
+            arrivalsCounted = 0
+        }
+    }
+
+    private struct ReserveHold: Sendable {
+        /// What macOS needed when it last needed longer. Used until `until`, so a macOS that goes back and
+        /// forth gets one steady, slightly higher delay instead of a hitch every time.
+        var seconds = 0.0
+        var since = 0.0
+        var until = 0.0
+        var duration = DisplayLeadTime.window
+        /// `seconds` comes from a repeated frame, not from measurements.
+        var isGuessed = false
+        var lastStall = -Double.infinity
+        var reserveLength = 0.0
+        /// A frame was repeated although one refresh was in reserve. When macOS shows nothing at all for a refresh,
+        /// no reserve can hide it, and it would only add delay.
+        var reserveFailedAt = -Double.infinity
+        var isSlow = false
+        var neededLonger = false
+        var cameDownAt = -Double.infinity
+    }
+
+    private var clock = QueueClock()
+    private var hold = ReserveHold()
     private var framesToWatch = 0
     private var floorChangedAt = 0.0
-    private var startedAt = 0.0
-    private var oddIntervals = 0
-    private var lateFrames = 0
-    private var hasJustDiscarded = false
-    private var lastArrival = 0.0
-    /// Average time between the source's frames; 0 until known.
-    private var arrivalInterval = 0.0
-    private var countingSince = 0.0
-    private var arrivalsCounted = 0
 
     private var leadTime = DisplayLeadTime()
     private var nextProbeAt = 0.0
@@ -120,23 +184,8 @@ struct VSyncQueueGuard: Sendable {
     private var uselessTrimAt = -Double.infinity
     private var waitAfterUselessTrim = 0.0
     private var floorAtTrim = 0.0
-    /// What macOS needed when it last needed longer. Used until `heldUntil`, so a macOS that goes back and
-    /// forth gets one steady, slightly higher delay instead of a hitch every time.
-    private var heldSeconds = 0.0
-    private var heldSince = 0.0
-    /// `heldSeconds` comes from a repeated frame, not from measurements.
-    private var isHeldTimeGuessed = false
-    private var lastStall = -Double.infinity
-    private var reserveLength = 0.0
-    /// A frame was repeated although one refresh was in reserve. When macOS shows nothing at all for a refresh, no reserve
-    /// can hide it, and it would only add delay.
-    private var reserveFailedAt = -Double.infinity
-    private var heldUntil = 0.0
-    private var holdSeconds = DisplayLeadTime.window
-    private var isSlow = false
     private var clearing = Clearing()
     private(set) var formatSwitchedAt = -Double.infinity
-    private var cameDownAt = -Double.infinity
 
     /// Leaving out a frame to shorten macOS's own line (see the type's description).
     private struct Clearing: Sendable {
@@ -155,24 +204,31 @@ struct VSyncQueueGuard: Sendable {
         var waitIfHelped = 0.0
         /// No probes until then, and repeated frames say nothing about macOS.
         var quietUntil = 0.0
+
+        mutating func resetForQueueRestart() {
+            lateSince = 0
+            plannedAt = 0
+            isWaitingForResult = false
+        }
     }
 
     /// A source clearly faster than the display needs frames left out all the time. The next one is there before
     /// the refresh, so learning from misses costs nothing and gets a little lower.
-    private var isFastSource: Bool { arrivalInterval > 0 && arrivalInterval < refreshSeconds * 0.985 }
+    private var isFastSource: Bool {
+        clock.arrivalInterval > 0 && clock.arrivalInterval < refreshSeconds * Self.fastSourceIntervalRatio
+    }
 
     /// macOS needs clearly longer right now than at its best.
     ///
     /// The time varies by some tenths of a millisecond, so a probe sent close to the limit can come late at any time, and
     /// `needed` is then far too high for a moment. Only one sent clearly earlier that comes late too is proof.
-    private var needsLonger: Bool { leadTime.tooShort > leadTime.best + refreshSeconds * 0.4 }
-    private var neededLonger = false
+    private var needsLonger: Bool { leadTime.tooShort > leadTime.best + refreshSeconds * Self.longerLeadRefreshRatio }
 
     /// macOS started to need longer after the latest trim.
-    private var hasRisenSinceTrim: Bool { floorSeconds > floorAtTrim + refreshSeconds * 0.4 }
+    private var hasRisenSinceTrim: Bool { floorSeconds > floorAtTrim + refreshSeconds * Self.longerLeadRefreshRatio }
 
     private var steadyFrames: Int {
-        let creepPerFrame = max(refreshSeconds - arrivalInterval, Self.creepSeconds / Double(Self.steadyFramesBeforeTrim))
+        let creepPerFrame = max(refreshSeconds - clock.arrivalInterval, Self.creepSeconds / Double(Self.steadyFramesBeforeTrim))
         return max(Int(Self.creepSeconds / creepPerFrame), Self.lateFramesBeforeTrim)
     }
 
@@ -187,80 +243,85 @@ struct VSyncQueueGuard: Sendable {
 
     /// True if a frame that arrived at `arrival` should be left out.
     mutating func shouldTrim(arrival: Double, now: Double) -> Bool {
-        if startedAt == 0 { startedAt = now }
+        if clock.startedAt == 0 { clock.startedAt = now }
         learnArrivalInterval(arrival)
-        if pending > 0, now - lastCommit > 0.25 {
+        if clock.pending > 0, now - clock.lastCommit > Self.displaySilentTimeoutSeconds {
             // The display stopped reporting (for example the window was hidden).
-            pending = 0
-            lastShown = 0
+            clock.pending = 0
+            clock.lastShown = 0
         }
-        let hasSettled = now - startedAt >= Self.settleSeconds
+        let hasSettled = now - clock.startedAt >= Self.settleSeconds
         let isMeasured = isMeasuring(at: now)
         var level = floorSeconds
         if isMeasured {
             level = measuredLevel(at: now)
-        } else if !isFastSource, now - startedAt < Self.measuringPatience {
+        } else if !isFastSource, now - clock.startedAt < Self.measuringPatience {
             level = max(floorSeconds, assumedSeconds)
         }
         // The message that a frame was shown sometimes comes a refresh or two late. Such frames aren't in line any more.
-        let shownUnheard = isMeasured && lastShown > 0 ? max(Int((now - lastShown) / refreshSeconds - 0.25), 0) : 0
-        if pending >= Self.mostUnheard || pending - shownUnheard >= waitingLimit(for: level, spare: isMeasured ? 0.004 : Self.marginSeconds) {
+        let shownUnheard = isMeasured && clock.lastShown > 0
+            ? max(Int((now - clock.lastShown) / refreshSeconds - Self.unheardShownFraction), 0)
+            : 0
+        let waitingSpare = isMeasured ? Self.measuredWaitingSpareSeconds : Self.marginSeconds
+        if clock.pending >= Self.mostUnheard || clock.pending - shownUnheard >= waitingLimit(for: level, spare: waitingSpare) {
             if hasSettled { didTrim(at: now) }
             return true
         }
-        guard hasSettled, pending > 0, lastShown > 0, refreshSeconds > 0 else { return false }
-        guard isMeasured || isFastSource || now - startedAt >= Self.measuringPatience else { return false }
+        guard hasSettled, clock.pending > 0, clock.lastShown > 0, refreshSeconds > 0 else { return false }
+        guard isMeasured || isFastSource || now - clock.startedAt >= Self.measuringPatience else { return false }
 
         let needed = isMeasured ? steadyFrames : Self.lateFramesBeforeTrim
-        let expectedDelay = lastShown + Double(pending + 1) * refreshSeconds - arrival
+        let expectedDelay = clock.lastShown + Double(clock.pending + 1) * refreshSeconds - arrival
         // Right after a disturbance `floorSeconds` and `extraSeconds` can be too high for this.
         let longestWithoutExtraFrame = min(floorSeconds, leadTime.best + refreshSeconds + Self.initialExtraSeconds) + refreshSeconds
         if isMeasured, clearSharedLine(at: now, isOwnLineShort: expectedDelay < longestWithoutExtraFrame) { return true }
         if isMeasured, now < uselessTrimAt + waitAfterUselessTrim {
-            lateFrames = 0
+            clock.lateFrames = 0
             return false
         }
         if isMeasured, expectedDelay > latestDelay(for: level) {
             // Far too late, so there is no need to wait and see. Leaving it out still leaves half a refresh of spare time.
-            lateFrames = 0
+            clock.lateFrames = 0
             didTrim(at: now)
             return true
         }
         guard expectedDelay > level + refreshSeconds + (isMeasured ? Self.measuredMarginSeconds : Self.marginSeconds) else {
-            lateFrames = isMeasured ? 0 : max(0, lateFrames - 1)
+            clock.lateFrames = isMeasured ? 0 : max(0, clock.lateFrames - 1)
             return false
         }
-        lateFrames = min(lateFrames + 1, needed)
-        guard lateFrames >= needed else { return false }
-        if isMeasured { lateFrames = 0 }
+        clock.lateFrames = min(clock.lateFrames + 1, needed)
+        guard clock.lateFrames >= needed else { return false }
+        if isMeasured { clock.lateFrames = 0 }
         didTrim(at: now)
         return true
     }
 
-    private func measuredLevel(at now: Double) -> Double { max(floorSeconds, now < heldUntil ? heldSeconds : 0) }
+    private func measuredLevel(at now: Double) -> Double { max(floorSeconds, now < hold.until ? hold.seconds : 0) }
 
     /// Asked again right before a frame that `shouldTrim` let through is handed over: preparing it can take long, for example
     /// while macOS is stuck and has no free buffer. Once handed over, nothing can take it back (macOS shows it even if a newer
     /// one covers it). Never discards two in a row, so a slow GPU can't freeze the picture.
     mutating func missesDeadline(arrival: Double, now: Double) -> Bool {
-        guard !hasJustDiscarded, startedAt > 0, now - startedAt >= Self.settleSeconds, lastShown > 0, isMeasuring(at: now),
+        guard !clock.hasJustDiscarded, clock.startedAt > 0, now - clock.startedAt >= Self.settleSeconds,
+              clock.lastShown > 0, isMeasuring(at: now),
               leadTime.best.isFinite, now >= uselessTrimAt + waitAfterUselessTrim else {
-            hasJustDiscarded = false
+            clock.hasJustDiscarded = false
             return false
         }
-        let inLine = lastShown + Double(pending + 1) * refreshSeconds
+        let inLine = clock.lastShown + Double(clock.pending + 1) * refreshSeconds
         let soonest = now + leadTime.best
-        hasJustDiscarded = max(inLine, soonest) - arrival > latestDelay(for: measuredLevel(at: now))
-        if hasJustDiscarded { lastLeftOut = now }
-        return hasJustDiscarded
+        clock.hasJustDiscarded = max(inLine, soonest) - arrival > latestDelay(for: measuredLevel(at: now))
+        if clock.hasJustDiscarded { lastLeftOut = now }
+        return clock.hasJustDiscarded
     }
 
     /// No frame is handed over that would be shown later than this. It is about 60 ms at most at 60 Hz, unless probes
     /// have proven that macOS needs so long that leaving out a frame would only repeat another.
     private func latestDelay(for level: Double) -> Double {
-        let usual = max(floorSeconds + refreshSeconds * 1.5, level + refreshSeconds * 1.25)
-        let proven = leadTime.tooShort + extraSeconds + refreshSeconds * 1.25
-        return min(usual, max(leadTime.best + Self.initialExtraSeconds + refreshSeconds * 2.5, proven))
+        let usual = max(floorSeconds + refreshSeconds * Self.delayUsualFloorRatio,
+                        level + refreshSeconds * Self.delayLevelRatio)
+        let proven = leadTime.tooShort + extraSeconds + refreshSeconds * Self.delayLevelRatio
+        return min(usual, max(leadTime.best + Self.initialExtraSeconds + refreshSeconds * Self.delayBestRatio, proven))
     }
 
     /// The most a repeated frame can prove: macOS needed one refresh longer than at its best. The rest of that frame's delay
@@ -280,22 +341,22 @@ struct VSyncQueueGuard: Sendable {
             clearing.lastAt = now
             clearing.isWaitingForResult = true
             clearing.lateSince = 0
-            clearing.quietUntil = now + 5 * refreshSeconds
-            lateFrames = 0
+            clearing.quietUntil = now + Self.clearQuietRefreshes * refreshSeconds
+            clock.lateFrames = 0
             leadTime.forgetSamples()
             return true
         }
         guard !clearing.isWaitingForResult, clearing.lateSince > 0, now - clearing.lateSince > Self.lateBeforeClearing, isOwnLineShort,
               now >= clearing.notBefore, now - clearing.lastAt > clearing.wait else { return false }
         // Probes already on their way are shown first.
-        clearing.plannedAt = now + 4 * refreshSeconds
-        clearing.quietUntil = now + 9 * refreshSeconds
+        clearing.plannedAt = now + Self.clearPlanLeadRefreshes * refreshSeconds
+        clearing.quietUntil = now + Self.clearPlanQuietRefreshes * refreshSeconds
         return false
     }
 
     private mutating func learnFromClearing(sentAt: Double) {
         // A picture too many costs a whole refresh. Less than that has other causes, which leaving out a frame can't change.
-        let isLate = leadTime.isAlwaysLate && leadTime.tooShort > leadTime.best + refreshSeconds * 0.75
+        let isLate = leadTime.isAlwaysLate && leadTime.tooShort > leadTime.best + refreshSeconds * Self.lateClearingRefreshRatio
         if leadTime.wasQuick {
             clearing.lateSince = 0
         } else if isLate, clearing.lateSince == 0 {
@@ -307,10 +368,10 @@ struct VSyncQueueGuard: Sendable {
             clearing.failures = 0
             clearing.wait = clearing.waitIfHelped
             // What was held for macOS isn't needed any more.
-            heldUntil = min(heldUntil, sentAt)
-            holdSeconds = DisplayLeadTime.window
-            isSlow = false
-            neededLonger = false
+            hold.until = min(hold.until, sentAt)
+            hold.duration = DisplayLeadTime.window
+            hold.isSlow = false
+            hold.neededLonger = false
         } else if sentAt < clearing.quickTriesUntil, clearing.quickFailures < Self.quickWaitsAfterSwitch.count {
             clearing.wait = Self.quickWaitsAfterSwitch[clearing.quickFailures]
             clearing.quickFailures += 1
@@ -326,9 +387,9 @@ struct VSyncQueueGuard: Sendable {
         lastLeftOut = now
         clearing.notBefore = now + 1
         floorAtTrim = floorSeconds
-        if isSlow, !needsLonger {
-            cameDownAt = now
-            isSlow = false
+        if hold.isSlow, !needsLonger {
+            hold.cameDownAt = now
+            hold.isSlow = false
         }
     }
 
@@ -337,9 +398,9 @@ struct VSyncQueueGuard: Sendable {
     /// doesn't cost repeated frames.
     mutating func startOver(sameSource: Bool) {
         var fresh = VSyncQueueGuard()
-        fresh.assumedSeconds = max(floorSeconds, startedAt > 0 ? 0 : assumedSeconds)
+        fresh.assumedSeconds = max(floorSeconds, clock.startedAt > 0 ? 0 : assumedSeconds)
         if sameSource {
-            fresh.arrivalInterval = arrivalInterval
+            fresh.clock.arrivalInterval = clock.arrivalInterval
             fresh.clearing.lastAt = clearing.lastAt
             fresh.clearing.wait = clearing.wait
             fresh.clearing.waitIfHelped = clearing.waitIfHelped
@@ -362,54 +423,44 @@ struct VSyncQueueGuard: Sendable {
 
     /// After VSync was switched off and on: nothing is in line any more, but what was learned still holds.
     mutating func restartQueue() {
-        pending = 0
-        recentArrivals = SIMD8(repeating: 0)
-        lastCommit = 0
-        lastShown = 0
-        lastDelay = 0
+        clock.resetForQueueRestart()
+        clearing.resetForQueueRestart()
         framesToWatch = 0
-        startedAt = 0
-        lateFrames = 0
-        lastArrival = 0
-        arrivalsCounted = 0
         nextProbeAt = 0
         // Switching can make macOS need longer, so measure again before relying on it.
         leadTime.forgetSamples()
-        clearing.lateSince = 0
-        clearing.plannedAt = 0
-        clearing.isWaitingForResult = false
         lastTrim = -Double.infinity
-        hasJustDiscarded = false
         lastLeftOut = -Double.infinity
         uselessTrimAt = -Double.infinity
         waitAfterUselessTrim = 0
     }
 
     mutating func didCommit(arrival: Double, now: Double) {
-        for index in 0..<7 { recentArrivals[index] = recentArrivals[index + 1] }
-        recentArrivals[7] = arrival
-        pending = min(pending + 1, 8)
-        lastCommit = now
+        for index in 0..<7 { clock.recentArrivals[index] = clock.recentArrivals[index + 1] }
+        clock.recentArrivals[7] = arrival
+        clock.pending = min(clock.pending + 1, 8)
+        clock.lastCommit = now
     }
 
     /// `shownAt` is 0 when the frame never reached the display.
     mutating func didShow(arrival: Double, shownAt: Double) {
-        pending = 0
-        for index in recentArrivals.indices where recentArrivals[index] > arrival {
-            pending += 1
+        clock.pending = 0
+        for index in clock.recentArrivals.indices where clock.recentArrivals[index] > arrival {
+            clock.pending += 1
         }
         guard shownAt > 0, shownAt.isFinite, shownAt > arrival else { return }
         defer {
-            lastShown = max(lastShown, shownAt)
-            lastDelay = shownAt - arrival
+            clock.lastShown = max(clock.lastShown, shownAt)
+            clock.lastDelay = shownAt - arrival
         }
-        guard lastShown > 0, shownAt > lastShown else { return }
-        let interval = shownAt - lastShown
+        guard clock.lastShown > 0, shownAt > clock.lastShown else { return }
+        let interval = shownAt - clock.lastShown
         learnRefresh(from: interval)
 
         let delay = shownAt - arrival
         // The display had nothing to show, and not because the source paused.
-        let missedRefresh = interval > refreshSeconds * 1.5 && delay > lastDelay - refreshSeconds * 0.5
+        let missedRefresh = interval > refreshSeconds * Self.missedRefreshIntervalRatio
+            && delay > clock.lastDelay - refreshSeconds * Self.missedRefreshDelayDropRatio
         if shownAt < clearing.quietUntil {
             return
         } else if isMeasuring(at: shownAt) {
@@ -423,18 +474,19 @@ struct VSyncQueueGuard: Sendable {
 
     /// When to send the next probe frame, if one is due.
     mutating func nextProbe(now: Double) -> Double? {
-        guard lastShown > 0, refreshSeconds > 0, arrivalInterval > 0, !isFastSource, now >= nextProbeAt, now >= clearing.quietUntil else { return nil }
-        let isWatching = leadTime.hasGuess || (isHeldTimeGuessed && now < heldUntil)
-        nextProbeAt = now + (isMeasuring(at: now) && !isWatching ? 0.25 : 0.1)
+        guard clock.lastShown > 0, refreshSeconds > 0, clock.arrivalInterval > 0, !isFastSource,
+              now >= nextProbeAt, now >= clearing.quietUntil else { return nil }
+        let isWatching = leadTime.hasGuess || (hold.isGuessed && now < hold.until)
+        nextProbeAt = now + (isMeasuring(at: now) && !isWatching ? Self.probeIntervalSteadySeconds : Self.probeIntervalWatchingSeconds)
         let lead = leadTime.nextLeadToTry(refresh: refreshSeconds, isWatching: isWatching)
-        let refreshes = ((now + lead - lastShown) / refreshSeconds).rounded(.up)
-        return lastShown + refreshes * refreshSeconds - lead
+        let refreshes = ((now + lead - clock.lastShown) / refreshSeconds).rounded(.up)
+        return clock.lastShown + refreshes * refreshSeconds - lead
     }
 
     mutating func didProbe(sentAt: Double, shownAt: Double) {
         // One handed over before starting over (a VSync switch or a new window size) says nothing about the time after it.
-        guard startedAt > 0, sentAt >= startedAt else { return }
-        guard refreshSeconds > 0, !isFastSource, shownAt > sentAt, shownAt - sentAt < 0.25 else { return }
+        guard clock.startedAt > 0, sentAt >= clock.startedAt else { return }
+        guard refreshSeconds > 0, !isFastSource, shownAt > sentAt, shownAt - sentAt < Self.displaySilentTimeoutSeconds else { return }
         learnLeadTime(sentAt: sentAt, delay: shownAt - sentAt)
     }
 
@@ -442,22 +494,22 @@ struct VSyncQueueGuard: Sendable {
         leadTime.add(sentAt: sentAt, delay: delay, refresh: refreshSeconds, isGuess: isGuess)
         learnFromClearing(sentAt: sentAt)
         guard let needed = leadTime.needed, leadTime.isKnown(at: sentAt) else { return }
-        if isHeldTimeGuessed, sentAt < heldUntil, leadTime.wasLate {
-            heldUntil = max(heldUntil, sentAt + reserveLength)
+        if hold.isGuessed, sentAt < hold.until, leadTime.wasLate {
+            hold.until = max(hold.until, sentAt + hold.reserveLength)
         }
         floorSeconds = min(needed + extraSeconds, Self.maxFloorSeconds)
-        defer { neededLonger = needsLonger }
-        if needsLonger, !neededLonger {
-            if sentAt - cameDownAt < Self.relapseSeconds {
-                holdSeconds = min(holdSeconds * 2, Self.longestHold)
-            } else if sentAt > heldUntil + Self.relapseSeconds {
-                holdSeconds = max(DisplayLeadTime.window, holdSeconds / 2)
+        defer { hold.neededLonger = needsLonger }
+        if needsLonger, !hold.neededLonger {
+            if sentAt - hold.cameDownAt < Self.relapseSeconds {
+                hold.duration = min(hold.duration * 2, Self.longestHold)
+            } else if sentAt > hold.until + Self.relapseSeconds {
+                hold.duration = max(DisplayLeadTime.window, hold.duration / 2)
             }
-            isSlow = true
+            hold.isSlow = true
         }
-        if isSlow, needsLonger {
+        if hold.isSlow, needsLonger {
             holdMeasuredTime(at: sentAt)
-            heldUntil = max(heldUntil, sentAt + holdSeconds - DisplayLeadTime.window)
+            hold.until = max(hold.until, sentAt + hold.duration - DisplayLeadTime.window)
         }
     }
 
@@ -465,22 +517,22 @@ struct VSyncQueueGuard: Sendable {
     private mutating func holdMeasuredTime(at time: Double) {
         // While macOS needs longer all the time, the measured time is right. If only single refreshes are
         // late, the probes rarely see it and what a repeated frame showed counts (see `learnFromStall`).
-        let isReplaceable = isHeldTimeGuessed && leadTime.isAlwaysLate && hasRisenSinceTrim
-        guard isReplaceable || time >= heldUntil || time - heldSince > holdSeconds
-            || (!isHeldTimeGuessed && leadTime.isPrecise && floorSeconds >= heldSeconds) else { return }
+        let isReplaceable = hold.isGuessed && leadTime.isAlwaysLate && hasRisenSinceTrim
+        guard isReplaceable || time >= hold.until || time - hold.since > hold.duration
+            || (!hold.isGuessed && leadTime.isPrecise && floorSeconds >= hold.seconds) else { return }
         if isReplaceable {
             // Not single late refreshes: macOS had just started to need longer.
-            heldUntil = time
+            hold.until = time
         }
-        heldSeconds = floorSeconds
-        heldSince = time
-        isHeldTimeGuessed = false
+        hold.seconds = floorSeconds
+        hold.since = time
+        hold.isGuessed = false
     }
 
     private mutating func learnFromFrame(delay: Double, shownAt: Double, missedRefresh: Bool) {
         if missedRefresh { clearing.notBefore = shownAt + 1 }
         // The gap that a left-out frame leaves reaches the display within a few refreshes.
-        if missedRefresh, shownAt - lastLeftOut < 5 * refreshSeconds, delay > floorSeconds + refreshSeconds {
+        if missedRefresh, shownAt - lastLeftOut < Self.uselessTrimWindowRefreshes * refreshSeconds, delay > floorSeconds + refreshSeconds {
             let isRelapse = shownAt - uselessTrimAt < waitAfterUselessTrim + Self.calmAfterUselessTrim
             waitAfterUselessTrim = isRelapse ? min(waitAfterUselessTrim * 4, Self.longestWaitAfterUselessTrim) : Self.firstWaitAfterUselessTrim
             uselessTrimAt = shownAt
@@ -499,8 +551,8 @@ struct VSyncQueueGuard: Sendable {
             learnFromStall(delay: delay, shownAt: shownAt, floorBefore: floorBeforeStall)
         }
         if extraChangedAt == 0 { extraChangedAt = shownAt }
-        if extraSeconds > Self.initialExtraSeconds, shownAt - extraChangedAt > 600 {
-            extraSeconds = max(Self.initialExtraSeconds, extraSeconds - 0.0005)
+        if extraSeconds > Self.initialExtraSeconds, shownAt - extraChangedAt > Self.extraRelaxIntervalSeconds {
+            extraSeconds = max(Self.initialExtraSeconds, extraSeconds - Self.extraRelaxStep)
             extraChangedAt = shownAt
         }
         guard framesToWatch > 0 else { return }
@@ -514,22 +566,22 @@ struct VSyncQueueGuard: Sendable {
 
     /// Decides whether to keep one refresh in reserve, by how often frames are repeated and whether a reserve helped.
     private mutating func learnFromStall(delay: Double, shownAt: Double, floorBefore: Double) {
-        let endedTooSoon = reserveLength > 0 && shownAt > heldUntil && shownAt - heldUntil < Self.frequentStallSeconds
-        let isFrequent = endedTooSoon || shownAt - lastStall < Self.frequentStallSeconds
-        lastStall = shownAt
+        let endedTooSoon = hold.reserveLength > 0 && shownAt > hold.until && shownAt - hold.until < Self.frequentStallSeconds
+        let isFrequent = endedTooSoon || shownAt - hold.lastStall < Self.frequentStallSeconds
+        hold.lastStall = shownAt
         // How long the frame had already waited at the refresh that it missed.
         let waited = delay - refreshSeconds
         let target = leadTime.best.isFinite ? longestTimeAfterHiccup : floorBefore + refreshSeconds
         if waited > max(floorBefore + refreshSeconds, target + 0.003) {
-            reserveFailedAt = shownAt
-            if isHeldTimeGuessed { heldUntil = min(heldUntil, shownAt) }
+            hold.reserveFailedAt = shownAt
+            if hold.isGuessed { hold.until = min(hold.until, shownAt) }
         }
-        guard isFrequent, shownAt - reserveFailedAt > Self.relapseSeconds else { return }
-        reserveLength = endedTooSoon ? Self.longerReserveSeconds : max(reserveLength, Self.reserveSeconds)
-        heldUntil = max(heldUntil, shownAt + reserveLength)
-        heldSince = shownAt
-        isHeldTimeGuessed = true
-        heldSeconds = min(max(floorSeconds, target), Self.maxFloorSeconds)
+        guard isFrequent, shownAt - hold.reserveFailedAt > Self.relapseSeconds else { return }
+        hold.reserveLength = endedTooSoon ? Self.longerReserveSeconds : max(hold.reserveLength, Self.reserveSeconds)
+        hold.until = max(hold.until, shownAt + hold.reserveLength)
+        hold.since = shownAt
+        hold.isGuessed = true
+        hold.seconds = min(max(floorSeconds, target), Self.maxFloorSeconds)
     }
 
     /// A repeated frame after a trim can also be a hiccup of macOS at that moment. Only when it happens after more than about
@@ -556,7 +608,7 @@ struct VSyncQueueGuard: Sendable {
             // The trim worked, so try a little less next time. Going by time rather than by trims matters
             // when the clocks almost match and trims are minutes apart.
             let relaxation = min((shownAt - floorChangedAt) * Self.relaxationPerSecond, Self.floorStep)
-            if relaxation >= 0.0005 {
+            if relaxation >= Self.minRelaxationStep {
                 floorSeconds = max(Self.initialFloorSeconds, floorSeconds - relaxation)
                 floorChangedAt = shownAt
             }
@@ -565,116 +617,40 @@ struct VSyncQueueGuard: Sendable {
 
     /// Single frames arrive several milliseconds early or late, so only the average over many of them says something.
     private mutating func learnArrivalInterval(_ arrival: Double) {
-        defer { lastArrival = arrival }
-        guard arrivalsCounted > 0, arrival > lastArrival, arrival - lastArrival < 0.1 else {
-            countingSince = arrival
-            arrivalsCounted = 1
+        defer { clock.lastArrival = arrival }
+        guard clock.arrivalsCounted > 0, arrival > clock.lastArrival, arrival - clock.lastArrival < 0.1 else {
+            clock.countingSince = arrival
+            clock.arrivalsCounted = 1
             return
         }
-        let elapsed = arrival - countingSince
-        guard elapsed >= (arrivalInterval == 0 ? 0.5 : 1) else {
-            arrivalsCounted += 1
+        let elapsed = arrival - clock.countingSince
+        guard elapsed >= (clock.arrivalInterval == 0 ? 0.5 : 1) else {
+            clock.arrivalsCounted += 1
             return
         }
-        let average = elapsed / Double(arrivalsCounted)
-        arrivalInterval = arrivalInterval == 0 ? average : arrivalInterval + (average - arrivalInterval) * 0.3
-        countingSince = arrival
-        arrivalsCounted = 1
+        let average = elapsed / Double(clock.arrivalsCounted)
+        clock.arrivalInterval = clock.arrivalInterval == 0
+            ? average
+            : clock.arrivalInterval + (average - clock.arrivalInterval) * 0.3
+        clock.countingSince = arrival
+        clock.arrivalsCounted = 1
     }
 
     private mutating func learnRefresh(from interval: Double) {
         guard interval > 0.003, interval < 0.1 else { return }
-        if refreshSeconds == 0 || interval < refreshSeconds * 0.75 {
+        if refreshSeconds == 0 || interval < refreshSeconds * Self.fastRefreshResetRatio {
             refreshSeconds = interval
-            oddIntervals = 0
-        } else if abs(interval - refreshSeconds) < refreshSeconds * 0.1 {
-            refreshSeconds += (interval - refreshSeconds) * 0.05
-            oddIntervals = 0
+            clock.oddIntervals = 0
+        } else if abs(interval - refreshSeconds) < refreshSeconds * Self.refreshMatchTolerance {
+            refreshSeconds += (interval - refreshSeconds) * Self.refreshSmoothingGain
+            clock.oddIntervals = 0
         } else {
             // A display that switched to a slower refresh never matches again.
-            oddIntervals += 1
-            if oddIntervals >= 120 {
+            clock.oddIntervals += 1
+            if clock.oddIntervals >= Self.oddIntervalsBeforeSwitch {
                 refreshSeconds = interval
-                oddIntervals = 0
+                clock.oddIntervals = 0
             }
         }
-    }
-}
-
-/// How long before a refresh a frame must be handed over to be shown at it, from the times probe frames were shown.
-///
-/// A probe frame sent `lead` before a refresh either makes it (macOS needs at most that) or is shown one
-/// refresh later (macOS needs more). Trying times close to the limit finds it to within about 1 ms.
-struct DisplayLeadTime: Sendable {
-    /// The longest time needed within these seconds counts, so a single good moment doesn't.
-    static let window = 8.0
-    private static let samplesNeeded = 8
-    /// Probes leave up to about 0.5 ms late.
-    private static let spare = 0.0008
-
-    private var samples: [(sentAt: Double, delay: Double, isGuess: Bool)] = []
-    /// A repeated video frame counts as a sample too, but only until this many probes in a row were quick.
-    private static let quickProbesToForgetGuess = 4
-    private(set) var hasGuess = false
-    private var quickInARow = 0
-    private var tries = 0
-    private(set) var needed: Double?
-    /// More than this was needed at some point within the window.
-    private(set) var tooShort = 0.0
-    /// Shortest time that was enough since the start; shows quickly when macOS has recovered.
-    private(set) var best = Double.infinity
-    /// Probes in a row for which the shortest time wasn't enough.
-    private var failedInARow = 0
-    var isAlwaysLate: Bool { failedInARow >= 3 }
-    /// The latest probe was handed over in time but shown a refresh late.
-    private(set) var wasLate = false
-    /// The latest probe was shown after about the shortest time ever seen.
-    private(set) var wasQuick = false
-    /// Known to within about 1 ms.
-    var isPrecise: Bool { needed.map { $0 - tooShort < 0.0015 } ?? false }
-
-    func isKnown(at now: Double) -> Bool {
-        guard needed != nil, samples.count >= Self.samplesNeeded, let last = samples.last else { return false }
-        return now - last.sentAt < 3
-    }
-
-    mutating func forgetSamples() {
-        samples.removeAll(keepingCapacity: true)
-        failedInARow = 0
-        needed = nil
-        tooShort = 0
-    }
-
-    /// While `isWatching`, most tries only look for late refreshes.
-    mutating func nextLeadToTry(refresh: Double, isWatching: Bool) -> Double {
-        tries += 1
-        guard let needed, samples.count >= Self.samplesNeeded else {
-            return refresh * (0.5 + Double(tries % 8) / 8)
-        }
-        if isWatching, tries % 4 != 0 { return min(best, needed) + 0.002 }
-        switch tries % 3 {
-        case 0: return min(best, needed) + Self.spare
-        case 1: return needed + Self.spare
-        default: return needed - tooShort > 0.001 ? (needed + tooShort) / 2 : needed - 0.001
-        }
-    }
-
-    mutating func add(sentAt: Double, delay: Double, refresh: Double, isGuess: Bool = false) {
-        wasLate = delay > best + refresh + 0.0015 && delay < best + refresh * 1.5
-        wasQuick = best.isFinite && delay < best + 0.0015
-        samples.append((sentAt, delay, isGuess))
-        quickInARow = wasQuick ? quickInARow + 1 : 0
-        if quickInARow >= Self.quickProbesToForgetGuess, hasGuess { samples.removeAll { $0.isGuess } }
-        if wasQuick {
-            failedInARow = 0
-        } else if delay > best + refresh * 0.9, delay < best + refresh + 0.0015 {
-            failedInARow = min(failedInARow + 1, 3)
-        }
-        samples.removeAll { $0.sentAt < sentAt - Self.window }
-        hasGuess = samples.contains { $0.isGuess }
-        tooShort = (samples.lazy.map(\.delay).max() ?? 0) - refresh
-        let limit = tooShort
-        needed = samples.lazy.map(\.delay).filter { $0 > limit + 0.0001 }.min()
-        if let needed, samples.count >= Self.samplesNeeded * 2 { best = min(best, needed) }
     }
 }

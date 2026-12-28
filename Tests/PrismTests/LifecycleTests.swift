@@ -143,7 +143,7 @@ extension PrismTests {
         )
     }
 
-    @Test("S2 regression: superseded Home preview start never tears down a newer active preview session")
+    @Test("Superseded Home preview start never tears down a newer active preview session")
     @MainActor
     func launcherPreviewSupersededStartDoesNotKillNewerSession() async {
         final class MockPreviewDriver: LauncherPreviewSessionDriver, Sendable {
@@ -224,7 +224,7 @@ extension PrismTests {
         #expect(driver.state.withLock { !$0.isRunning && $0.activeDeviceID == nil })
     }
 
-    @Test("D1 regression: Home preview never auto-starts on launch, source change, refresh, or window reveal until clicked")
+    @Test("Home preview never auto-starts on launch, source change, refresh, or window reveal until clicked")
     @MainActor
     func launcherPreviewRequiresExplicitClickToStart() async {
         final class RecordingPreviewDriver: LauncherPreviewSessionDriver, Sendable {
@@ -296,7 +296,7 @@ extension PrismTests {
         #expect(driver.state.withLock { $0.starts == ["usb-card-2", "usb-card-2"] })
     }
 
-    @Test("V2 & V3 regression: auto-reconnect resumes within 10s preserving format & audio intent, blocks after 10s, on dismiss/preview, and for Continuity Camera")
+    @Test("Auto-reconnect resumes within 10s preserving format & audio intent, blocks after 10s, on dismiss/preview, and for Continuity Camera")
     @MainActor
     func boundedAutoReconnectRespectsWindowDismissalContinuityAndRestoresSettings() throws {
         let baseInstant = SuspendingClock.now
@@ -563,7 +563,7 @@ extension PrismTests {
         #expect(engine.selectedVideoDeviceID == nil)
     }
 
-    @Test("X1 regression: refreshPermissions on app activation preserves 10s reconnect window and notices when already authorized")
+    @Test("refreshPermissions on app activation preserves 10s reconnect window and notices when already authorized")
     @MainActor
     func refreshPermissionsPreservesReconnectWhenAlreadyAuthorized() async {
         let baseInstant = SuspendingClock.now
@@ -640,7 +640,7 @@ extension PrismTests {
         #expect(engine.pendingDeviceReconnect == nil)
     }
 
-    @Test("X2 regression: preset audio override falls back to card audio when USB port moves, keeps exact match on same port, and respects None")
+    @Test("Preset audio override falls back to card audio when USB port moves, keeps exact match on same port, and respects None")
     @MainActor
     func presetAudioOverrideHandlesMovedUSBPortSamePortAndNone() {
         let fmt = VideoFormatOption(

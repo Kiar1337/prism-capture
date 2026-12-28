@@ -296,8 +296,20 @@ extension CaptureEngine {
             audioSession.removeInput(input)
         }
 
+        var audioInput: AVCaptureDeviceInput?
+        if let audioDevice {
+            do {
+                audioInput = try AVCaptureDeviceInput(device: audioDevice)
+            } catch {
+                let deviceName = audioDevice.localizedName
+                PrismLog.capture.warning(
+                    "Could not open audio input device \(deviceName, privacy: .private): \(error.localizedDescription, privacy: .private)"
+                )
+            }
+        }
+
         if let audioDevice,
-           let aInput = try? AVCaptureDeviceInput(device: audioDevice),
+           let aInput = audioInput,
            audioSession.canAddInput(aInput) {
             audioSession.addInput(aInput)
             audioOutput.setSampleBufferDelegate(audioEngine, queue: audioQueue)

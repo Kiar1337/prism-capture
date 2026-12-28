@@ -22,7 +22,7 @@ Prism Capture works driver-free with standard macOS UVC/UAC capture cards, Conti
 
 ## Chapter 2: Saved Configurations (Presets)
 
-- **Save a Preset:** During capture, open **Display** → **Save Configuration…**, enter a name (e.g. `Console 1080p60`), and click **Save**.
+- **Save a Preset:** During capture, open **Display** → **Save Preset…**, enter a name (e.g. `Console 1080p60`), and click **Save**. It appears under **Presets** on Home.
 - **What Is Saved:**
   - **Capture:** Video device, resolution, frame rate, and pixel format.
   - **Audio:** Input/output devices, mute state, gain, and Audio Sync Delay.
@@ -54,7 +54,7 @@ Open **Display** in the floating control bar:
 
 ## Chapter 4: Filter Effects & Frame Latency
 
-Open **Effects** to see the effects in use. Click **Add Effect** to choose from pictures, drag a slider or click its number to type a value, and click **−** to remove an effect (its settings and file are kept). Drag the handle at the top to resize the panel. The bottom line shows the added delay (`No frames added` = same-frame processing, excluding capture-card, USB, and display latency).
+Open **Effects** to see the effects in use. Click **Add Effect** to choose from pictures, drag a slider or click its number to type a value, and click **−** to remove an effect (its settings and file are kept). Choose **View → Remove All Effects** to turn them all off at once. Drag the handle at the top to resize the panel. The bottom line shows the added delay (`No frames added` = same-frame processing, excluding capture-card, USB, and display latency).
 
 **Show Original** (`⌥⌘O`) shows the picture without effects: click to switch, or hold and let go. Rotate & Flip stays on, and recordings and Instant Replay keep the effects.
 
@@ -81,8 +81,8 @@ Audio runs in its own capture session, decoupled from video so USB clock drift n
 - **Output Device:** Route monitoring to System Default, speakers, headphones, Bluetooth, or a USB DAC. Disconnected outputs fall back to System Default and restore automatically when reconnected.
 - **Monitoring Gain (`0%–200%`):** Smooth gain control with a soft-knee peak limiter above `-0.7 dBFS` to prevent clipping.
 - **Audio Sync Delay (`0–250 ms`):** Delay live monitoring in `1 ms` steps to align with external scalers or displays (saved per preset).
-- **Engine:** Wait-free C11 SPSC stereo ring buffer supporting `Float32`, `Int16`, `Int24`, and `Int32` PCM with sample-rate conversion, drift clamping, rewind concealment, and video-clock retiming for recordings. Uses small sound buffers for low delay.
-- **Lowest Delay:** Turn on **Settings → Advanced → Adaptive Audio Ring Buffer** and use speakers or wired headphones; Bluetooth adds its own delay (often 150 ms or more).
+- **Engine:** Low-latency lock-free stereo audio buffer supporting `Float32`, `Int16`, `Int24`, and `Int32` PCM with sample-rate conversion, drift protection, smooth glitch concealment, and video-clock alignment for recordings. Uses small sound buffers for low delay.
+- **Lowest Delay:** Turn on **Settings → Advanced → Low-Latency Audio Buffer (Experimental)** (off by default — keeps only about 11 ms of sound in reserve when the card delivers steadily, and returns to 32 ms for 5 minutes if the sound breaks up) and use speakers or wired headphones; Bluetooth adds its own delay (often 150 ms or more).
 
 ---
 
@@ -90,7 +90,7 @@ Audio runs in its own capture session, decoupled from video so USB clock drift n
 
 Encoding runs asynchronously on dedicated queues so live preview stays responsive.
 
-- **Screenshots (`⌘S`) & Copy Frame (`⌘⇧C`):** Save **PNG**, **JPEG**, or **HEIC** stills, or copy the current frame (including frozen frames via `⌘P`). HDR stills keep full range (16-bit BT.2100 PQ PNG, 10-bit HDR HEIC, or Display P3 + ISO HDR Gain Map JPEG on macOS 15+). **Copy Frame** automatically places a tone-mapped 8-bit SDR image on the clipboard so pasted images never look washed out (plus 16-bit HDR PNG data on `com.prism.capture.hdr-png` when capturing HDR). **Apply Filters & Color** (on by default) bakes in effects, LUTs, Rotate/Flip, and crop.
+- **Screenshots (`⌘S`) & Copy Frame (`⌘⇧C`):** Save **PNG**, **JPEG**, or **HEIC** stills, or copy the current frame (including frozen frames via `⌘P`). HDR stills keep full range (16-bit BT.2100 PQ PNG, 10-bit HDR HEIC, or Display P3 + ISO HDR Gain Map JPEG on macOS 15+). **Copy Frame** automatically places a tone-mapped 8-bit SDR image on the clipboard so pasted images never look washed out (plus full 16-bit HDR PNG data for apps that support it when capturing HDR). **Apply Filters & Color** (on by default) bakes in effects, LUTs, Rotate/Flip, and crop.
 - **Hardware Recording (`⌘⇧R`):**
   - **H.264** (`.mp4`, AAC 320 kbps) — universal compatibility; auto-upgrades to 10-bit HEVC Main10 in HDR.
   - **HEVC** (`.mp4`, AAC 320 kbps) — high efficiency; automatic 10-bit Main10 in HDR.
@@ -116,7 +116,7 @@ Encoding runs asynchronously on dedicated queues so live preview stays responsiv
 - **Notifications:** Warnings, errors, saved files, and copied frames appear in the top-right corner and leave after 8.5 seconds. Point at one to keep it, or close it with **×**. If capture failed, the reason stays in place of the picture.
 - **Status Badge:** While the controls are hidden, the top-right corner shows how many minutes have been recorded (move the pointer for the exact time), **Original** (while the picture is shown without effects), and **Muted** (for a moment after muting, or as long as a recording runs).
 - **Debug Telemetry:** Toggle under *View* or Settings for 3-second peaks, skipped frames, the sound buffer and sample rate, and signal details. Counters appear only once they are above zero: `Mailbox Skips`, `VSync Trim`, `Render Skips`, `Not Shown` (frames macOS never displayed; counts up normally while the preview is covered), `Underruns`, `Overflows`, `Drift Trims`, and `Rewinds`.
-- **Settings (`⌘,`):** Theme (*Auto / Dark / Light*), **Accent Color**, **Animated Home Backdrop**, **Keep Display Awake** (`⌥⌘K`), Automatic Latency Compensator, HUD/Debug/Float defaults, **Start Captures in Full Screen**, **Sources** visibility tab, Instant Replay, Screenshot/Recording defaults, and **Advanced** (**Adaptive Audio Ring Buffer** experimental toggle, **Measure Latency…** — see below, and **Copy Diagnostics…**, which also lists when the VSync delay went up by about a refresh and what happened just before).
+- **Settings (`⌘,`):** Theme (*Auto / Dark / Light*), **Accent Color**, **Animated Home Backdrop**, **Keep Display Awake** (`⌥⌘K`), Automatic Latency Compensator, HUD/Debug/Float defaults, **Start Captures in Full Screen**, **Sources** visibility tab, Instant Replay, Screenshot/Recording defaults, and **Advanced** (**Low-Latency Audio Buffer (Experimental)** — off by default, keeps ~11 ms in reserve and falls back to 32 ms for 5 min on breakup; **Measure Latency…** — see below; and **Copy Diagnostics…**, which also lists when the VSync delay went up by about a refresh and what happened just before).
 - **Measure Latency… (Settings → Advanced):**
   - **Prism's own delay:** shown live, no setup needed.
   - **Total delay with a cable:** connect your Mac's video output (usually through a USB-C to HDMI adapter) to the capture card's HDMI input, set that display to extend, and start the test. A gray square flashes twice a second for about 10 seconds; press `Esc` anytime to stop. The test stops early if the card doesn't see the display.
@@ -145,7 +145,7 @@ Encoding runs asynchronously on dedicated queues so live preview stays responsiv
 ### Troubleshooting
 
 - **Card not listed:** Check *System Settings → Privacy & Security → Camera*, reconnect USB, and press `⌘R`.
-- **Orange `USB 2.0` badge or low FPS:** Plug directly into a USB-C / Thunderbolt port with a 5 Gbps+ data cable.
+- **Slow USB 2.0 connection or low FPS:** If Home shows `USB 2.0 • 480 Mbps • Slow` (or the HUD shows `USB 2.0` in red), plug directly into a USB-C / Thunderbolt port with a 5 Gbps+ data cable.
 - **Washed-out grays or crushed blacks:** Switch **Color Range** between *Limited* and *Full* in **Display**.
 - **Higher Screen delay in a window:** With VSync on, macOS sometimes shows every frame one refresh later (about 16 ms). Prism tries to end this by leaving out a single frame, which only works while nothing else on the screen is moving. If it lasts, pause other animations or videos, or go to full screen and back.
 - **Audio ahead of video:** Increase **Audio Sync Delay** (`0–250 ms`) in **Audio**.

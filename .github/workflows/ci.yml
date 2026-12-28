@@ -20,7 +20,7 @@ jobs:
     timeout-minutes: 5
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v5
+        uses: actions/checkout@v7
 
       - name: Run static guardrails and repo hygiene
         env:
@@ -35,7 +35,7 @@ jobs:
     timeout-minutes: 25
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v5
+        uses: actions/checkout@v7
 
       - name: Record toolchain key
         id: toolchain
@@ -46,7 +46,7 @@ jobs:
           echo "key=$key" >> "$GITHUB_OUTPUT"
 
       - name: Cache SwiftPM debug build
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: .build
           key: ${{ runner.os }}-debug-${{ steps.toolchain.outputs.key }}-${{ hashFiles('Package.swift', 'Sources/**', 'Tests/**') }}
@@ -66,7 +66,7 @@ jobs:
           swift test --skip-build --filter VSyncQueueGuardTests | tee simulation-test-output.log
 
       - name: Cache SwiftPM PRISM_DEMO build
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: .build-demo
           key: ${{ runner.os }}-demo-${{ steps.toolchain.outputs.key }}-${{ hashFiles('Package.swift', 'Sources/**', 'Tests/**') }}
@@ -113,7 +113,7 @@ jobs:
     timeout-minutes: 25
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v5
+        uses: actions/checkout@v7
 
       - name: Record toolchain key
         id: toolchain
@@ -123,7 +123,7 @@ jobs:
           echo "key=$key" >> "$GITHUB_OUTPUT"
 
       - name: Cache SwiftPM release build
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: .build
           key: ${{ runner.os }}-release-${{ steps.toolchain.outputs.key }}-${{ hashFiles('Package.swift', 'Sources/**') }}
