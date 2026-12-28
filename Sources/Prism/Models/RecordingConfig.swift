@@ -6,6 +6,7 @@ public enum ScreenshotFormat: String, CaseIterable, Identifiable, Codable, Senda
     case png = "PNG"
     case jpeg = "JPEG"
     case heic = "HEIC"
+    case avif = "AVIF"
 
     public var id: String { rawValue }
     public var label: String { rawValue }
@@ -15,6 +16,7 @@ public enum ScreenshotFormat: String, CaseIterable, Identifiable, Codable, Senda
         case .png: return "png"
         case .jpeg: return "jpg"
         case .heic: return "heic"
+        case .avif: return "avif"
         }
     }
 
@@ -23,6 +25,7 @@ public enum ScreenshotFormat: String, CaseIterable, Identifiable, Codable, Senda
         case .png: return UTType.png.identifier as CFString
         case .jpeg: return UTType.jpeg.identifier as CFString
         case .heic: return UTType.heic.identifier as CFString
+        case .avif: return "public.avif" as CFString
         }
     }
 }

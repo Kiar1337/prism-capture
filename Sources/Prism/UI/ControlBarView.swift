@@ -186,7 +186,7 @@ struct ControlBarView: View {
                 .buttonStyle(ToolbarPillButtonStyle())
                 .disabled(!engine.isRunning)
                 .accessibilityLabel("Save screenshot")
-                .help("Save a \(engine.recordingConfig.screenshotFormat.label) screenshot of the current frame to your Save Folder (⌘S)")
+                .help("Save \(engine.recordingConfig.screenshotFormat == .avif ? "an" : "a") \(engine.recordingConfig.screenshotFormat.label) screenshot of the current frame to your Save Folder (⌘S)")
 
                 if engine.isReplayBufferActive {
                     Button {

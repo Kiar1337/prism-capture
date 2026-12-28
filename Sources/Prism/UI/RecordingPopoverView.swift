@@ -42,7 +42,7 @@ struct RecordingPopoverView: View {
                     selection: $recordingConfig.screenshotFormat,
                     menuWidth: 136
                 )
-                .help("PNG saves lossless stills (HDR in 16-bit); JPEG saves compact photos (HDR gain map on macOS 15+); HEIC saves 10-bit HDR stills")
+                .help("PNG saves lossless stills (HDR in 16-bit); JPEG saves compact photos (HDR gain map on macOS 15+); HEIC and AVIF save compact 10-bit HDR stills")
 
                 HStack {
                     Text("Apply Filters & Color")

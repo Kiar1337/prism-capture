@@ -12,7 +12,7 @@ extension PrismSettingsView {
                         selection: $engine.recordingConfig.screenshotFormat,
                         label: { $0.label }
                     )
-                    .frame(width: 216)
+                    .frame(width: 246)
                 }
 
                 settingsToggle(

@@ -247,7 +247,7 @@ extension PrismTests {
         #expect(pq1000 > pq250, "1000-nit HDR (\(pq1000)) should preserve highlight separation over 250-nit (\(pq250)) on SDR target")
     }
 
-    @Test("HDR screenshots preserve 16-bit/10-bit PQ dynamic range across PNG, HEIC, and JPEG")
+    @Test("HDR screenshots preserve 16-bit/10-bit PQ dynamic range across PNG, HEIC, AVIF, and JPEG")
     func hdrSnapshotPreservesPQDynamicRangeAcrossPNGHEICAndJPEG() throws {
         let renderer = try #require(MetalRenderer())
         // Simulate an SDR display (edrHeadroom == 1.0) while capturing HDR10 PQ:
@@ -350,9 +350,21 @@ extension PrismTests {
         }
         let jpgLin = try decodeExpandedEDR(at: jpgURL)
         #expect(jpgLin.right > 3.5, "HDR JPEG 1000-nit highlight should expand well above SDR white (>3.5 EDR), got \(jpgLin.right)")
+
+        // 4. AVIF -> 10-bit ITU-R BT.2100 PQ
+        let avifURL = tmpDir.appendingPathComponent("hdr.avif")
+        #expect(CaptureEngine.writeScreenshot(cgImage: cgImage, format: .avif, to: avifURL) == true)
+        let avifSource = try #require(CGImageSourceCreateWithURL(avifURL as CFURL, nil))
+        let avifProps = try #require(CGImageSourceCopyPropertiesAtIndex(avifSource, 0, nil) as? [CFString: Any])
+        #expect(((avifProps[kCGImagePropertyDepth] as? Int) ?? 0) >= 10)
+        let avifImg = try #require(CGImageSourceCreateImageAtIndex(avifSource, 0, nil))
+        #expect(CaptureEngine.isHDRImage(avifImg) == true)
+        let avifLin = try decodeExpandedEDR(at: avifURL)
+        #expect(abs(avifLin.left - 1.0) < 0.12, "HDR AVIF 203-nit white should decode near 1.0 EDR, got \(avifLin.left)")
+        #expect(avifLin.right > 4.0, "HDR AVIF 1000-nit highlight should stay above 4.0 EDR, got \(avifLin.right)")
     }
 
-    @Test("SDR screenshots remain standard 8-bit SDR across PNG, HEIC, and JPEG")
+    @Test("SDR screenshots remain standard 8-bit SDR across PNG, HEIC, AVIF, and JPEG")
     func sdrSnapshotRemainsEightBitSDR() throws {
         let renderer = try #require(MetalRenderer())
         renderer.apply(DisplaySettings(colorSpaceMode: .rec709), edrHeadroom: 1.0)

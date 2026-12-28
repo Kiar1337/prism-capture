@@ -16,6 +16,7 @@ All notable changes to **Prism Capture** are documented here.
 - **Show Original:** Click or hold the button in the Effects panel, or press `⌥⌘O`, to compare with the picture without effects. Rotate & Flip stays on, and recordings and Instant Replay keep the effects.
 - **Recording Badge:** While the controls are hidden, one badge in the look of the Telemetry HUD shows how many minutes have been recorded (the control bar has the exact time), **Original**, and for a moment after muting, **Muted**. Notifications go below it.
 - **Fewer Late Frames With the HUD:** The Telemetry HUD's numbers now change together once a second instead of up to 10 times. Every change on the screen can hold back a game frame: with VSync off, 12 % of the frames came up to 10 ms late while the HUD was on.
+- **AVIF Stills:** Added **AVIF** (`.avif`) as a native macOS screenshot format with zero external dependencies, saving compact 8-bit SDR and 10-bit HDR (BT.2100 PQ/HLG) stills at visually lossless quality `0.92`.
 
 ---
 

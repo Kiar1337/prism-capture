@@ -278,8 +278,9 @@ extension CaptureEngine {
                         }
                     }
                 }
-            case .png:
-                // 16-bit ITU-R BT.2100 PQ/HLG CGImage writes a standard HDR PNG (cICP) via ImageIO.
+            case .png, .avif:
+                // 16-bit ITU-R BT.2100 PQ/HLG CGImage writes a standard HDR PNG (cICP)
+                // or 10-bit HDR AVIF (CICP) via ImageIO.
                 break
             }
         }
@@ -297,7 +298,9 @@ extension CaptureEngine {
             nil
         case .jpeg:
             [kCGImageDestinationLossyCompressionQuality: 0.94]
-        case .heic:
+        case .heic, .avif:
+            // Quality 0.92 keeps AVIF visually lossless and 10-bit HDR-capable;
+            // macOS ImageIO's AVIF encoder rejects quality 1.0.
             [kCGImageDestinationLossyCompressionQuality: 0.92]
         }
         CGImageDestinationAddImage(dest, cgImage, options as CFDictionary?)

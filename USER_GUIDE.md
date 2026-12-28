@@ -90,7 +90,7 @@ Audio runs in its own capture session, decoupled from video so USB clock drift n
 
 Encoding runs asynchronously on dedicated queues so live preview stays responsive.
 
-- **Screenshots (`⌘S`) & Copy Frame (`⌘⇧C`):** Save **PNG**, **JPEG**, or **HEIC** stills, or copy the current frame (including frozen frames via `⌘P`). HDR stills keep full range (16-bit BT.2100 PQ PNG, 10-bit HDR HEIC, or Display P3 + ISO HDR Gain Map JPEG on macOS 15+). **Copy Frame** automatically places a tone-mapped 8-bit SDR image on the clipboard so pasted images never look washed out (plus full 16-bit HDR PNG data for apps that support it when capturing HDR). **Apply Filters & Color** (on by default) bakes in effects, LUTs, Rotate/Flip, and crop.
+- **Screenshots (`⌘S`) & Copy Frame (`⌘⇧C`):** Save **PNG**, **JPEG**, **HEIC**, or **AVIF** stills, or copy the current frame (including frozen frames via `⌘P`). HDR stills keep full range (16-bit BT.2100 PQ PNG, 10-bit HDR HEIC or AVIF, or Display P3 + ISO HDR Gain Map JPEG on macOS 15+). **Copy Frame** automatically places a tone-mapped 8-bit SDR image on the clipboard so pasted images never look washed out (plus full 16-bit HDR PNG data for apps that support it when capturing HDR). **Apply Filters & Color** (on by default) bakes in effects, LUTs, Rotate/Flip, and crop.
 - **Hardware Recording (`⌘⇧R`):**
   - **H.264** (`.mp4`, AAC 320 kbps) — universal compatibility; auto-upgrades to 10-bit HEVC Main10 in HDR.
   - **HEVC** (`.mp4`, AAC 320 kbps) — high efficiency; automatic 10-bit Main10 in HDR.
@@ -126,7 +126,7 @@ Encoding runs asynchronously on dedicated queues so live preview stays responsiv
 
 | Shortcut | Action |
 | :--- | :--- |
-| `⌘S` | Save Screenshot (PNG / JPEG / HEIC) |
+| `⌘S` | Save Screenshot (PNG / JPEG / HEIC / AVIF) |
 | `⌘⇧C` | Copy Frame to Clipboard |
 | `⌘⇧R` | Start / Stop Hardware Recording |
 | `⌘⇧L` | Save Instant Replay Clip |

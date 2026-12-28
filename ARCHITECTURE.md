@@ -36,7 +36,7 @@ flowchart LR
         PV["MetalVideoView (CAMetalLayer SDR / P3 / EDR HDR)"]
         RM["RecordingManager (H.264 / HEVC / ProRes 422)"]
         RBM["ReplayBufferManager (15s / 30s / 60s Raw or GPU)"]
-        SNAP["Screenshots & Clipboard (PNG / JPEG / HEIC)"]
+        SNAP["Screenshots & Clipboard (PNG / JPEG / HEIC / AVIF)"]
         SPK["CoreAudio Output (Speakers / DAC)"]
     end
 

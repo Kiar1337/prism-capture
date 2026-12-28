@@ -290,6 +290,12 @@ extension PrismTests {
         let loaded = AppPreferencesStore.load(from: defaults)
         #expect(loaded == prefs)
 
+        // Verify AVIF screenshot format round-trips cleanly
+        let avifConfig = RecordingConfig(screenshotFormat: .avif)
+        let avifData = try JSONEncoder().encode(avifConfig)
+        let avifDecoded = try JSONDecoder().decode(RecordingConfig.self, from: avifData)
+        #expect(avifDecoded.screenshotFormat == .avif)
+
         // Legacy / partial JSON must decode safely with defaults
         let emptyDecoded = try JSONDecoder().decode(AppPreferences.self, from: Data("{}".utf8))
         #expect(emptyDecoded == AppPreferences())

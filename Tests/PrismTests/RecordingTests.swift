@@ -144,6 +144,8 @@ extension PrismTests {
         #expect(ScreenshotFormat.jpeg.fileExtension == "jpg")
         #expect(ScreenshotFormat.heic.fileExtension == "heic")
         #expect(ScreenshotFormat.heic.utTypeIdentifier == UTType.heic.identifier as CFString)
+        #expect(ScreenshotFormat.avif.fileExtension == "avif")
+        #expect(ScreenshotFormat.avif.utTypeIdentifier == "public.avif" as CFString)
 
         let fixedDate = Date(timeIntervalSince1970: 1_700_000_000)
         let firstURL = RecordingManager.makeCaptureURL(
@@ -185,6 +187,18 @@ extension PrismTests {
         #expect(CaptureEngine.writeScreenshot(cgImage: cgImage, format: .jpeg, to: jpgURL))
         let jpgData = try Data(contentsOf: jpgURL)
         #expect(Array(jpgData.prefix(2)) == [0xFF, 0xD8])
+
+        let avifURL = RecordingManager.makeCaptureURL(
+            directory: tempDir,
+            prefix: "Prism",
+            fileExtension: ScreenshotFormat.avif.fileExtension,
+            date: fixedDate
+        )
+        #expect(avifURL.pathExtension == "avif")
+        #expect(CaptureEngine.writeScreenshot(cgImage: cgImage, format: .avif, to: avifURL))
+        let avifSource = try #require(CGImageSourceCreateWithURL(avifURL as CFURL, nil))
+        let avifImg = try #require(CGImageSourceCreateImageAtIndex(avifSource, 0, nil))
+        #expect(avifImg.width == 8 && avifImg.height == 8)
 
         let secondURL = RecordingManager.makeCaptureURL(
             directory: tempDir,
