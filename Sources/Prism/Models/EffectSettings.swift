@@ -202,6 +202,16 @@ public enum EffectKind: String, CaseIterable, Identifiable, Codable, Sendable {
         }
     }
 
+    /// Name in the Effects panel.
+    public var title: String {
+        switch self {
+        case .transform: return "Rotate & Flip"
+        case .customCubeLUT: return "Color LUT"
+        case .customMetalShader: return "Custom Shader"
+        default: return label
+        }
+    }
+
     public var hasAddedLatency: Bool {
         self == .lcdGhosting
     }
@@ -311,6 +321,19 @@ public struct EffectSettings: Equatable, Codable, Sendable {
 
     public var hasAnyEffect: Bool {
         !activeKinds.isEmpty
+    }
+
+    /// What "Show Original" leaves on: a turned or mirrored picture stays the way up the game needs it.
+    var withoutFilters: EffectSettings {
+        var original = self
+        original.clearAll()
+        original.transformEnabled = transformEnabled
+        return original
+    }
+
+    /// True if "Show Original" would change the picture.
+    public var hasAnyFilter: Bool {
+        activeKinds.contains { $0 != .transform }
     }
 
     /// Settings of effects that are off don't count, and neither do refreshed bookmarks of the same files.

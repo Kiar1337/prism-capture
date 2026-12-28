@@ -105,6 +105,10 @@ public final class MetalRenderer: Sendable {
 
         private let state = MutexBox(State())
 
+        func isBuilt(_ key: Key) -> Bool {
+            state.withLock { $0.cache[key] != nil }
+        }
+
         func getOrBuild(for key: Key, build: () -> Value?) -> Value? {
             while true {
                 let decision: (cached: Value?, waitGroup: UncheckedSendableBox<DispatchGroup>?, ownerGroup: UncheckedSendableBox<DispatchGroup>?) =
@@ -181,6 +185,8 @@ public final class MetalRenderer: Sendable {
         var customEffectOffscreenPipeline: UncheckedSendableBox<MTLRenderPipelineState>?
         var customEffectHDRPipeline: UncheckedSendableBox<MTLRenderPipelineState>?
         var ghostingResetGeneration: UInt64 = 0
+        /// Leaves the filters out of the preview, but not out of recordings and replays.
+        var showsOriginal = false
         var colorResetGeneration: UInt64 = 0
     }
 
@@ -232,6 +238,17 @@ public final class MetalRenderer: Sendable {
         var ghostingGeneration: UInt64 = 0
         var snapshotTexture: MTLTexture?
         var colorCache = ColorDetectionCache()
+        /// The settings of the last drawn frame, which stay in use while the pipelines for newer
+        /// settings are being built, and that build. Snapshots use neither.
+        var lastDrawnConfig: FrameConfig?
+        var pipelineBuild: (keys: FramePipelineKeys, group: DispatchGroup)?
+
+        /// Before the first frame of a recording or replay: nothing of an earlier one may show in it.
+        mutating func startOver() {
+            passState.hasPrevious = false
+            lastDrawnConfig = nil
+            pipelineBuild = nil
+        }
     }
 
     /// Everything one output (preview, snapshot or recording) keeps between frames, guarded by its
@@ -278,6 +295,8 @@ public final class MetalRenderer: Sendable {
     let hasLoggedFirstPreviewFrame = OSAllocatedUnfairLock(initialState: false)
     let renderStartTime = CFAbsoluteTimeGetCurrent()
     let configState = OSAllocatedUnfairLock(initialState: ConfigState())
+    /// Test hook: runs before every pipeline build, to make it slow or (by throwing) fail.
+    let testPipelineBuildHook = OSAllocatedUnfairLock<(@Sendable () throws -> Void)?>(initialState: nil)
 
     public init?(
         archiveStore customArchiveStore: PipelineArchiveStore? = nil,
@@ -647,7 +666,37 @@ public final class MetalRenderer: Sendable {
         }?.value
     }
 
+    /// The pipelines one frame needs. Building one takes tens of milliseconds the first time.
+    struct FramePipelineKeys: Hashable {
+        let display: DisplayPipelineKey
+        let halation: HalationPipelineKey?
+        let unpack: UnpackPipelineKey?
+    }
+
+    /// True when a frame can be drawn without building a pipeline on the calling thread.
+    func arePipelinesBuilt(_ keys: FramePipelineKeys) -> Bool {
+        displayPipelines.isBuilt(keys.display)
+            && (keys.halation.map(halationPipelines.isBuilt) ?? true)
+            && (keys.unpack.map(unpackPipelines.isBuilt) ?? true)
+    }
+
+    /// Builds what `keys` lacks on background threads, one pipeline per thread. The group is done when
+    /// every build has succeeded or failed.
+    func buildPipelinesInBackground(_ keys: FramePipelineKeys) -> DispatchGroup {
+        let group = DispatchGroup()
+        let queue = DispatchQueue.global(qos: .userInitiated)
+        queue.async(group: group) { [weak self] in _ = self?.displayPipeline(for: keys.display) }
+        if let halation = keys.halation {
+            queue.async(group: group) { [weak self] in _ = self?.halationPipeline(for: halation) }
+        }
+        if let unpack = keys.unpack {
+            queue.async(group: group) { [weak self] in _ = self?.unpackPipeline(for: unpack) }
+        }
+        return group
+    }
+
     func compilePipeline(descriptor: MTLRenderPipelineDescriptor) throws -> MTLRenderPipelineState {
+        try testPipelineBuildHook.withLock { $0 }?()
         if let archiveStore {
             return try archiveStore.makeRenderPipelineState(device: device, descriptor: descriptor)
         }

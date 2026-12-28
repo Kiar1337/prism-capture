@@ -260,6 +260,19 @@ struct PrismApp: App {
                 Toggle("Float on Top", isOn: Bindable(settings).alwaysOnTop)
                     .keyboardShortcut("t", modifiers: .command)
 
+                Divider()
+
+                Toggle("Show Original Picture", isOn: Bindable(settings).showsOriginal)
+                    .keyboardShortcut("o", modifiers: [.command, .option])
+                    .disabled(engine.selectedVideoDeviceID == nil || !settings.display.effects.hasAnyFilter)
+
+                Button("Remove All Effects") {
+                    settings.display.effects.clearAll()
+                }
+                .disabled(!settings.display.effects.hasAnyEffect)
+
+                Divider()
+
                 Button("Cycle Scaling Mode (\(settings.display.scalingMode.rawValue))") {
                     settings.display.cycleScalingMode()
                 }

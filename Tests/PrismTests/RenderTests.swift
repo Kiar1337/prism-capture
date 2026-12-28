@@ -379,6 +379,180 @@ extension PrismTests {
         #expect(t2 != nil)
     }
 
+    /// Holds every pipeline build of `renderer` back until `open()`, like a combination macOS has never built.
+    /// Lets them through after 5 s, so that a frame waiting for a build fails the test instead of hanging it.
+    private final class PipelineBuildGate: Sendable {
+        private let isOpen = OSAllocatedUnfairLock(initialState: false)
+
+        init(_ renderer: MetalRenderer) {
+            let isOpen = isOpen
+            renderer.testPipelineBuildHook.withLock {
+                $0 = {
+                    let deadline = ContinuousClock.now + .seconds(5)
+                    while !isOpen.withLock({ $0 }), ContinuousClock.now < deadline { usleep(500) }
+                }
+            }
+        }
+
+        func open() { isOpen.withLock { $0 = true } }
+        deinit { open() }
+    }
+
+    /// Three looks whose pipelines nothing prepares at start-up.
+    private static func looksNeedingNewPipelines() -> [DisplaySettings] {
+        var bright = DisplaySettings()
+        bright.effects.pictureEnabled = true
+        bright.effects.pictureBrightness = 0.2
+        var scanlines = bright
+        scanlines.effects.crtScanlinesEnabled = true
+        var everything = scanlines
+        everything.effects.crtPhosphorEnabled = true
+        everything.deinterlaceMode = .bob
+        everything.compositeFilter = .strong
+        return [bright, scanlines, everything]
+    }
+
+    @Test("Preview keeps the previous settings while new pipelines build, then shows the newest")
+    func previewKeepsPreviousSettingsWhilePipelinesBuild() async throws {
+        let renderer = try #require(MetalRenderer())
+        let layer = CAMetalLayer()
+        layer.drawableSize = CGSize(width: 64, height: 64)
+        renderer.attach(metalLayer: layer)
+        layer.displaySyncEnabled = false
+        let pixelBuffer = try Self.makeBGRABuffer(width: 32, height: 32) { _ in (128, 128, 128) }
+        func drawn() -> DisplaySettings? { renderer.previewPath.withLock { $0.lastDrawnConfig?.display } }
+
+        let before = DisplaySettings()
+        renderer.apply(before, edrHeadroom: 1)
+        _ = renderer.render(pixelBuffer: pixelBuffer)
+        #expect(drawn() == before)
+
+        let gate = PipelineBuildGate(renderer)
+        for look in Self.looksNeedingNewPipelines() {
+            renderer.apply(look, edrHeadroom: 1)
+            _ = renderer.render(pixelBuffer: pixelBuffer)
+            #expect(drawn() == before)
+        }
+        gate.open()
+        let newest = try #require(Self.looksNeedingNewPipelines().last)
+        let boxed = UncheckedSendableBox(pixelBuffer)
+        #expect(await waitUntil {
+            _ = renderer.render(pixelBuffer: boxed.value)
+            return renderer.previewPath.withLock { $0.lastDrawnConfig?.display == newest && $0.pipelineBuild == nil }
+        })
+    }
+
+    @Test(
+        "Recordings and replays keep the previous look while new pipelines build, then get the newest",
+        arguments: [kCVPixelFormatType_32BGRA, kCVPixelFormatType_64RGBAHalf],
+        [MetalRenderer.OffscreenOutputKind.recording, .replay]
+    )
+    func offscreenOutputKeepsPreviousLookWhilePipelinesBuild(
+        format: OSType,
+        kind: MetalRenderer.OffscreenOutputKind
+    ) async throws {
+        let isHDR = format == kCVPixelFormatType_64RGBAHalf
+        let looks = Self.looksNeedingNewPipelines().map { look in
+            var look = look
+            look.colorSpaceMode = isHDR ? .hdr10PQ : .rec709
+            return look
+        }
+        let source = try Self.makeBGRABuffer(width: 64, height: 64) { _ in (90, 120, 150) }
+        func makeTarget() throws -> CVPixelBuffer {
+            isHDR
+                ? try Self.makeHalfBuffer(width: 64, height: 64) { _ in (0, 0, 0) }
+                : try Self.makeBGRABuffer(width: 64, height: 64) { _ in (0, 0, 0) }
+        }
+        func bytes(_ buffer: CVPixelBuffer) throws -> Data {
+            CVPixelBufferLockBaseAddress(buffer, .readOnly)
+            defer { CVPixelBufferUnlockBaseAddress(buffer, .readOnly) }
+            let base = try #require(CVPixelBufferGetBaseAddress(buffer))
+            return Data(bytes: base, count: CVPixelBufferGetBytesPerRow(buffer) * 64)
+        }
+
+        let reference = try #require(MetalRenderer())
+        let expected = try looks.map { look in
+            reference.apply(look, edrHeadroom: 1)
+            let target = try makeTarget()
+            #expect(reference.renderOffscreenPixelBuffer(source: source, destination: target, outputKind: kind))
+            return try bytes(target)
+        }
+        #expect(Set(expected).count == looks.count)
+
+        let renderer = try #require(MetalRenderer())
+        func draw() async throws -> Data {
+            let target = try makeTarget()
+            #expect(await withCheckedContinuation { continuation in
+                let submitted = renderer.encodeOffscreenPixelBuffer(
+                    source: source, destination: target, outputKind: kind
+                ) { continuation.resume(returning: $0) }
+                if !submitted { continuation.resume(returning: false) }
+            })
+            return try bytes(target)
+        }
+
+        // The first frame already has the right look, and isn't offered before it can be drawn.
+        let target = try makeTarget()
+        let firstGate = PipelineBuildGate(renderer)
+        renderer.apply(looks[0], edrHeadroom: 1)
+        #expect(!renderer.isReadyForFirstFrame(source: source, destination: target, outputKind: kind))
+        firstGate.open()
+        let boxed = UncheckedSendableBox((source: source, target: target))
+        #expect(await waitUntil {
+            renderer.isReadyForFirstFrame(source: boxed.value.source, destination: boxed.value.target, outputKind: kind)
+        })
+        #expect(try await draw() == expected[0])
+
+        let gate = PipelineBuildGate(renderer)
+        for look in looks[1...] {
+            renderer.apply(look, edrHeadroom: 1)
+            #expect(try await draw() == expected[0])
+        }
+        gate.open()
+        let path = kind == .replay ? renderer.replayPath : renderer.recordingPath
+        #expect(await waitUntil {
+            path.withLock { $0.pipelineBuild?.group.wait(timeout: .now()) == .success }
+        })
+        #expect(try await draw() == expected[2])
+
+        // A new recording never starts with the look of the one before.
+        let laterGate = PipelineBuildGate(renderer)
+        var other = looks[0]
+        other.effects.monochromeEnabled = true
+        other.effects.crtPhosphorEnabled = true
+        renderer.apply(other, edrHeadroom: 1)
+        if kind == .replay { renderer.resetReplayTemporalState() } else { renderer.resetRecordingTemporalState() }
+        #expect(!renderer.isReadyForFirstFrame(source: source, destination: target, outputKind: kind))
+        laterGate.open()
+    }
+
+    @Test("A failed pipeline build ends the wait for it and leaves the next settings usable")
+    func failedPipelineBuildDoesNotKeepOldLook() async throws {
+        let renderer = try #require(MetalRenderer())
+        let looks = Self.looksNeedingNewPipelines()
+        let source = UncheckedSendableBox(try Self.makeBGRABuffer(width: 64, height: 64) { _ in (90, 120, 150) })
+        let target = UncheckedSendableBox(try Self.makeBGRABuffer(width: 64, height: 64) { _ in (0, 0, 0) })
+        @Sendable func submit() -> Bool {
+            renderer.encodeOffscreenPixelBuffer(source: source.value, destination: target.value) { _ in }
+        }
+
+        renderer.apply(looks[0], edrHeadroom: 1)
+        #expect(submit())
+        renderer.testPipelineBuildHook.withLock { $0 = { throw CancellationError() } }
+        renderer.apply(looks[1], edrHeadroom: 1)
+        #expect(await waitUntil { !submit() })
+        #expect(!submit())
+        #expect(renderer.recordingPath.withLock { $0.lastDrawnConfig?.display == looks[1] })
+
+        renderer.apply(looks[0], edrHeadroom: 1)
+        #expect(submit())
+        renderer.testPipelineBuildHook.withLock { $0 = nil }
+        renderer.apply(looks[1], edrHeadroom: 1)
+        #expect(await waitUntil {
+            submit() && renderer.recordingPath.withLock { $0.lastDrawnConfig?.display == looks[1] }
+        })
+    }
+
     @Test("LCD Ghosting accumulates true multi-frame exponential persistence decay")
     func lcdGhostingExponentialPersistenceDecay() throws {
         let renderer = try #require(MetalRenderer())
@@ -3534,16 +3708,16 @@ extension PrismTests {
 
         let resolvedSDR: (matrix: UInt32, primaries: UInt32, transfer: UInt32, isHDR: Bool) = (0, 0, 0, false)
         for fmt in [MTLPixelFormat.bgr10a2Unorm, .bgra8Unorm] {
-            let plan = try #require(renderer.makeFramePlan(
+            let plan = renderer.makeFramePlan(
                 source: .init(sdr420v),
                 target: .init(pixelFormat: fmt, width: 64, height: 32) { nil },
                 config: config,
                 resolvedColor: resolvedSDR,
                 options: .init()
-            ))
-            #expect(plan.displayKey.hasColorConv == false)
-            #expect(plan.displayKey.directYUV == true)
-            #expect(keys.contains(plan.displayKey), "Missing prewarm key for \(fmt): \(plan.displayKey)")
+            )
+            #expect(plan.pipelines.display.hasColorConv == false)
+            #expect(plan.pipelines.display.directYUV == true)
+            #expect(keys.contains(plan.pipelines.display), "Missing prewarm key for \(fmt): \(plan.pipelines.display)")
         }
 
         let rgba16Keys = keys.filter { $0.pixelFormat == .rgba16Float }
@@ -3571,15 +3745,15 @@ extension PrismTests {
                 includeEffectsInRecordings: false,
                 isMetalFXSupported: true
             ))
-            let mfxPlan = try #require(renderer.makeFramePlan(
+            let mfxPlan = renderer.makeFramePlan(
                 source: .init(sdr420v),
                 target: .init(pixelFormat: .bgr10a2Unorm, width: 128, height: 64) { nil },
                 config: mfxConfig,
                 resolvedColor: resolvedSDR,
                 options: .init()
-            ))
-            #expect(mfxPlan.displayKey.directYUV == false)
-            #expect(mfxKeys.contains(mfxPlan.displayKey), "Missing MetalFX prewarm key: \(mfxPlan.displayKey)")
+            )
+            #expect(mfxPlan.pipelines.display.directYUV == false)
+            #expect(mfxKeys.contains(mfxPlan.pipelines.display), "Missing MetalFX prewarm key: \(mfxPlan.pipelines.display)")
         }
     }
 

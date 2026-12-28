@@ -17,16 +17,12 @@ extension MetalRenderer {
         frame: inout FrameEncoding
     ) -> MTLTexture {
         var halationTexture: MTLTexture = dummyHalationTexture
-        if plan.needsHalationPass,
+        if let haloKey = plan.pipelines.halation,
            let haloAlloc = ensureOffscreenTexture(&pathState.passState.halation[slot],
                                                   width: max(source.width / 4, 2),
                                                   height: max(source.height / 4, 2),
                                                   pixelFormat: .rgba16Float),
-           let haloPipe = halationPipeline(for: HalationPipelineKey(
-               pixelFormat: .rgba16Float,
-               hasColorConv: plan.hasColorConv,
-               hasEffects: plan.hasEffects
-           )) {
+           let haloPipe = halationPipeline(for: haloKey) {
             frame.pinnedObjects.append(haloPipe)
             frame.pinnedObjects.append(haloAlloc.texture)
             pathState.halationPass.colorAttachments[0].texture = haloAlloc.texture
@@ -48,6 +44,7 @@ extension MetalRenderer {
 
     /// Stage 3 (Stage B): display-resolution scaling, colour conversion, effects, LUT and CRT optics.
     func encodeDisplayStage(
+        _ pipeline: MTLRenderPipelineState,
         into destination: MTLTexture,
         source: StageSource,
         halation: MTLTexture,
@@ -63,7 +60,7 @@ extension MetalRenderer {
         guard let encoder = frame.commandBuffer.makeRenderCommandEncoder(descriptor: displayPass) else {
             return false
         }
-        encoder.setRenderPipelineState(plan.displayPipeline)
+        encoder.setRenderPipelineState(pipeline)
         encoder.setVertexBytes(&frame.uniforms, length: MemoryLayout<RenderUniforms>.stride, index: 0)
         encoder.setFragmentBytes(&frame.uniforms, length: MemoryLayout<RenderUniforms>.stride, index: 0)
         encoder.setFragmentTexture(source.texture, index: 0)

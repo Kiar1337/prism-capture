@@ -134,7 +134,49 @@ struct HUDAlerts: Equatable {
     }
 }
 
-// Isolated Telemetry HUD (prevents 10 Hz re-renders of ContentView)
+/// Everything in the HUD that changes by itself, taken at one moment.
+struct HUDReadings: Equatable {
+    var stats: LatencySnapshot
+    var sound: SoundLatency
+    var audio: AudioRingBuffer.Diagnostics
+    var audioSampleRate: Double
+    var recordingDropped: Int
+    var red: Set<HUDAlerts.Metric> = []
+
+    @MainActor
+    init(_ engine: CaptureEngine, red: Set<HUDAlerts.Metric> = []) {
+        stats = engine.stats
+        sound = engine.soundLatency
+        audio = engine.audioDiagnostics
+        audioSampleRate = engine.audioSampleRate
+        recordingDropped = engine.recordingDroppedFrames
+        self.red = red
+    }
+}
+
+/// Looks for problems twice a second, but hands the HUD new numbers only once a second. Every change on
+/// the screen can hold back a game frame: at 10 changes a second, 12 % of the frames came late (VSync off).
+struct HUDSampler {
+    static let checksPerUpdate = 2
+
+    private var alerts = HUDAlerts()
+    private var checks = 0
+
+    /// Call once per `HUDAlerts.checkInterval`. Returns what to show when it is time for an update.
+    @MainActor
+    mutating func check(_ engine: CaptureEngine) -> HUDReadings? {
+        alerts.check(
+            stats: engine.stats,
+            soundDelayMs: engine.soundLatency.prismMs - Double(engine.audioDelayMs),
+            soundBreaks: engine.audioDiagnostics.underruns &+ engine.audioDiagnostics.overflows,
+            recordingDropped: engine.isRecording ? engine.recordingDroppedFrames : 0
+        )
+        checks += 1
+        return checks.isMultiple(of: Self.checksPerUpdate) ? HUDReadings(engine, red: alerts.red) : nil
+    }
+}
+
+// Isolated Telemetry HUD (keeps its updates out of ContentView)
 
 struct LatencyHUDView: View {
     let engine: CaptureEngine
@@ -146,17 +188,19 @@ struct LatencyHUDView: View {
     let showDebugInfo: Bool
     var onOpenDiagnostics: (() -> Void)? = nil
     @Environment(\.prismAccent) private var prismAccent
-    @State private var alerts = HUDAlerts()
+    /// The body must read the live numbers only from here, or it is drawn again up to 10 times a second.
+    @State private var latest: HUDReadings?
 
     var body: some View {
-        let s = engine.stats
+        let readings = latest ?? HUDReadings(engine)
+        let s = readings.stats
 
         VStack(alignment: .leading, spacing: 7) {
             HStack(alignment: .top, spacing: 18) {
-                frameRateTile(s)
-                pictureTile(s)
-                soundTile
-                droppedTile(s)
+                frameRateTile(readings)
+                pictureTile(readings)
+                soundTile(readings)
+                droppedTile(readings)
             }
 
             infoLine(s)
@@ -165,7 +209,7 @@ struct LatencyHUDView: View {
                 Rectangle()
                     .fill(.white.opacity(0.14))
                     .frame(height: 1)
-                debugGrid(s)
+                debugGrid(readings)
             }
         }
         .monospacedDigit()
@@ -175,17 +219,12 @@ struct LatencyHUDView: View {
         .modifier(LiquidGlassHUDModifier())
         .environment(\.colorScheme, .dark)
         .task {
+            var sampler = HUDSampler()
+            latest = HUDReadings(engine)
             while !Task.isCancelled {
                 try? await Task.sleep(for: .seconds(HUDAlerts.checkInterval))
-                var updated = alerts
-                updated.check(
-                    stats: engine.stats,
-                    soundDelayMs: engine.soundLatency.prismMs - Double(engine.audioDelayMs),
-                    soundBreaks: engine.audioDiagnostics.underruns &+ engine.audioDiagnostics.overflows,
-                    recordingDropped: engine.isRecording ? engine.recordingDroppedFrames : 0
-                )
-                if updated != alerts {
-                    alerts = updated
+                if let update = sampler.check(engine), update != latest {
+                    latest = update
                 }
             }
         }
@@ -193,9 +232,11 @@ struct LatencyHUDView: View {
 
     // MARK: - Main Numbers
 
-    private func frameRateTile(_ s: LatencySnapshot) -> some View {
-        tile(
+    private func frameRateTile(_ r: HUDReadings) -> some View {
+        let s = r.stats
+        return tile(
             .frameRate,
+            red: r.red,
             "Frame Rate",
             icon: "speedometer",
             value: String(format: "%.1f", s.fps),
@@ -205,9 +246,11 @@ struct LatencyHUDView: View {
         .help("Frames arriving from the card each second, and the rate the format promises")
     }
 
-    private func pictureTile(_ s: LatencySnapshot) -> some View {
-        tile(
+    private func pictureTile(_ r: HUDReadings) -> some View {
+        let s = r.stats
+        return tile(
             .picture,
+            red: r.red,
             "Picture Delay",
             icon: "display",
             value: s.screenLatencyMs > 0 ? String(format: "%.0f", s.deliveryLatencyMs + s.screenLatencyMs) : "—",
@@ -217,10 +260,11 @@ struct LatencyHUDView: View {
         .help("Card: from the frame's own timestamp until Prism receives it. Screen: from then until the frame reaches the display. The card's and monitor's own processing are not included.")
     }
 
-    private var soundTile: some View {
-        let sound = engine.soundLatency
+    private func soundTile(_ r: HUDReadings) -> some View {
+        let sound = r.sound
         return tile(
             .sound,
+            red: r.red,
             "Sound Delay",
             icon: "speaker.wave.2.fill",
             value: sound.isKnown ? String(format: "%.0f", sound.totalMs) : "—",
@@ -233,15 +277,17 @@ struct LatencyHUDView: View {
         .help("Prism: from the card capturing the sound until the output receives it, including Audio Sync Delay. Output: what macOS reports the speakers or headphones add (Bluetooth adds the most).")
     }
 
-    private func droppedTile(_ s: LatencySnapshot) -> some View {
-        tile(
+    private func droppedTile(_ r: HUDReadings) -> some View {
+        let s = r.stats
+        return tile(
             .dropped,
+            red: r.red,
             "Dropped",
             icon: "xmark.rectangle",
             value: "\(s.droppedFrames)",
             unit: "",
             parts: engine.isRecording
-                ? [Part("Recording", "\(engine.recordingDroppedFrames)", metric: .recordingDropped)]
+                ? [Part("Recording", "\(r.recordingDropped)", metric: .recordingDropped)]
                 : []
         )
         .help("Frames lost before reaching Prism. While recording, also the frames left out because the encoder or disk fell behind.")
@@ -266,14 +312,15 @@ struct LatencyHUDView: View {
 
     private func tile(
         _ metric: HUDAlerts.Metric,
+        red: Set<HUDAlerts.Metric>,
         _ title: String,
         icon: String,
         value: String,
         unit: String,
         parts: [Part]
     ) -> some View {
-        let isRed = alerts.red.contains(metric)
-        let isAnyRed = isRed || parts.contains { $0.metric.map(alerts.red.contains) ?? false }
+        let isRed = red.contains(metric)
+        let isAnyRed = isRed || parts.contains { $0.metric.map(red.contains) ?? false }
         return VStack(alignment: .leading, spacing: 2) {
             HStack(spacing: 4) {
                 Image(systemName: icon)
@@ -290,7 +337,7 @@ struct LatencyHUDView: View {
                     .foregroundStyle(.white.opacity(0.6))
             }
             ForEach(parts, id: \.label) { part in
-                let isPartRed = part.metric.map(alerts.red.contains) ?? false
+                let isPartRed = part.metric.map(red.contains) ?? false
                 HStack(spacing: 6) {
                     Text(part.label)
                         .foregroundStyle(.white.opacity(0.6))
@@ -367,9 +414,10 @@ struct LatencyHUDView: View {
 
     // MARK: - Debug Telemetry (Settings -> General or View menu)
 
-    private func debugGrid(_ s: LatencySnapshot) -> some View {
-        let audio = engine.audioDiagnostics
-        let rate = max(engine.audioSampleRate, 8_000)
+    private func debugGrid(_ r: HUDReadings) -> some View {
+        let s = r.stats
+        let audio = r.audio
+        let rate = max(r.audioSampleRate, 8_000)
         return Grid(alignment: .leadingFirstTextBaseline, horizontalSpacing: 12, verticalSpacing: 4) {
             row("3s Peak") {
                 metric("Card", String(format: "%.1f ms", s.peakDeliveryLatencyMs))

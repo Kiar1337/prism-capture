@@ -111,6 +111,15 @@ extension MetalRenderer {
         updateDisplay { $0.effects = settings }
     }
 
+    /// Shows the preview without filters. Screenshots, recordings and Instant Replay keep them.
+    func setShowsOriginal(_ isOn: Bool) {
+        let didChange = configState.withLock { state in
+            defer { state.showsOriginal = isOn }
+            return state.showsOriginal != isOn && state.display.effects.hasAnyFilter
+        }
+        if didChange { noteForDelayLog(.effectsChanged) }
+    }
+
     /// Mutates the display settings under the lock, clamping overscan and noting when LCD ghosting
     /// is switched on (its history must restart rather than blend in a stale frame).
     private func updateDisplay(edrHeadroom: Float? = nil, _ change: @Sendable (inout DisplaySettings) -> Void) {
@@ -160,7 +169,7 @@ extension MetalRenderer {
 
     /// A consistent copy of everything a frame needs, taken under `configState` once per frame.
     struct FrameConfig {
-        let layer: CAMetalLayer?
+        var layer: CAMetalLayer?
         var display: DisplaySettings
         var edrHeadroom: Float
         var lutTexture: MTLTexture?
@@ -175,6 +184,7 @@ extension MetalRenderer {
         let prevDetectedHDR: Bool
         let prevDetectedTransfer: UInt32
         let prevDetectedDisplayP3: Bool
+        let showsOriginal: Bool
     }
 
     func captureFrameConfig() -> FrameConfig {
@@ -194,8 +204,17 @@ extension MetalRenderer {
             colorResetGen: state.colorResetGeneration,
             prevDetectedHDR: state.detectedHDRSignal,
             prevDetectedTransfer: state.detectedHDRTransfer,
-            prevDetectedDisplayP3: state.detectedDisplayP3Primaries
+            prevDetectedDisplayP3: state.detectedDisplayP3Primaries,
+            showsOriginal: state.showsOriginal
         )
+    }
+
+    func previewFrameConfig() -> FrameConfig {
+        var config = captureFrameConfig()
+        if config.showsOriginal {
+            config.display.effects = config.display.effects.withoutFilters
+        }
+        return config
     }
 
     // MARK: - Live Preview Rendering
@@ -231,9 +250,9 @@ extension MetalRenderer {
         let startTime = CFAbsoluteTimeGetCurrent()
         let startMediaTime = CACurrentMediaTime()
         let frameArrival = arrivalMediaTime ?? startMediaTime
-        let config = captureFrameConfig()
+        let latestConfig = previewFrameConfig()
 
-        guard let layer = config.layer else {
+        guard let layer = latestConfig.layer else {
             return nil
         }
 
@@ -276,19 +295,10 @@ extension MetalRenderer {
             return nil
         }
 
-        let scale = Self.computeAspectScale(
-            videoWidth: Float(width),
-            videoHeight: Float(height),
-            viewWidth: Float(drawableSize.width),
-            viewHeight: Float(drawableSize.height),
-            mode: config.display.scalingMode,
-            aspectOverride: config.display.aspectRatioOverride,
-            swapsAxes: config.display.effects.isQuarterTurnRotated
-        )
-
         return previewPath.withLock { pathState -> Double? in
-            if config.colorResetGen != pathState.colorCache.renderedColorResetGeneration {
-                pathState.colorCache = ColorDetectionCache(renderedColorResetGeneration: config.colorResetGen)
+            if latestConfig.colorResetGen != pathState.colorCache.renderedColorResetGeneration {
+                pathState.colorCache = ColorDetectionCache(renderedColorResetGeneration: latestConfig.colorResetGen)
+                pathState.lastDrawnConfig = nil
             }
 
             if width != pathState.colorCache.lastMatrixWidth
@@ -305,6 +315,33 @@ extension MetalRenderer {
                 pathState.passState.hasPrevious = false
             }
 
+            // Acquire CAMetalDrawable as late as possible (after Stage A unpack + Stage A2 halation)
+            // so the drawable is never held during setup or offscreen prepasses.
+            var acquiredDrawable: CAMetalDrawable?
+            let source = FrameSource(pixelBuffer)
+            let target = FrameTarget(
+                pixelFormat: layer.pixelFormat,
+                width: Int(drawableSize.width),
+                height: Int(drawableSize.height),
+                acquire: {
+                    guard let drawable = layer.nextDrawable() else { return nil }
+                    acquiredDrawable = drawable
+                    return drawable.texture
+                }
+            )
+            let options = FrameOptions(allowGhosting: true)
+            let config = configToDraw(latest: latestConfig, source: source, target: target,
+                                      options: options, pathState: &pathState)
+            let scale = Self.computeAspectScale(
+                videoWidth: Float(width),
+                videoHeight: Float(height),
+                viewWidth: Float(drawableSize.width),
+                viewHeight: Float(drawableSize.height),
+                mode: config.display.scalingMode,
+                aspectOverride: config.display.aspectRatioOverride,
+                swapsAxes: config.display.effects.isQuarterTurnRotated
+            )
+
             let resolvedColor = resolveColorPipeline(
                 pixelBuffer: pixelBuffer,
                 width: width,
@@ -314,9 +351,9 @@ extension MetalRenderer {
             )
 
             let detectedP3 = (!resolvedColor.isHDR && resolvedColor.primaries == 1)
-            if resolvedColor.isHDR != config.prevDetectedHDR
-                || resolvedColor.transfer != config.prevDetectedTransfer
-                || detectedP3 != config.prevDetectedDisplayP3 {
+            if resolvedColor.isHDR != latestConfig.prevDetectedHDR
+                || resolvedColor.transfer != latestConfig.prevDetectedTransfer
+                || detectedP3 != latestConfig.prevDetectedDisplayP3 {
                 configState.withLock { state in
                     state.detectedHDRSignal = resolvedColor.isHDR
                     state.detectedHDRTransfer = resolvedColor.transfer
@@ -324,28 +361,16 @@ extension MetalRenderer {
                 }
             }
 
-            // Acquire CAMetalDrawable as late as possible (after Stage A unpack + Stage A2 halation)
-            // so the drawable is never held during setup or offscreen prepasses.
-            var acquiredDrawable: CAMetalDrawable?
             guard let commandBuffer = encodeFrame(
-                source: FrameSource(pixelBuffer),
-                target: FrameTarget(
-                    pixelFormat: layer.pixelFormat,
-                    width: Int(drawableSize.width),
-                    height: Int(drawableSize.height),
-                    acquire: {
-                        guard let drawable = layer.nextDrawable() else { return nil }
-                        acquiredDrawable = drawable
-                        return drawable.texture
-                    }
-                ),
+                source: source,
+                target: target,
                 scale: scale,
                 timeSeconds: Float(max(0, startTime - renderStartTime)),
                 config: config,
                 resolvedColor: resolvedColor,
                 pathState: &pathState,
                 isPreviewPath: true,
-                options: FrameOptions(allowGhosting: true)
+                options: options
             ), let drawable = acquiredDrawable else {
                 // No drawable (nextDrawable() timed out or failed) or encoding failed: this frame never
                 // reaches the screen.

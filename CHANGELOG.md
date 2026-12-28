@@ -8,6 +8,17 @@ All notable changes to **Prism Capture** are documented here.
 
 ---
 
+## v0.6.4 (Build 20) — Unreleased
+
+- **Recordings Without Gaps:** Turning on an effect for the first time no longer costs frames in recordings and Instant Replay (before: 1 to 9 frames), and the preview pauses for less time (longest gap in tests 24 to 28 ms instead of 56 to 189 ms). The GPU pipelines for new settings are now built in the background, and each output keeps its previous look for the few frames until they are ready. A recording that starts with effects that were never used before begins a few frames later instead of having a gap.
+- **New Home:** Sources or presets on the left and the preview on the right at every window size, with **Refresh**, **Format**, and **Launch Capture** always in view. A slow USB connection is named in the list, the arrow keys move through the sources, and the shown format sits next to Launch. Presets work as before. Cards use a standard material, and Liquid Glass is kept for the controls, as Apple recommends.
+- **New Effects Panel:** Shows only the effects in use, each with a small picture of the game and its sliders. **Add Effect** shows all effects as pictures. Every value can be typed, and the panel can be resized. Removing an effect keeps its settings and its file; **Clear** used to unload the color LUT and shader while still showing their names.
+- **Show Original:** Click or hold the button in the Effects panel, or press `⌥⌘O`, to compare with the picture without effects. Rotate & Flip stays on, and recordings and Instant Replay keep the effects.
+- **Recording Badge:** While the controls are hidden, one badge in the look of the Telemetry HUD shows how many minutes have been recorded (the control bar has the exact time), **Original**, and for a moment after muting, **Muted**. Notifications go below it.
+- **Fewer Late Frames With the HUD:** The Telemetry HUD's numbers now change together once a second instead of up to 10 times. Every change on the screen can hold back a game frame: with VSync off, 12 % of the frames came up to 10 ms late while the HUD was on.
+
+---
+
 ## v0.6.3 (Build 19) — 2026-12-22 (Soak/TSan CI, Per-Key Shaders, 16-Bit LUTs & Color Precision)
 
 - **CI & Test Soak:** Right-sized `.github/workflows/soak.yml` (`runs: 6`, `timeout-minutes: 60`, 900 s per-run alarm timeout), streamed per-run rows to `$GITHUB_STEP_SUMMARY`, uploaded `soak-run-*.log` / `tsan-output.log` artifacts (`if: always()`), added a cached weekly Thread Sanitizer sweep (`--sanitize=thread --scratch-path .build-tsan`, `TSAN_OPTIONS=halt_on_error=1`; `tsan_sweep.sh` retries only Xcode 27.3's own `__tsan::MetaMap` crash, never race reports or test failures), ignored `.build-tsan/`, and cached `.build-demo` in `.github/workflows/ci.yml`.

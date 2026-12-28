@@ -62,7 +62,7 @@ extension MetalRenderer {
         var encodePQForRecording = false
     }
 
-    /// Which stages run and with which pipelines, decided once per frame.
+    /// Which stages run and with which pipelines, decided once per frame. Making it builds nothing.
     struct FramePlan {
         let isLinearHDROutput: Bool
         let encodesPQ: Bool
@@ -70,19 +70,14 @@ extension MetalRenderer {
         let outputMode: UInt32
         let ycbcrRangeMode: UInt32
         let effectFlags: UInt32
-        let hasColorConv: Bool
-        let hasEffects: Bool
         let useDirectYUV: Bool
-        let needsSourcePrepass: Bool
         let useMetalFX: Bool
         let metalFXOutputWidth: Int
         let metalFXOutputHeight: Int
-        let needsHalationPass: Bool
         /// Non-nil only when the custom-shader stage runs.
         let customPipeline: MTLRenderPipelineState?
         let useGhosting: Bool
-        let displayKey: DisplayPipelineKey
-        let displayPipeline: MTLRenderPipelineState
+        let pipelines: FramePipelineKeys
         let ghostBlendPipeline: MTLRenderPipelineState
 
         var needsTwoPass: Bool { customPipeline != nil || useGhosting }
@@ -152,8 +147,9 @@ extension MetalRenderer {
             pathState.passState.hasPrevious = false
         }
 
-        guard let plan = makeFramePlan(source: source, target: target, config: config,
-                                       resolvedColor: resolvedColor, options: options),
+        let plan = makeFramePlan(source: source, target: target, config: config,
+                                 resolvedColor: resolvedColor, options: options)
+        guard let displayPipeline = displayPipeline(for: plan.pipelines.display),
               // Unretained references avoid per-draw retain/release traffic; everything the GPU
               // touches is pinned in the completion handler at the end.
               let commandBuffer = pathState.queue.makeCommandBufferWithUnretainedReferences() else {
@@ -181,7 +177,7 @@ extension MetalRenderer {
             uniforms: makeUniforms(source: source, target: target, scale: scale, chromaOffset: chromaOffset,
                                    timeSeconds: timeSeconds, config: config, resolvedColor: resolvedColor, plan: plan),
             lut: lut,
-            pinnedObjects: [lut, plan.displayPipeline]
+            pinnedObjects: [lut, displayPipeline]
         )
 
         // 1-2. Source, optional MetalFX spatial upscale, and halation prepasses run before the target is acquired.
@@ -196,7 +192,7 @@ extension MetalRenderer {
                 "MetalFX 2×"
             } else if plan.useDirectYUV {
                 "Direct YUV"
-            } else if plan.needsSourcePrepass {
+            } else if plan.pipelines.unpack != nil {
                 "2-Stage RGB"
             } else {
                 "Direct RGB"
@@ -238,7 +234,7 @@ extension MetalRenderer {
         } else {
             displayTarget = targetTexture
         }
-        guard encodeDisplayStage(into: displayTarget, source: stageSource, halation: halation,
+        guard encodeDisplayStage(displayPipeline, into: displayTarget, source: stageSource, halation: halation,
                                  scale: scale, displayPass: pathState.displayPass, plan: plan, frame: &frame) else {
             return nil
         }
@@ -295,7 +291,7 @@ extension MetalRenderer {
         config: FrameConfig,
         resolvedColor: (matrix: UInt32, primaries: UInt32, transfer: UInt32, isHDR: Bool),
         options: FrameOptions
-    ) -> FramePlan? {
+    ) -> FramePlan {
         let display = config.display
         let effects = display.effects
         let isLinearHDROutput = (target.pixelFormat == .rgba16Float)
@@ -386,10 +382,6 @@ extension MetalRenderer {
             useMetalFX: useMetalFX,
             directYUV: useDirectYUV
         )
-        guard let displayPipe = displayPipeline(for: displayKey) else {
-            return nil
-        }
-
         return FramePlan(
             isLinearHDROutput: isLinearHDROutput,
             encodesPQ: encodesPQ,
@@ -397,19 +389,105 @@ extension MetalRenderer {
             outputMode: outputMode,
             ycbcrRangeMode: ycbcrRangeMode,
             effectFlags: effectFlags,
-            hasColorConv: hasColorConv,
-            hasEffects: displayKey.hasEffects,
             useDirectYUV: useDirectYUV,
-            needsSourcePrepass: needsSourcePrepass,
             useMetalFX: useMetalFX,
             metalFXOutputWidth: metalFXOutputWidth,
             metalFXOutputHeight: metalFXOutputHeight,
-            needsHalationPass: needsHalationPass,
             customPipeline: customPipeline,
             useGhosting: options.allowGhosting && effects.lcdGhostingEnabled,
-            displayKey: displayKey,
-            displayPipeline: displayPipe,
+            pipelines: FramePipelineKeys(
+                display: displayKey,
+                halation: needsHalationPass
+                    ? HalationPipelineKey(pixelFormat: .rgba16Float, hasColorConv: hasColorConv, hasEffects: displayKey.hasEffects)
+                    : nil,
+                unpack: needsSourcePrepass
+                    ? Self.makeUnpackPipelineKey(sourcePixelFormat: source.pixelFormat, display: display)
+                    : nil
+            ),
             ghostBlendPipeline: ghostBlendPipeline
+        )
+    }
+
+    // MARK: - Settings Changes Without Late Frames
+
+    /// `latest`, or the settings of the last drawn frame while the pipelines for `latest` are still being
+    /// built in the background. A frame that waited for them would be late on screen, and a recording
+    /// would lose the frames that arrive meanwhile. If a build fails, the frame uses `latest` anyway.
+    func configToDraw(
+        latest: FrameConfig,
+        source: FrameSource,
+        target: FrameTarget,
+        options: FrameOptions,
+        pathState: inout RenderPathState
+    ) -> FrameConfig {
+        if let previous = pathState.lastDrawnConfig,
+           previous.display != latest.display || (previous.lutTexture == nil) != (latest.lutTexture == nil),
+           isBuildingPipelines(for: latest, source: source, target: target, options: options, pathState: &pathState),
+           arePipelinesBuilt(pipelineKeys(for: previous, source: source, target: target, options: options)) {
+            return previous
+        }
+        pathState.pipelineBuild = nil
+        pathState.lastDrawnConfig = latest
+        pathState.lastDrawnConfig?.layer = nil // Never keep the layer alive from here.
+        return latest
+    }
+
+    /// True while pipelines this frame needs are being built. Starts that build if necessary.
+    func isBuildingPipelines(
+        for config: FrameConfig,
+        source: FrameSource,
+        target: FrameTarget,
+        options: FrameOptions,
+        pathState: inout RenderPathState
+    ) -> Bool {
+        let keys = pipelineKeys(for: config, source: source, target: target, options: options)
+        guard !arePipelinesBuilt(keys) else { return false }
+        if let build = pathState.pipelineBuild, build.keys == keys {
+            return build.group.wait(timeout: .now()) == .timedOut
+        }
+        pathState.pipelineBuild = (keys, buildPipelinesInBackground(keys))
+        return true
+    }
+
+    private func pipelineKeys(
+        for config: FrameConfig,
+        source: FrameSource,
+        target: FrameTarget,
+        options: FrameOptions
+    ) -> FramePipelineKeys {
+        let color = resolveColorPipeline(pixelBuffer: source.pixelBuffer, width: source.width,
+                                         height: source.height, mode: config.display.colorSpaceMode)
+        return makeFramePlan(source: source, target: target, config: config,
+                             resolvedColor: color, options: options).pipelines
+    }
+
+    private static func sourceRGBFormat(for pixelFormat: OSType) -> MTLPixelFormat {
+        pixelFormat == kCVPixelFormatType_64RGBAHalf ? .rgba16Float : .bgr10a2Unorm
+    }
+
+    private static func unpackSourceKind(for pixelFormat: OSType) -> UnpackSourceKind {
+        switch pixelFormat {
+        case kCVPixelFormatType_422YpCbCr8: .uyvy
+        case kCVPixelFormatType_422YpCbCr8_yuvs: .yuy2
+        case let format where biPlanarYUVFormats.contains(format): .nv12
+        default: .bgra
+        }
+    }
+
+    private static func makeUnpackPipelineKey(
+        sourcePixelFormat: OSType,
+        display: DisplaySettings
+    ) -> UnpackPipelineKey {
+        let sourceKind = unpackSourceKind(for: sourcePixelFormat)
+        let filterMode: UInt32 = (sourceKind == .nv12 && display.compositeFilter == .off)
+            ? (display.scalingFilter == .metalFX ? ScalingFilter.bicubic.rawValue : display.scalingFilter.rawValue)
+            : 0
+        return UnpackPipelineKey(
+            sourceKind: sourceKind,
+            pixelFormat: sourceRGBFormat(for: sourcePixelFormat),
+            deinterlaceMode: display.deinterlaceMode.rawValue,
+            compositeMode: display.compositeFilter.rawValue,
+            filterMode: filterMode
         )
     }
 
@@ -505,7 +583,7 @@ extension MetalRenderer {
             return StageSource(texture: bound.tex0, chroma: chroma)
         }
 
-        guard plan.needsSourcePrepass else {
+        guard let unpackKey = plan.pipelines.unpack else {
             let mtlFormat: MTLPixelFormat = switch pixelFormat {
             case kCVPixelFormatType_ARGB2101010LEPacked: .bgr10a2Unorm
             case kCVPixelFormatType_64RGBAHalf: .rgba16Float
@@ -522,68 +600,48 @@ extension MetalRenderer {
         // Stage A outputs transfer-encoded [0, 1] RGB (Stage B performs HDR/EDR linearization),
         // so 10-bit .bgr10a2Unorm preserves full 8/10-bit YUV/HLG/PQ precision at half the bandwidth
         // of .rgba16Float. Only 64RGBAHalf extended-range float sources need .rgba16Float here.
-        let sourceRGBFormat: MTLPixelFormat = (pixelFormat == kCVPixelFormatType_64RGBAHalf)
-            ? .rgba16Float
-            : .bgr10a2Unorm
+        let sourceRGBFormat = Self.sourceRGBFormat(for: pixelFormat)
         guard let sourceAlloc = ensureOffscreenTexture(&pathState.passState.sourceRGB[slot],
                                                        width: width, height: height,
                                                        pixelFormat: sourceRGBFormat) else {
             return nil
         }
 
-        let sourceKind: UnpackSourceKind
         let boundTextures: (tex0: MTLTexture, tex1: MTLTexture?, retained: [CVMetalTexture])?
         switch pixelFormat {
         case kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
              kCVPixelFormatType_420YpCbCr8BiPlanarFullRange:
-            sourceKind = .nv12
             boundTextures = wrapBiPlanarYUV(pixelBuffer: pixelBuffer, textureCache: textureCache,
                                             width: width, height: height, is10Bit: false, is422: false)
         case kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange,
              kCVPixelFormatType_420YpCbCr10BiPlanarFullRange:
-            sourceKind = .nv12
             boundTextures = wrapBiPlanarYUV(pixelBuffer: pixelBuffer, textureCache: textureCache,
                                             width: width, height: height, is10Bit: true, is422: false)
         case kCVPixelFormatType_422YpCbCr10BiPlanarVideoRange,
              kCVPixelFormatType_422YpCbCr10BiPlanarFullRange:
-            sourceKind = .nv12
             boundTextures = wrapBiPlanarYUV(pixelBuffer: pixelBuffer, textureCache: textureCache,
                                             width: width, height: height, is10Bit: true, is422: true)
         case kCVPixelFormatType_422YpCbCr8: // '2vuy' (UYVY)
-            sourceKind = .uyvy
             boundTextures = wrapSinglePlane(pixelBuffer: pixelBuffer, textureCache: textureCache,
                                             mtlPixelFormat: .rgba8Unorm, width: width / 2, height: height)
         case kCVPixelFormatType_422YpCbCr8_yuvs: // 'yuvs' (YUY2)
-            sourceKind = .yuy2
             boundTextures = wrapSinglePlane(pixelBuffer: pixelBuffer, textureCache: textureCache,
                                             mtlPixelFormat: .rgba8Unorm, width: width / 2, height: height)
         case kCVPixelFormatType_ARGB2101010LEPacked:
-            sourceKind = .bgra
             boundTextures = wrapSinglePlane(pixelBuffer: pixelBuffer, textureCache: textureCache,
                                             mtlPixelFormat: .bgr10a2Unorm, width: width, height: height)
         case kCVPixelFormatType_64RGBAHalf:
-            sourceKind = .bgra
             boundTextures = wrapSinglePlane(pixelBuffer: pixelBuffer, textureCache: textureCache,
                                             mtlPixelFormat: .rgba16Float, width: width, height: height)
         case kCVPixelFormatType_32BGRA:
-            sourceKind = .bgra
             boundTextures = wrapSinglePlane(pixelBuffer: pixelBuffer, textureCache: textureCache,
                                             mtlPixelFormat: .bgra8Unorm, width: width, height: height)
         default:
             return nil
         }
 
-        let unpackFilterMode: UInt32 = (sourceKind == .nv12 && config.display.compositeFilter == .off)
-            ? (config.display.scalingFilter == .metalFX ? ScalingFilter.bicubic.rawValue : config.display.scalingFilter.rawValue)
-            : 0
         guard let boundTextures,
-              let unpackPipe = unpackPipeline(for: UnpackPipelineKey(
-                  sourceKind: sourceKind,
-                  pixelFormat: sourceRGBFormat,
-                  deinterlaceMode: config.display.deinterlaceMode.rawValue,
-                  compositeMode: config.display.compositeFilter.rawValue,
-                  filterMode: unpackFilterMode
-              )) else {
+              let unpackPipe = unpackPipeline(for: unpackKey) else {
             return nil
         }
         frame.retainedTextures = boundTextures.retained

@@ -15,6 +15,21 @@ extension CaptureEngine {
         isVideoFrozen.toggle()
     }
 
+    /// A small picture of the game without effects, for the Effects panel.
+    func requestSmallPicture(covering size: CGSize, _ completion: @escaping @Sendable (CGImage?) -> Void) {
+        #if PRISM_DEMO
+        if DemoModeConfig.active != nil {
+            completion(lastDemoPixelBuffer.flatMap(DemoFrameGenerator.makeCGImage(from:)))
+            return
+        }
+        #endif
+        guard isRunning else {
+            completion(nil)
+            return
+        }
+        videoDelegate.requestSmallPicture(covering: size, completion)
+    }
+
     public func takeScreenshot() {
         guard isRunning else { return }
         let targetDir = recordingConfig.effectiveDirectory

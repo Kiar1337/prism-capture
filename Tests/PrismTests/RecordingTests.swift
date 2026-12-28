@@ -571,6 +571,7 @@ extension PrismVideoEncoderTests {
                 sampleTiming: &timing,
                 sampleBufferOut: &sb
             ) == noErr)
+            if i == 0 { try Self.buildPipelines(for: try #require(sb), renderer: renderer) }
             manager.appendProcessedVideoFrame(sampleBuffer: try #require(sb), renderer: renderer)
 
             var block: CMBlockBuffer?
@@ -981,6 +982,7 @@ extension PrismVideoEncoderTests {
                 sampleTiming: &timing,
                 sampleBufferOut: &sb
             ) == noErr)
+            if i == 0 { try Self.buildPipelines(for: try #require(sb), renderer: renderer, isHDR: true) }
             manager.appendProcessedVideoFrame(sampleBuffer: try #require(sb), renderer: renderer)
             await manager.drainWriteQueue()
         }
@@ -995,6 +997,19 @@ extension PrismVideoEncoderTests {
         let firstDesc = try #require(descriptions.first)
         let mediaSubType = CMFormatDescriptionGetMediaSubType(firstDesc)
         #expect(mediaSubType == kCMVideoCodecType_HEVC, "expected HEVC ('hvc1') for HDR recording, got \(PixelFormatClassifier.fourCCString(mediaSubType))")
+    }
+
+    /// Builds what a recording or replay of `frame` needs, so that not even its first frame is left out.
+    static func buildPipelines(for frame: CMSampleBuffer, renderer: MetalRenderer, isHDR: Bool = false) throws {
+        let source = try #require(CMSampleBufferGetImageBuffer(frame))
+        var target: CVPixelBuffer?
+        CVPixelBufferCreate(
+            kCFAllocatorDefault, CVPixelBufferGetWidth(source), CVPixelBufferGetHeight(source),
+            isHDR ? kCVPixelFormatType_64RGBAHalf : kCVPixelFormatType_32BGRA,
+            [kCVPixelBufferIOSurfacePropertiesKey as String: [:], kCVPixelBufferMetalCompatibilityKey as String: true] as CFDictionary,
+            &target
+        )
+        #expect(renderer.renderOffscreenPixelBuffer(source: source, destination: try #require(target)))
     }
 
     @Test("Auto-Split HDR guard keeps HDR-interpreted frames out of a closing SDR recording")
@@ -1054,6 +1069,7 @@ extension PrismVideoEncoderTests {
 
         // Write 8 SDR frames, then begin an explicit SDR -> HDR split and flip renderer to HDR10
         // (simulating frames still arriving before stopRecording drains the queue).
+        try Self.buildPipelines(for: try makeFrame(index: 0, gray: 180), renderer: renderer)
         for i in 0..<8 {
             manager.appendProcessedVideoFrame(sampleBuffer: try makeFrame(index: i, gray: 180), renderer: renderer)
             await manager.drainWriteQueue()
@@ -1272,6 +1288,7 @@ extension PrismVideoEncoderTests {
         }
 
         // Write 5 SDR frames, then switch to HDR with Auto-Split OFF (clip stays open in SDR).
+        try Self.buildPipelines(for: try makeFrame(index: 0), renderer: renderer)
         for i in 0..<5 {
             engine.recordingManager.appendProcessedVideoFrame(sampleBuffer: try makeFrame(index: i), renderer: renderer)
             await engine.recordingManager.drainWriteQueue()
@@ -1474,6 +1491,142 @@ extension PrismVideoEncoderTests {
             decodedFrames += 1
         }
         #expect(decodedFrames >= 45)
+    }
+}
+
+extension PrismVideoEncoderTests {
+    enum EffectSwitchOutput: CaseIterable { case sdrRecording, hdr10Recording, replay }
+
+    @Test(
+        "Slow pipeline builds at the start and at an effect switch leave no gap in the file",
+        .tags(.realtime),
+        arguments: EffectSwitchOutput.allCases
+    )
+    func effectSwitchWithSlowPipelineBuildsLeavesNoGap(output: EffectSwitchOutput) async throws {
+        let renderer = try #require(MetalRenderer())
+        // Waiting for one such build would lose about ten frames.
+        renderer.testPipelineBuildHook.withLock { $0 = { usleep(200_000) } }
+        let isHDR = output == .hdr10Recording
+        var display = DisplaySettings()
+        display.colorSpaceMode = isHDR ? .hdr10PQ : .rec709
+        display.effects.pictureEnabled = true
+        display.effects.pictureBrightness = 0.2
+        renderer.apply(display, edrHeadroom: 1)
+
+        let folder = FileManager.default.temporaryDirectory
+            .appendingPathComponent("prism-effect-switch-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: folder) }
+        var config = RecordingConfig()
+        config.codec = .hevc
+        config.colorSpaceMode = display.colorSpaceMode
+        config.includeAudio = false
+        config.includeEffectsInRecordings = true
+        config.customDirectory = folder
+
+        let width = 320, height = 180
+        let recorder = RecordingManager()
+        let replay = ReplayBufferManager(segmentDurationSeconds: 1.0)
+        if output == .replay {
+            replay.start(width: width, height: height, hasAudio: false, durationSeconds: 15, config: config)
+            #expect(await waitUntil { replay.hasPreparedSegment })
+        } else {
+            _ = try await withCheckedThrowingContinuation { (cont: CheckedContinuation<URL, Error>) in
+                recorder.startRecording(width: width, height: height, hasAudio: false, config: config) {
+                    cont.resume(with: $0)
+                }
+            }
+        }
+
+        let attrs: [String: Any] = [
+            kCVPixelBufferIOSurfacePropertiesKey as String: [:],
+            kCVPixelBufferMetalCompatibilityKey as String: true
+        ]
+        var created: CVPixelBuffer?
+        CVPixelBufferCreate(kCFAllocatorDefault, width, height, kCVPixelFormatType_32BGRA, attrs as CFDictionary, &created)
+        let picture = try #require(created)
+        CVPixelBufferLockBaseAddress(picture, [])
+        memset(CVPixelBufferGetBaseAddress(picture), 110, CVPixelBufferGetBytesPerRow(picture) * height)
+        CVPixelBufferUnlockBaseAddress(picture, [])
+        var createdFormat: CMVideoFormatDescription?
+        CMVideoFormatDescriptionCreateForImageBuffer(
+            allocator: kCFAllocatorDefault, imageBuffer: picture, formatDescriptionOut: &createdFormat
+        )
+        let format = try #require(createdFormat)
+
+        let frameCount = 90
+        var next = ContinuousClock.now
+        for i in 0..<frameCount {
+            try await Task.sleep(until: next, clock: .continuous)
+            next = max(next + .nanoseconds(16_666_667), .now + .milliseconds(15))
+            if i == 45 {
+                display.effects.crtScanlinesEnabled = true
+                display.effects.pictureBrightness = -0.2
+                renderer.apply(display, edrHeadroom: 1)
+            }
+            var timing = CMSampleTimingInfo(
+                duration: CMTime(value: 1, timescale: 60),
+                presentationTimeStamp: CMTime(value: CMTimeValue(i), timescale: 60),
+                decodeTimeStamp: .invalid
+            )
+            var sample: CMSampleBuffer?
+            CMSampleBufferCreateReadyWithImageBuffer(
+                allocator: kCFAllocatorDefault, imageBuffer: picture, formatDescription: format,
+                sampleTiming: &timing, sampleBufferOut: &sample
+            )
+            if output == .replay {
+                replay.appendProcessedVideoFrame(sampleBuffer: try #require(sample), renderer: renderer)
+            } else {
+                recorder.appendProcessedVideoFrame(sampleBuffer: try #require(sample), renderer: renderer)
+            }
+        }
+
+        let url: URL
+        if output == .replay {
+            url = try await withCheckedThrowingContinuation { cont in
+                replay.saveReplay(to: folder) { cont.resume(with: $0) }
+            }
+        } else {
+            let saved = await withCheckedContinuation { cont in recorder.stopRecording { cont.resume(returning: $0) } }
+            url = try #require(saved)
+        }
+
+        let asset = AVURLAsset(url: url)
+        let track = try #require(try await asset.loadTracks(withMediaType: .video).first)
+        let reader = try AVAssetReader(asset: asset)
+        let samples = AVAssetReaderTrackOutput(
+            track: track,
+            outputSettings: [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange]
+        )
+        reader.add(samples)
+        #expect(reader.startReading())
+        var frames: [(time: Double, luma: Double)] = []
+        while let sample = samples.copyNextSampleBuffer() {
+            guard let image = CMSampleBufferGetImageBuffer(sample) else { continue }
+            CVPixelBufferLockBaseAddress(image, .readOnly)
+            defer { CVPixelBufferUnlockBaseAddress(image, .readOnly) }
+            let base = try #require(CVPixelBufferGetBaseAddressOfPlane(image, 0))
+            let stride = CVPixelBufferGetBytesPerRowOfPlane(image, 0)
+            let column = (0..<height).map {
+                Double(base.load(fromByteOffset: $0 * stride + width / 2 * 2, as: UInt16.self) >> 6)
+            }
+            frames.append((CMTimeGetSeconds(CMSampleBufferGetPresentationTimeStamp(sample)), column.reduce(0, +) / Double(height)))
+        }
+
+        // A busy test machine may lose the odd frame, but not the ten or more that waiting costs.
+        let lost = output == .replay ? replay.dropCounts.backlogCap : recorder.droppedVideoFrameCount
+        let longestGap = zip(frames.dropFirst(), frames).map { $0.time - $1.time }.max() ?? 1
+        #expect(lost <= 3, "lost \(lost) of \(frameCount) frames")
+        #expect(longestGap < 0.07, "\(Int(longestGap * 1000)) ms without a new frame")
+        // Only the frames before the first pipelines were ready are left out.
+        #expect(frames.count > 60, "got \(frames.count) frames")
+
+        let first = try #require(frames.first).luma
+        let last = try #require(frames.last).luma
+        #expect(abs(first - frames[frames.count / 4].luma) < 8, "the first frame already has the effect it started with")
+        #expect(first - last > 20, "the new look is in the file (\(first) -> \(last))")
+
+        await withCheckedContinuation { cont in replay.stop { cont.resume() } }
     }
 }
 

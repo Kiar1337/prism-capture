@@ -49,7 +49,14 @@ public final class CaptureEngine {
     var cancelPendingHDRSplitRestart = false
     var didReportRecordingError = false
     public internal(set) var isFinalizingRecording = false
-    public internal(set) var recordingDuration: TimeInterval = 0
+    public internal(set) var recordingDuration: TimeInterval = 0 {
+        didSet {
+            let minutes = Int(max(0, recordingDuration)) / 60
+            if minutes != recordingMinutes { recordingMinutes = minutes }
+        }
+    }
+    /// Whole minutes, for views that must not change more often than that.
+    public private(set) var recordingMinutes = 0
     /// Video frames the recorder skipped in the current recording (encoder, GPU or disk behind).
     public internal(set) var recordingDroppedFrames = 0
     public internal(set) var lastSavedMediaURL: URL?

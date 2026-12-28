@@ -16,6 +16,10 @@ struct ContentView: View {
     @State private var toastMessage: String?
     @State private var hudSize = CGSize.zero
     @State private var contentWidth: CGFloat = 0
+    @State private var badgeWidth: CGFloat = 0
+    /// True for a moment after muting; the control bar shows it the rest of the time.
+    @State private var wasJustMuted = false
+    @State private var mutedBadgeTask: Task<Void, Never>?
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var selectedLauncherDeviceID: String?
     @State private var pendingFormatID: String?
@@ -194,6 +198,7 @@ struct ContentView: View {
                         display: $settings.display,
                         showHUD: $settings.showHUD,
                         alwaysOnTop: $settings.alwaysOnTop,
+                        showsOriginal: $settings.showsOriginal,
                         isPopoverOpen: $isPopoverOpen,
                         onSaveProfile: { name in
                             saveCurrentProfile(named: name)
@@ -207,6 +212,24 @@ struct ContentView: View {
                     .animation(.easeInOut(duration: 0.2), value: shouldShowChrome)
                 }
             }
+
+            ZStack {
+                if isStatusBadgeVisible {
+                    StatusBadge(
+                        engine: engine,
+                        isRecording: engine.isRecording,
+                        isMuted: showsMutedInBadge,
+                        showsOriginal: settings.showsOriginal
+                    )
+                    .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { badgeWidth = $0 }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topTrailing)
+                    .padding(.top, statusBadgeTop)
+                    .padding(.trailing, 14)
+                    .ignoresSafeArea()
+                    .transition(.opacity)
+                }
+            }
+            .animation(.easeInOut(duration: 0.2), value: isStatusBadgeVisible)
 
             notifications
         }
@@ -306,10 +329,13 @@ struct ContentView: View {
             }
         }
         .onChange(of: engine.selectedVideoDeviceID) { _, newID in
+            settings.showsOriginal = false
             if newID == nil {
                 isPopoverOpen = false
                 hideControlsTask?.cancel()
                 hideCursorTask?.cancel()
+                mutedBadgeTask?.cancel()
+                wasJustMuted = false
                 controlsVisible = true
                 NSCursor.setHiddenUntilMouseMoves(false)
             } else {
@@ -322,6 +348,23 @@ struct ContentView: View {
         }
         .onChange(of: settings.hiddenVideoSources) { _, _ in
             reconcileLauncherSelection(with: settings.visibleVideoDevices(from: engine.videoDevices))
+        }
+        .onChange(of: settings.showsOriginal) { _, isOn in
+            engine.renderer?.setShowsOriginal(isOn)
+        }
+        .onChange(of: settings.display.effects) { old, new in
+            // Changing an effect without seeing it would be confusing.
+            if settings.showsOriginal, new.changesPicture(from: old) { settings.showsOriginal = false }
+        }
+        .onChange(of: engine.isMuted) { _, isMuted in
+            mutedBadgeTask?.cancel()
+            wasJustMuted = isMuted
+            guard isMuted else { return }
+            mutedBadgeTask = Task { @MainActor in
+                try? await Task.sleep(for: .seconds(3))
+                guard !Task.isCancelled else { return }
+                withAnimation(.easeInOut(duration: 0.2)) { wasJustMuted = false }
+            }
         }
         .onChange(of: settings.display.colorSpaceMode) { _, newMode in
             engine.recordingConfig.colorSpaceMode = newMode
@@ -371,6 +414,7 @@ struct ContentView: View {
             launcherPreview.stop()
             hideControlsTask?.cancel()
             hideCursorTask?.cancel()
+            mutedBadgeTask?.cancel()
             NSCursor.setHiddenUntilMouseMoves(false)
             #if PRISM_DEMO
             if DemoModeConfig.active == nil {
@@ -446,11 +490,31 @@ struct ContentView: View {
         reduceMotion ? .opacity : .move(edge: .trailing).combined(with: .opacity)
     }
 
+    // MARK: - Status Badge
+
+    private var showsMutedInBadge: Bool {
+        engine.isMuted && (wasJustMuted || engine.isRecording)
+    }
+
+    private var isStatusBadgeVisible: Bool {
+        !shouldShowChrome && (engine.isRecording || showsMutedInBadge || settings.showsOriginal)
+    }
+
+    /// Beside the HUD, or below it if the window is too narrow for both.
+    private var statusBadgeTop: CGFloat {
+        let isHUDInTheWay = settings.showHUD && contentWidth < hudSize.width + badgeWidth + 42
+        return isHUDInTheWay ? 12 + hudSize.height + 10 : 12
+    }
+
     /// In a narrow window notifications go below the HUD instead of over it.
     private var noticeTopPadding: CGFloat {
         let hudTop: CGFloat = shouldShowChrome ? 32 : 12
         let isHUDInTheWay = settings.showHUD && engine.isRunning
             && contentWidth < hudSize.width + NoticeCard.maxWidth + 42
+        if isStatusBadgeVisible {
+            let belowBadge = statusBadgeTop + StatusBadge.height + 8
+            return isHUDInTheWay ? max(belowBadge, hudTop + hudSize.height + 10) : belowBadge
+        }
         if isHUDInTheWay { return hudTop + hudSize.height + 10 }
         let isFrozenButtonInTheWay = engine.isRunning && engine.isVideoFrozen && contentWidth < 1000
         return isFrozenButtonInTheWay ? 52 : 12

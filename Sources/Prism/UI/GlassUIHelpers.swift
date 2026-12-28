@@ -45,6 +45,20 @@ struct LiquidGlassCardModifier: ViewModifier {
     }
 }
 
+/// The look of areas that hold content, such as lists. Apple keeps Liquid Glass for the controls that
+/// float above the content, so these use a standard material.
+struct ContentCardModifier: ViewModifier {
+    var cornerRadius: CGFloat = 18
+    @Environment(\.colorScheme) private var colorScheme
+
+    func body(content: Content) -> some View {
+        let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+        content
+            .background(.thinMaterial, in: shape)
+            .overlay(shape.strokeBorder(DesignSurfaceTokens.sectionBorder(for: colorScheme), lineWidth: 1))
+    }
+}
+
 struct LiquidGlassCapsuleModifier: ViewModifier {
     func body(content: Content) -> some View {
         if #available(macOS 26.0, *) {
@@ -184,6 +198,11 @@ enum DesignSurfaceTokens {
     }
 
     /// High-contrast secondary text tuned for Liquid Glass & recessed dark/light surfaces.
+    /// Orange that stays readable as small text on a light background.
+    static func warningText(for colorScheme: ColorScheme) -> Color {
+        colorScheme == .dark ? .orange : Color(red: 0.68, green: 0.33, blue: 0)
+    }
+
     static func secondaryText(for colorScheme: ColorScheme) -> Color {
         Color.primary.opacity(colorScheme == .dark ? 0.80 : 0.74)
     }
@@ -238,6 +257,7 @@ struct ListRowHighlightModifier: ViewModifier {
     var isSelected: Bool = false
     var isEnabled: Bool = true
     var selectedBorderOpacity: Double = 0
+    var selectedFillOpacity: Double?
     var accent: Color? = nil
 
     @Environment(\.colorScheme) private var colorScheme
@@ -251,7 +271,7 @@ struct ListRowHighlightModifier: ViewModifier {
     private var fillColor: Color {
         guard isEnabled else { return .clear }
         if isSelected {
-            return resolvedAccent.opacity(colorScheme == .dark ? 0.18 : 0.13)
+            return resolvedAccent.opacity(selectedFillOpacity ?? (colorScheme == .dark ? 0.18 : 0.13))
         }
         if isHovered {
             return Color.primary.opacity(colorScheme == .dark ? 0.08 : 0.06)

@@ -2,183 +2,123 @@ import AppKit
 import SwiftUI
 
 extension HomeLauncherView {
-    // MARK: - Live Device Preview Panel
+    // MARK: - Preview
 
-    func livePreviewPanel(isCompactStacked: Bool) -> some View {
-        VStack(alignment: .leading, spacing: 12) {
-            ZStack {
-                Color.black
-
-                if previewController.isPreviewRequested, let _ = selectedDevice {
-                    LauncherVideoPreviewLayerView(session: previewController.session)
-                        .opacity(previewController.state == .live ? 1 : 0.01)
-                        .animation(.easeInOut(duration: 0.2), value: previewController.state)
-                }
-
-                previewStateOverlay
+    func previewPanel(_ layout: HomeLayout) -> some View {
+        VStack(spacing: HomeLayout.padding) {
+            previewPicture(layout)
+            if homeTab == .sources {
+                launchBar(layout)
+            } else {
+                selectedSourceBar(layout)
             }
-            .frame(maxWidth: .infinity)
-            .aspectRatio(16.0 / 9.0, contentMode: .fit)
-            .frame(maxWidth: .infinity, maxHeight: isCompactStacked ? 260 : nil, alignment: .center)
-            .background(Color.black)
-            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .strokeBorder(
-                        previewController.state == .live
-                            ? AnyShapeStyle(PrismTheme.spectrumBorder(for: colorScheme, opacity: 0.52))
-                            : AnyShapeStyle(DesignSurfaceTokens.sectionBorder(for: colorScheme)),
-                        lineWidth: 1
-                    )
-            )
-            .overlay(alignment: .topLeading) {
-                previewStatusBadge
-                    .padding(10)
-            }
-            .overlay(alignment: .topTrailing) {
-                if selectedDevice != nil {
-                    Button {
-                        if previewController.isPreviewRequested {
-                            previewController.stopUserPreview()
-                        } else {
-                            onPreviewStarted()
-                            previewController.startUserPreview(debounceMs: 0)
-                        }
-                    } label: {
-                        Image(systemName: previewController.isPreviewRequested ? "eye.fill" : "eye.slash")
-                            .font(.caption.weight(.semibold))
-                            .foregroundStyle(.white.opacity(previewController.isPreviewRequested ? 0.92 : 0.65))
-                            .padding(.horizontal, 9)
-                            .padding(.vertical, 5)
-                            .background(.black.opacity(0.55), in: Capsule())
-                            .overlay(Capsule().strokeBorder(.white.opacity(0.16), lineWidth: 0.75))
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel(previewController.isPreviewRequested ? "Stop live device preview" : "Start live device preview")
-                    .help(previewController.isPreviewRequested ? "Stop live device preview" : "Start live muted preview")
-                    .padding(10)
-                }
-            }
-            .contentShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-            .onTapGesture(count: 2) {
-                guard let device = selectedDevice else { return }
-                onLaunchCapture(device.id, pendingFormatID)
-            }
-            .onTapGesture(count: 1) {
-                guard selectedDevice != nil, !previewController.isPreviewRequested else { return }
-                onPreviewStarted()
-                // Debounce slightly past typical double-click interval so the first click of a
-                // double-click never starts the camera before `onLaunchCapture` cancels it.
-                let delayMs = min(max(Int((NSEvent.doubleClickInterval * 1000).rounded()), 220), 350)
-                previewController.startUserPreview(debounceMs: delayMs)
-            }
-
-            // Selected Device Metadata Strip
-            HStack(spacing: 10) {
-                if let device = selectedDevice {
-                    Image(systemName: device.connectionKind.symbolName)
-                        .font(.callout)
-                        .foregroundStyle(prismAccent)
-                        .frame(width: 20)
-
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(device.localizedName)
-                            .font(.callout.weight(.semibold))
-                            .foregroundStyle(.primary)
-                            .lineLimit(1)
-
-                        let specParts: [String] = {
-                            var parts = [device.connectionSubtitle]
-                            if let fmt = selectedEffectiveFormat {
-                                parts.append("\(fmt.resolutionLabel) · \(fmt.fpsLabel) fps")
-                                parts.append(fmt.codecOrPixelLabel)
-                            }
-                            return parts
-                        }()
-                        Text(specParts.joined(separator: "  •  "))
-                            .font(.caption.monospacedDigit())
-                            .foregroundStyle(DesignSurfaceTokens.secondaryText(for: colorScheme))
-                            .lineLimit(1)
-                    }
-
-                    Spacer(minLength: 8)
-
-                    Text("Double-click to launch")
-                        .font(.caption2)
-                        .foregroundStyle(DesignSurfaceTokens.subtleText(for: colorScheme))
-                        .lineLimit(1)
-                } else {
-                    Image(systemName: "sparkles.tv")
-                        .font(.callout)
-                        .foregroundStyle(PrismTheme.cyan)
-                    Text("Select a capture card to preview its live signal before launching")
-                        .font(.caption)
-                        .foregroundStyle(DesignSurfaceTokens.secondaryText(for: colorScheme))
-                        .lineLimit(1)
-                    Spacer()
-                }
-            }
-            .padding(.horizontal, 4)
         }
-        .padding(14)
-        .modifier(LiquidGlassCardModifier(cornerRadius: 18))
-        .overlay(
-            RoundedRectangle(cornerRadius: 18, style: .continuous)
-                .strokeBorder(PrismTheme.spectrumBorder(for: colorScheme, opacity: 0.34), lineWidth: 1)
-        )
+        .padding(HomeLayout.padding)
+        .modifier(ContentCardModifier())
+    }
+
+    private func previewPicture(_ layout: HomeLayout) -> some View {
+        let shape = RoundedRectangle(cornerRadius: 8, style: .continuous)
+        return ZStack {
+            Color.black
+
+            if previewController.isPreviewRequested, selectedDevice != nil {
+                LauncherVideoPreviewLayerView(session: previewController.session)
+                    .opacity(previewController.state == .live ? 1 : 0.01)
+                    .animation(.easeInOut(duration: 0.2), value: previewController.state)
+            }
+
+            previewMessage(layout)
+        }
+        .frame(width: layout.pictureSize.width, height: layout.pictureSize.height)
+        .clipShape(shape)
+        .overlay(shape.strokeBorder(DesignSurfaceTokens.sectionBorder(for: colorScheme), lineWidth: 1))
+        .contentShape(shape)
+        .onTapGesture(count: 2, perform: launchSelectedSource)
+        .onTapGesture(count: 1) {
+            // Debounce slightly past typical double-click interval so the first click of a
+            // double-click never starts the camera before `onLaunchCapture` cancels it.
+            startPreview(debounceMs: min(max(Int((NSEvent.doubleClickInterval * 1000).rounded()), 220), 350))
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("Preview")
+        .accessibilityAction(named: "Start Preview") { startPreview(debounceMs: 0) }
+        .accessibilityAction(named: "Launch Capture", launchSelectedSource)
+        .overlay(alignment: .topLeading) {
+            if previewController.state == .live, previewController.isPreviewRequested {
+                Label("Preview", systemImage: "speaker.slash.fill")
+                    .font(.callout.weight(.medium))
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 10)
+                    .frame(height: 28)
+                    .background(.black.opacity(0.56), in: Capsule())
+                    .padding(HomeLayout.padding)
+                    .allowsHitTesting(false)
+                    .accessibilityLabel("Live preview without sound")
+            }
+        }
+        .overlay(alignment: .topTrailing) {
+            if previewController.isPreviewRequested, selectedDevice != nil {
+                Button {
+                    previewController.stopUserPreview()
+                } label: {
+                    Image(systemName: "stop.fill")
+                }
+                .adaptiveGlassButton()
+                .buttonBorderShape(.circle)
+                .controlSize(.large)
+                .environment(\.colorScheme, .dark)
+                .padding(HomeLayout.padding)
+                .accessibilityLabel("Stop Preview")
+                .help("Stop the preview")
+            }
+        }
+    }
+
+    private func startPreview(debounceMs: Int) {
+        guard selectedDevice != nil, !previewController.isPreviewRequested else { return }
+        onPreviewStarted()
+        previewController.startUserPreview(debounceMs: debounceMs)
+    }
+
+    private func launchSelectedSource() {
+        guard let device = selectedDevice else { return }
+        onLaunchCapture(device.id, pendingFormatID)
+    }
+
+    /// Next to the presets: which source the preview shows.
+    private func selectedSourceBar(_ layout: HomeLayout) -> some View {
+        HStack(spacing: 8) {
+            if let device = selectedDevice {
+                Image(systemName: device.connectionKind.symbolName)
+                    .foregroundStyle(DesignSurfaceTokens.secondaryText(for: colorScheme))
+                    .frame(width: 18)
+                    .accessibilityHidden(true)
+                Text(device.localizedName)
+                    .fontWeight(.semibold)
+                if !layout.isSmall, let format = selectedEffectiveFormat {
+                    Text("\(format.resolutionLabel) · \(format.fpsLabel) fps")
+                        .font(.callout.monospacedDigit())
+                        .foregroundStyle(DesignSurfaceTokens.secondaryText(for: colorScheme))
+                }
+                Spacer(minLength: 4)
+                Text("Double-click to launch")
+                    .font(.subheadline)
+                    .foregroundStyle(DesignSurfaceTokens.subtleText(for: colorScheme))
+                    .fixedSize()
+            }
+        }
+        .lineLimit(1)
+        .frame(height: HomeLayout.barHeight)
     }
 
     @ViewBuilder
-    private var previewStateOverlay: some View {
-        if allSourcesHidden {
-            VStack(spacing: 10) {
-                Image(systemName: "eye.slash")
-                    .font(.system(size: 28, weight: .light))
-                    .foregroundStyle(.white.opacity(0.75))
-                Text("All Video Sources Hidden")
-                    .font(.headline)
-                    .foregroundStyle(.white.opacity(0.92))
-                Text("Every connected video source is hidden in Settings.")
-                    .font(.caption)
-                    .foregroundStyle(.white.opacity(0.62))
-                Button("Open Settings…") {
-                    openSettings()
-                }
-                .buttonStyle(ContrastedCapsulePillStyle(horizontalPadding: 14, verticalPadding: 6))
-                .environment(\.colorScheme, .dark)
-                .padding(.top, 2)
-            }
-            .padding(20)
-        } else if selectedDevice == nil {
-            VStack(spacing: 10) {
-                Image(nsImage: NSApp.applicationIconImage)
-                    .resizable()
-                    .interpolation(.high)
-                    .antialiased(true)
-                    .frame(width: 44, height: 44)
-                    .opacity(0.88)
-                Text("No Video Source")
-                    .font(.headline)
-                    .foregroundStyle(.white.opacity(0.9))
-                Text("Connect a USB-C capture card or camera to preview it here.")
-                    .font(.caption)
-                    .foregroundStyle(.white.opacity(0.6))
-            }
-            .padding(20)
+    private func previewMessage(_ layout: HomeLayout) -> some View {
+        if selectedDevice == nil {
+            message("cable.connector", allSourcesHidden ? "All Video Sources Are Hidden" : "No Video Source", nil, layout)
         } else if !previewController.isPreviewRequested {
-            VStack(spacing: 8) {
-                Image(systemName: "play.circle")
-                    .font(.system(size: 30, weight: .light))
-                    .foregroundStyle(.white.opacity(0.82))
-                Text("Click to Preview")
-                    .font(.callout.weight(.semibold))
-                    .foregroundStyle(.white.opacity(0.92))
-                Text("Single-click for a live muted feed, or double-click to launch capture.")
-                    .font(.caption)
-                    .foregroundStyle(.white.opacity(0.58))
-                    .multilineTextAlignment(.center)
-            }
-            .padding(20)
+            message("play.circle", "Click to Preview", nil, layout)
+                .help("Click for a preview without sound, or double-click to launch")
         } else {
             switch previewController.state {
             case .live:
@@ -187,59 +127,36 @@ extension HomeLauncherView {
                 VStack(spacing: 10) {
                     ProgressView()
                         .controlSize(.small)
-                        .tint(PrismTheme.cyan)
                     if let name = selectedDevice?.localizedName {
                         Text("Opening \(name)…")
-                            .font(.caption.weight(.medium))
-                            .foregroundStyle(.white.opacity(0.75))
+                            .font(.callout)
                             .lineLimit(1)
                     }
                 }
+                .foregroundStyle(.white.opacity(0.88))
+                .environment(\.colorScheme, .dark)
                 .padding(16)
             case .unavailable(let reason):
-                VStack(spacing: 8) {
-                    Image(systemName: "video.slash")
-                        .font(.system(size: 26, weight: .light))
-                        .foregroundStyle(.white.opacity(0.55))
-                    Text(reason)
-                        .font(.callout.weight(.medium))
-                        .foregroundStyle(.white.opacity(0.82))
-                    Text("You can still click Launch Capture to open this source.")
-                        .font(.caption)
-                        .foregroundStyle(.white.opacity(0.52))
-                }
-                .padding(20)
+                message("video.slash", reason, "You can still launch this source.", layout)
             }
         }
     }
 
-    private var previewStatusBadge: some View {
-        let (dotColor, label): (Color, String) = {
-            if allSourcesHidden { return (.secondary, "ALL HIDDEN") }
-            guard selectedDevice != nil else { return (.secondary, "STANDBY") }
-            guard previewController.isPreviewRequested else { return (.secondary, "PREVIEW OFF") }
-            switch previewController.state {
-            case .live:
-                return (PrismTheme.cyan, "LIVE PREVIEW · MUTED")
-            case .connecting, .idle:
-                return (prismAccent, "CONNECTING")
-            case .unavailable:
-                return (.orange, "NO SIGNAL")
+    private func message(_ icon: String, _ title: String, _ text: String?, _ layout: HomeLayout) -> some View {
+        VStack(spacing: 8) {
+            Image(systemName: icon)
+                .font(.system(size: layout.isSmall ? 26 : 34, weight: .light))
+                .accessibilityHidden(true)
+            Text(title)
+                .font(.body.weight(.medium))
+            if let text {
+                Text(text)
+                    .font(.callout)
+                    .foregroundStyle(.white.opacity(0.72))
             }
-        }()
-
-        return HStack(spacing: 6) {
-            Circle()
-                .fill(dotColor)
-                .frame(width: 6, height: 6)
-            Text(label)
-                .font(.system(size: 10, weight: .bold))
-                .tracking(0.5)
-                .foregroundStyle(.white.opacity(0.92))
         }
-        .padding(.horizontal, 9)
-        .padding(.vertical, 5)
-        .background(.black.opacity(0.58), in: Capsule())
-        .overlay(Capsule().strokeBorder(.white.opacity(0.14), lineWidth: 0.75))
+        .foregroundStyle(.white.opacity(0.88))
+        .multilineTextAlignment(.center)
+        .padding(16)
     }
 }

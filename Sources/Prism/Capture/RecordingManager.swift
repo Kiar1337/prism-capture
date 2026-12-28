@@ -541,6 +541,8 @@ public final class RecordingManager: Sendable {
                 return
             }
 
+            guard renderer.isReadyForFirstFrame(source: boxedSource.value, destination: dstPixelBuffer) else { return }
+
             // Encode without waiting: the writer queue moves on while the GPU renders, and the
             // finished frame is appended back on the writer queue.
             let boxedRendered = UncheckedSendableBox(dstPixelBuffer)

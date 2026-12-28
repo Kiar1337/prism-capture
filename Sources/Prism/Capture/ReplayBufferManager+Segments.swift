@@ -131,6 +131,10 @@ extension ReplayBufferManager {
             return false
         }
 
+        guard renderer.isReadyForFirstFrame(source: source, destination: dstPixelBuffer, outputKind: .replay) else {
+            return false
+        }
+
         let boxedRendered = UncheckedSendableBox(dstPixelBuffer)
         let boxedSegment = UncheckedSendableBox(seg)
         let submitted = renderer.encodeOffscreenPixelBuffer(

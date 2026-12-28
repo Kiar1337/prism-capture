@@ -26,10 +26,11 @@
     </figure>
 
     <ul>
-        <li><strong>Four numbers:</strong> <strong>Frame Rate</strong>; <strong>Picture Delay</strong> (Card + Screen); <strong>Sound Delay</strong> (Prism + Output, where Output is what macOS reports your speakers or headphones add; highest for Bluetooth); and <strong>Dropped</strong> frames, including the recording's while one is running. Hover any of them for an explanation.</li>
+        <li><strong>Four numbers,</strong> updated once a second: <strong>Frame Rate</strong>; <strong>Picture Delay</strong> (Card + Screen); <strong>Sound Delay</strong> (Prism + Output, where Output is what macOS reports your speakers or headphones add; highest for Bluetooth); and <strong>Dropped</strong> frames, including the recording's while one is running. Hover any of them for an explanation.</li>
         <li><strong>Line below:</strong> Resolution and active modes: HDR, <code>MetalFX</code> (or <code>MetalFX (1:1)</code> when idle), VSync, Auto Comp, and Replay. Auto Comp is <code>paused</code> while you use a format you picked yourself, and orange after it switched to a lighter one. A USB connection too slow for uncompressed 1080p60 appears in red.</li>
         <li><strong>Red numbers:</strong> A number turns red only when it stays really bad for 5 seconds, and goes back to normal once it recovers.</li>
         <li><strong>Notifications:</strong> Warnings, errors, saved files, and copied frames appear in the top-right corner and leave after 8.5 seconds. Point at one to keep it, or close it with <strong>&times;</strong>. If capture failed, the reason stays in place of the picture.</li>
+        <li><strong>Status Badge:</strong> While the controls are hidden, the top-right corner shows how many minutes have been recorded (move the pointer for the exact time), <strong>Original</strong> (while the picture is shown without effects), and <strong>Muted</strong> (for a moment after muting, or as long as a recording runs).</li>
         <li><strong>Debug Telemetry:</strong> Enable in <em>View &rarr; Show Debug Telemetry</em> or Settings for 3-second peaks, skipped frames, the sound buffer and sample rate, and signal details. Counters such as <code>VSync Trim</code>, <code>Render Skips</code>, <code>Not Shown</code> (counts up normally while the preview is covered), and <code>Underruns</code> appear only once they are above zero.</li>
     </ul>
 
@@ -66,6 +67,7 @@
             <tr><td><kbd>&#8997;&#8984;E</kbd></td><td>Stop Capture &amp; Return to Home Screen</td></tr>
             <tr><td><kbd>&#8984;I</kbd></td><td>Show / Hide Telemetry HUD</td></tr>
             <tr><td><kbd>&#8984;T</kbd></td><td>Toggle Float on Top (Always on Top)</td></tr>
+            <tr><td><kbd>&#8997;&#8984;O</kbd></td><td>Show Original Picture (Without Effects)</td></tr>
             <tr><td><kbd>&#8997;&#8984;F</kbd></td><td>Cycle Scaling Mode (Fit &rarr; Fill &rarr; Integer)</td></tr>
             <tr><td><kbd>&#8997;&#8984;K</kbd></td><td>Toggle Keep Display Awake</td></tr>
             <tr><td><kbd>&#8963;&#8984;F</kbd> or Double-Click</td><td>Toggle Full Screen (<kbd>Esc</kbd> exits Full Screen)</td></tr>

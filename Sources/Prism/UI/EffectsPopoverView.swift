@@ -2,460 +2,715 @@ import AppKit
 import SwiftUI
 import UniformTypeIdentifiers
 
-// MARK: - Filter Effects Popover
+// MARK: - Effects Panel
 
+/// Lists the effects in use with their sliders. Add Effect turns the same panel into a choice of pictures.
+/// macOS gives the panel its Liquid Glass, so nothing in here adds more.
 struct EffectsPopoverView: View {
-    let renderer: MetalRenderer?
+    let engine: CaptureEngine
     @Binding var effectSettings: EffectSettings
+    @Binding var showsOriginal: Bool
+
+    private static let width: CGFloat = 340
+    private static let margin: CGFloat = 18
+    private static let defaultHeight: CGFloat = 460
+    private static let minHeight: CGFloat = 240
+    private static let heightStorageKey = "prism.effectsPopoverHeight"
+    private static let pickerOrder: [EffectKind] = [
+        .crtScanlines, .crtPhosphor, .lcdGrid, .lcdGhosting, .picture, .vivid, .monochrome,
+        .customCubeLUT, .transform, .customMetalShader
+    ]
 
     @Environment(\.colorScheme) private var colorScheme
-    @Environment(\.prismAccent) private var prismAccent
-    @State private var selectedEffectKind: EffectKind = .crtScanlines
-    @State private var customAssetError: String?
-    @State private var lutLoadGeneration: UInt64 = 0
-    @State private var shaderLoadGeneration: UInt64 = 0
-    @State private var lutLoadTask: Task<Void, Never>?
-    @State private var shaderLoadTask: Task<Void, Never>?
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var isAdding = false
+    @State private var pictures: EffectPictures?
+    @State private var scrollTarget: EffectKind?
+    @State private var loadTasks: [EffectKind: Task<Void, Never>] = [:]
+    @State private var contentHeight: CGFloat = 0
+    @State private var windowLimit: CGFloat = 680
+    @State private var panelHeight: CGFloat = {
+        let saved = UserDefaults.standard.double(forKey: EffectsPopoverView.heightStorageKey)
+        return saved >= Double(EffectsPopoverView.minHeight) ? CGFloat(saved) : EffectsPopoverView.defaultHeight
+    }()
+
+    private var showsPicker: Bool { isAdding || !effectSettings.hasAnyEffect }
+
+    /// Handle and header, plus the footer of the list.
+    private var fixedHeight: CGFloat { showsPicker ? 42 : 87 }
+    private var fullHeight: CGFloat { fixedHeight + max(contentHeight, 1) }
+    private var currentHeight: CGFloat { min(panelHeight, windowLimit, fullHeight) }
 
     var body: some View {
-        AdaptiveScrollContainer(
-            maxHeight: 600,
-            topFade: 16,
-            bottomFade: 18,
-            overflowTopPadding: 0,
-            overflowBottomPadding: 0
-        ) {
-            contentBody
-        }
-        .frame(minWidth: 335, idealWidth: 355, maxWidth: 380)
-    }
-
-    private var contentBody: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack(spacing: 8) {
-                Text("Filter Effects")
-                    .font(.headline)
-                Spacer()
-                Text(effectSettings.frameLatencyDescription)
-                    .font(.caption2.bold())
-                    .foregroundStyle(effectSettings.totalAddedFrames > 0 ? .orange : .green)
-                    .padding(.horizontal, 7)
-                    .padding(.vertical, 2)
-                    .background(
-                        (effectSettings.totalAddedFrames > 0 ? Color.orange : Color.green).opacity(0.16),
-                        in: Capsule()
-                    )
-                if !effectSettings.activeKinds.isEmpty {
-                    Button("Clear") {
-                        lutLoadGeneration &+= 1
-                        lutLoadTask?.cancel()
-                        lutLoadTask = nil
-                        shaderLoadGeneration &+= 1
-                        shaderLoadTask?.cancel()
-                        shaderLoadTask = nil
-                        renderer?.clearCubeLUT()
-                        renderer?.clearCustomMetalShader()
-                        effectSettings.clearAll()
-                        customAssetError = nil
-                    }
-                    .font(.caption2.weight(.medium))
-                    .adaptiveGlassButton()
-                    .controlSize(.mini)
-                    .help("Turn off all active GPU filter effects")
+        VStack(spacing: 0) {
+            PopoverResizeGrip(
+                currentHeight: currentHeight,
+                minHeight: min(Self.minHeight, fullHeight),
+                maxHeight: min(windowLimit, fullHeight),
+                defaultHeight: Self.defaultHeight,
+                onWindowLimitChange: { windowLimit = $0 },
+                onResize: { panelHeight = $0 },
+                onCommit: { height in
+                    panelHeight = height
+                    UserDefaults.standard.set(Double(height), forKey: Self.heightStorageKey)
                 }
-            }
+            )
+            .frame(height: 10)
+            .help("Drag to resize (double-click to reset)")
 
-            PopoverSectionCard {
-                LazyVGrid(
-                    columns: [GridItem(.flexible(), spacing: 6), GridItem(.flexible(), spacing: 6)],
-                    spacing: 6
+            header
+                .frame(height: 28)
+                .padding(.horizontal, Self.margin)
+                .padding(.top, 4)
+
+            ScrollViewReader { scroller in
+                AdaptiveScrollContainer(
+                    maxHeight: max(currentHeight - fixedHeight, 80),
+                    topFade: 10,
+                    bottomFade: 12,
+                    overflowTopPadding: 0,
+                    overflowBottomPadding: 0
                 ) {
-                    ForEach(EffectKind.allCases) { kind in
-                        let isEnabled = effectSettings.isEnabled(kind)
-                        let isFocused = (selectedEffectKind == kind)
-                        Button {
-                            withAnimation(.easeInOut(duration: 0.14)) {
-                                selectedEffectKind = kind
-                            }
-                        } label: {
-                            HStack(spacing: 6) {
-                                Circle()
-                                    .fill(isEnabled ? prismAccent : Color.secondary.opacity(0.35))
-                                    .frame(width: 7, height: 7)
-                                Text(kind.label)
-                                    .font(.caption.weight(isFocused ? .semibold : .medium))
-                                    .foregroundStyle(.primary)
-                                    .lineLimit(1)
-                                Spacer(minLength: 2)
-                                Text(kind.hasAddedLatency ? "+1f" : "0f")
-                                    .font(.system(size: 9, design: .monospaced).bold())
-                                    .foregroundStyle(kind.hasAddedLatency ? .orange : .green)
-                            }
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 7)
-                            .modifier(SelectableCardSurfaceModifier(cornerRadius: 8, isSelected: isFocused))
-                        }
-                        .buttonStyle(.plain)
-                        .help("Configure \(kind.label) (\(kind.frameLatencyDescription))")
+                    Group {
+                        if showsPicker { picker } else { list }
                     }
+                    .padding(.horizontal, Self.margin)
+                    .padding(.vertical, 14)
+                    .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { contentHeight = $0 }
+                }
+                .task(id: scrollTarget) {
+                    guard let scrollTarget else { return }
+                    // The list has to be laid out before it can scroll.
+                    try? await Task.sleep(for: .milliseconds(120))
+                    guard !Task.isCancelled else { return }
+                    withAnimation(pageAnimation) { scroller.scrollTo(scrollTarget) }
+                    self.scrollTarget = nil
                 }
             }
 
-            PopoverSectionCard {
-                HStack(spacing: 8) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(selectedEffectKind.label)
-                            .font(.callout.weight(.semibold))
-                        Text(selectedEffectKind.frameLatencyDescription)
-                            .font(.caption2)
-                            .foregroundStyle(selectedEffectKind.hasAddedLatency ? .orange : .green)
-                    }
-                    Spacer()
-                    Toggle("Enable \(selectedEffectKind.label)", isOn: Binding(
-                        get: { effectSettings.isEnabled(selectedEffectKind) },
-                        set: { effectSettings.setEnabled(selectedEffectKind, $0) }
-                    ))
-                    .toggleStyle(.switch)
-                    .controlSize(.small)
-                    .labelsHidden()
-                    .disabled(isToggleDisabled(for: selectedEffectKind))
-                    .help("Toggle \(selectedEffectKind.label) on or off")
-                }
-
-                effectParametersView(for: selectedEffectKind)
-
-                if let customAssetError,
-                   selectedEffectKind == .customCubeLUT || selectedEffectKind == .customMetalShader {
-                    Text(customAssetError)
-                        .font(.caption2)
-                        .foregroundStyle(.red)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
+            if !showsPicker {
+                Divider()
+                    .padding(.horizontal, Self.margin)
+                footer
+                    .padding(.horizontal, Self.margin)
+                    .frame(height: 44)
             }
         }
-        .padding(16)
+        .frame(width: Self.width)
+        .onAppear(perform: loadPictures)
     }
 
-    private func isToggleDisabled(for kind: EffectKind) -> Bool {
-        switch kind {
-        case .customCubeLUT:
-            return effectSettings.customCubeLUTPath == nil
-        case .customMetalShader:
-            return effectSettings.customMetalShaderPath == nil
-        default:
-            return false
+    private var pageAnimation: Animation? { reduceMotion ? nil : .easeInOut(duration: 0.2) }
+
+    /// One frame when the panel opens is enough; the pictures don't move.
+    private func loadPictures() {
+        engine.requestSmallPicture(covering: EffectPictures.pixelSize) { frame in
+            Task.detached(priority: .utility) {
+                let drawn = EffectPictures(frame: frame)
+                await MainActor.run { pictures = drawn }
+            }
         }
+        // Without a signal no frame comes, so the drawn landscape stands in.
+        Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(500))
+            guard pictures == nil else { return }
+            let drawn = await Task.detached(priority: .utility) { EffectPictures(frame: nil) }.value
+            if pictures == nil { pictures = drawn }
+        }
+    }
+
+    // MARK: - Header & Footer
+
+    private var header: some View {
+        HStack(spacing: 10) {
+            if isAdding && effectSettings.hasAnyEffect {
+                Button {
+                    withAnimation(pageAnimation) { isAdding = false }
+                } label: {
+                    Image(systemName: "chevron.backward")
+                        .fontWeight(.semibold)
+                }
+                .buttonStyle(.bordered)
+                .buttonBorderShape(.circle)
+                .controlSize(.large)
+                .keyboardShortcut(.cancelAction)
+                .accessibilityLabel("Back")
+                .help("Back to your effects")
+            }
+            Text(isAdding && effectSettings.hasAnyEffect ? "Add Effect" : "Effects")
+                .font(.headline)
+                .accessibilityAddTraits(.isHeader)
+            Spacer(minLength: 0)
+            if !showsPicker {
+                Button {
+                    withAnimation(pageAnimation) { isAdding = true }
+                } label: {
+                    Label("Add Effect", systemImage: "plus")
+                }
+                .buttonStyle(.bordered)
+                .buttonBorderShape(.capsule)
+                .controlSize(.large)
+                .help("Choose another effect")
+            }
+        }
+    }
+
+    private var footer: some View {
+        HStack {
+            ShowOriginalButton(isOn: $showsOriginal)
+                .disabled(!effectSettings.hasAnyFilter)
+            Spacer(minLength: 8)
+            let frames = effectSettings.totalAddedFrames
+            Text(frames > 0 ? "+\(frames) frame of delay" : "No frames added")
+                .font(.subheadline)
+                .foregroundStyle(frames > 0 ? DesignSurfaceTokens.warningText(for: colorScheme) : DesignSurfaceTokens.subtleText(for: colorScheme))
+                .help("How many frames later the picture arrives because of the effects")
+        }
+    }
+
+    // MARK: - Effects in Use
+
+    private var list: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            let kinds = effectSettings.activeKinds
+            ForEach(kinds) { kind in
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(spacing: 10) {
+                        EffectPictureView(image: pictures?[kind], kind: kind, size: CGSize(width: 48, height: 30), cornerRadius: 6)
+                        Text(kind.title)
+                            .font(.body.weight(.semibold))
+                            .lineLimit(1)
+                        if kind.hasAddedLatency {
+                            Text("+1 frame")
+                                .font(.subheadline)
+                                .foregroundStyle(DesignSurfaceTokens.warningText(for: colorScheme))
+                        }
+                        Spacer(minLength: 8)
+                        RemoveEffectButton(title: kind.title) { remove(kind) }
+                    }
+                    .accessibilityElement(children: .contain)
+                    controls(for: kind)
+                }
+                .id(kind)
+                if kind != kinds.last {
+                    Divider()
+                }
+            }
+        }
+        .contentShape(Rectangle())
+        .contextMenu {
+            Button("Remove All Effects") {
+                withAnimation(pageAnimation) { effectSettings.clearAll() }
+            }
+        }
+    }
+
+    /// Keeps the effect's settings and its file for the next time.
+    private func remove(_ kind: EffectKind) {
+        loadTasks[kind]?.cancel()
+        withAnimation(pageAnimation) { effectSettings.setEnabled(kind, false) }
     }
 
     @ViewBuilder
-    private func effectParametersView(for kind: EffectKind) -> some View {
+    private func controls(for kind: EffectKind) -> some View {
         switch kind {
         case .crtScanlines:
-            parameterSlider(title: "Intensity", value: $effectSettings.scanlineIntensity)
-            parameterSlider(title: "Scanline Weight", value: $effectSettings.scanlineWeight)
+            slider(kind, "Intensity", $effectSettings.scanlineIntensity)
+            slider(kind, "Thickness", $effectSettings.scanlineWeight)
         case .crtPhosphor:
-            parameterSlider(title: "Aperture Grille", value: $effectSettings.phosphorIntensity)
-            parameterSlider(title: "Phosphor Glow", value: $effectSettings.phosphorGlow)
+            slider(kind, "Intensity", $effectSettings.phosphorIntensity)
+            slider(kind, "Glow", $effectSettings.phosphorGlow)
         case .lcdGrid:
-            parameterSlider(title: "Grid Intensity", value: $effectSettings.lcdGridIntensity)
+            slider(kind, "Intensity", $effectSettings.lcdGridIntensity)
+        case .lcdGhosting:
+            slider(kind, "Persistence", $effectSettings.ghostingIntensity)
         case .monochrome:
-            parameterSlider(title: "Intensity", value: $effectSettings.monochromeIntensity)
-            parameterSlider(title: "Phosphor Tint", value: $effectSettings.monochromeTint)
+            slider(kind, "Intensity", $effectSettings.monochromeIntensity)
+            slider(kind, "Tint", $effectSettings.monochromeTint)
+                .help("Left is gray, the middle is green, and right is amber")
         case .vivid:
-            parameterSlider(title: "Saturation", value: $effectSettings.vividIntensity)
-            parameterSlider(title: "Contrast", value: $effectSettings.vividContrast)
+            slider(kind, "Saturation", $effectSettings.vividIntensity)
+            slider(kind, "Contrast", $effectSettings.vividContrast)
         case .picture:
-            rangedParameterSlider(
-                title: "Brightness",
-                value: $effectSettings.pictureBrightness,
-                range: -0.5...0.5,
-                formatted: { String(format: "%+.0f%%", $0 * 100) }
-            )
-            rangedParameterSlider(
-                title: "Contrast",
-                value: $effectSettings.pictureContrast,
-                range: 0.5...1.5,
-                formatted: { String(format: "%.0f%%", $0 * 100) }
-            )
-            rangedParameterSlider(
-                title: "Gamma",
-                value: $effectSettings.pictureGamma,
-                range: 0.6...1.6,
-                formatted: { String(format: "%.2f", $0) }
-            )
-            rangedParameterSlider(
-                title: "Saturation",
-                value: $effectSettings.pictureSaturation,
-                range: 0.0...2.0,
-                formatted: { String(format: "%.0f%%", $0 * 100) }
-            )
-            if abs(effectSettings.pictureBrightness) > 0.005
-                || abs(effectSettings.pictureContrast - 1.0) > 0.005
-                || abs(effectSettings.pictureGamma - 1.0) > 0.005
-                || abs(effectSettings.pictureSaturation - 1.0) > 0.005 {
-                HStack {
-                    Spacer()
-                    Button("Reset Picture") {
-                        effectSettings.resetPicture()
-                    }
-                    .font(.caption2.weight(.medium))
-                    .foregroundStyle(DesignSurfaceTokens.secondaryText(for: colorScheme))
-                    .buttonStyle(ContrastedCapsulePillStyle(isActive: false, horizontalPadding: 9, verticalPadding: 3))
-                }
+            slider(kind, "Brightness", $effectSettings.pictureBrightness, in: -0.5...0.5)
+            slider(kind, "Contrast", $effectSettings.pictureContrast, in: 0.5...1.5)
+            slider(kind, "Gamma", $effectSettings.pictureGamma, in: 0.6...1.6, format: .decimal)
+            slider(kind, "Saturation", $effectSettings.pictureSaturation, in: 0...2)
+            HStack {
+                Spacer()
+                Button("Reset Picture") { effectSettings.resetPicture() }
+                    .buttonStyle(.bordered)
+                    .buttonBorderShape(.capsule)
+                    .disabled(!isPictureAdjusted)
             }
         case .transform:
-            let currentRotation = RotationStep(quarterTurns: effectSettings.rotationQuarterTurns & 3)
-            PopoverDropdownRow(
-                label: "Rotation",
-                title: currentRotation.label,
-                options: [0, 1, 2, 3].map { step in
-                    let rot = RotationStep(quarterTurns: step)
-                    return DropdownMenuOption(value: rot, title: rot.label)
-                },
-                selection: Binding(
-                    get: { currentRotation },
-                    set: { effectSettings.rotationQuarterTurns = $0.quarterTurns }
-                ),
-                menuWidth: 112
-            )
-            .help("Rotate feed in 90° increments for vertical TATE arcade setups")
-            HStack {
-                Text("Mirror Horizontal")
-                    .font(.callout)
-                Spacer()
-                Toggle("Mirror Horizontal", isOn: $effectSettings.flipHorizontal)
-                    .toggleStyle(.switch)
-                    .controlSize(.small)
-                    .labelsHidden()
-            }
-            HStack {
-                Text("Flip Vertical")
-                    .font(.callout)
-                Spacer()
-                Toggle("Flip Vertical", isOn: $effectSettings.flipVertical)
-                    .toggleStyle(.switch)
-                    .controlSize(.small)
-                    .labelsHidden()
-            }
-        case .lcdGhosting:
-            parameterSlider(title: "Persistence", value: $effectSettings.ghostingIntensity)
+            transformControls
         case .customCubeLUT:
-            customFilePickerRow(
-                filePath: effectSettings.customCubeLUTPath,
-                placeholder: "No .cube LUT loaded",
-                buttonTitle: "Choose .cube…",
-                fileExtension: "cube",
-                onChoose: loadCustomCubeLUT,
-                onClear: {
-                    lutLoadGeneration &+= 1
-                    lutLoadTask?.cancel()
-                    lutLoadTask = nil
-                    renderer?.clearCubeLUT()
-                    effectSettings.customCubeLUTPath = nil
-                    effectSettings.customCubeLUTBookmark = nil
-                    effectSettings.customCubeEnabled = false
-                    customAssetError = nil
-                }
-            )
-            parameterSlider(title: "LUT Mix", value: $effectSettings.customCubeIntensity)
+            fileRow(kind, path: effectSettings.customCubeLUTPath)
+            slider(kind, "Amount", $effectSettings.customCubeIntensity)
         case .customMetalShader:
-            customFilePickerRow(
-                filePath: effectSettings.customMetalShaderPath,
-                placeholder: "No .metal shader loaded",
-                buttonTitle: "Choose .metal…",
-                fileExtension: "metal",
-                onChoose: loadCustomMetalShader,
-                onClear: {
-                    shaderLoadGeneration &+= 1
-                    shaderLoadTask?.cancel()
-                    shaderLoadTask = nil
-                    renderer?.clearCustomMetalShader()
-                    effectSettings.customMetalShaderPath = nil
-                    effectSettings.customMetalShaderBookmark = nil
-                    effectSettings.customMetalEnabled = false
-                    customAssetError = nil
-                }
-            )
-            parameterSlider(title: "Shader Mix", value: $effectSettings.customMetalIntensity)
-            Text("Requires fragmentCustomEffect(...) • Works in SDR & HDR")
-                .font(.caption2)
-                .foregroundStyle(DesignSurfaceTokens.subtleText(for: colorScheme))
+            fileRow(kind, path: effectSettings.customMetalShaderPath)
+            slider(kind, "Amount", $effectSettings.customMetalIntensity)
         }
     }
 
-    private func customFilePickerRow(
-        filePath: String?,
-        placeholder: String,
-        buttonTitle: String,
-        fileExtension: String,
-        onChoose: @escaping (URL) -> Void,
-        onClear: @escaping () -> Void
+    private func slider(
+        _ kind: EffectKind,
+        _ title: String,
+        _ value: Binding<Float>,
+        in range: ClosedRange<Float> = 0...1,
+        format: EffectValueFormat = .percent
     ) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 6) {
-                Image(systemName: "doc")
-                    .font(.caption)
-                    .foregroundStyle(
-                        filePath == nil
-                            ? AnyShapeStyle(DesignSurfaceTokens.secondaryText(for: colorScheme))
-                            : AnyShapeStyle(prismAccent)
-                    )
-                Text(filePath.map { URL(fileURLWithPath: $0).lastPathComponent } ?? placeholder)
-                    .font(.caption.monospaced())
-                    .foregroundStyle(
-                        filePath == nil
-                            ? AnyShapeStyle(DesignSurfaceTokens.secondaryText(for: colorScheme))
-                            : AnyShapeStyle(.primary)
-                    )
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.horizontal, 8)
-            .padding(.vertical, 5)
-            .modifier(RecessedFieldSurfaceModifier(cornerRadius: 7))
+        EffectSliderRow(effect: kind.title, title: title, value: value, range: range, format: format)
+    }
 
-            HStack(spacing: 8) {
-                Button(buttonTitle) {
-                    chooseEffectFile(fileExtension: fileExtension, onSelect: onChoose)
+    private var isPictureAdjusted: Bool {
+        abs(effectSettings.pictureBrightness) > 0.005
+            || abs(effectSettings.pictureContrast - 1) > 0.005
+            || abs(effectSettings.pictureGamma - 1) > 0.005
+            || abs(effectSettings.pictureSaturation - 1) > 0.005
+    }
+
+    private var transformControls: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text("Rotation")
+                    .foregroundStyle(DesignSurfaceTokens.secondaryText(for: colorScheme))
+                Spacer()
+                Picker("Rotation", selection: Binding(
+                    get: { effectSettings.rotationQuarterTurns & 3 },
+                    set: { effectSettings.rotationQuarterTurns = $0 }
+                )) {
+                    ForEach(0..<4) { Text("\($0 * 90)°").tag($0) }
                 }
-                .adaptiveGlassButton()
-                .controlSize(.small)
-                if filePath != nil {
-                    Button("Remove", role: .destructive, action: onClear)
-                        .adaptiveGlassButton()
-                        .controlSize(.small)
+                .labelsHidden()
+                .fixedSize()
+                .help("Turn the picture, for example for vertical arcade games")
+            }
+            HStack(spacing: 18) {
+                Toggle("Flip Horizontally", isOn: $effectSettings.flipHorizontal)
+                Toggle("Flip Vertically", isOn: $effectSettings.flipVertical)
+            }
+            .toggleStyle(.checkbox)
+        }
+        .font(.callout)
+    }
+
+    private func fileRow(_ kind: EffectKind, path: String?) -> some View {
+        HStack(spacing: 6) {
+            Image(systemName: "doc")
+                .foregroundStyle(DesignSurfaceTokens.secondaryText(for: colorScheme))
+                .accessibilityHidden(true)
+            Text(path.map { URL(fileURLWithPath: $0).lastPathComponent } ?? "No file")
+                .lineLimit(1)
+                .truncationMode(.middle)
+            Spacer(minLength: 8)
+            Button("Choose…") { chooseFile(for: kind) }
+                .buttonStyle(.bordered)
+                .buttonBorderShape(.capsule)
+                .help(kind == .customCubeLUT
+                      ? "Choose another .cube file"
+                      : "Choose another .metal file with a fragmentCustomEffect function")
+        }
+        .font(.callout)
+        .frame(height: 24)
+    }
+
+    // MARK: - Picker
+
+    private var picker: some View {
+        LazyVGrid(columns: Array(repeating: GridItem(.fixed(96), spacing: 8), count: 3), spacing: 12) {
+            ForEach(Self.pickerOrder) { kind in
+                EffectTile(
+                    kind: kind,
+                    image: pictures?[kind],
+                    isInUse: effectSettings.isEnabled(kind),
+                    needsFile: needsFile(kind)
+                ) {
+                    choose(kind)
                 }
             }
         }
     }
 
-    private func chooseEffectFile(fileExtension: String, onSelect: @escaping (URL) -> Void) {
+    private func needsFile(_ kind: EffectKind) -> Bool {
+        switch kind {
+        case .customCubeLUT: effectSettings.customCubeLUTPath == nil
+        case .customMetalShader: effectSettings.customMetalShaderPath == nil
+        default: false
+        }
+    }
+
+    private func choose(_ kind: EffectKind) {
+        guard !needsFile(kind) else {
+            chooseFile(for: kind)
+            return
+        }
+        showInList(kind)
+    }
+
+    private func showInList(_ kind: EffectKind) {
+        withAnimation(pageAnimation) {
+            effectSettings.setEnabled(kind, true)
+            isAdding = false
+        }
+        scrollTarget = kind
+    }
+
+    // MARK: - LUT & Shader Files
+
+    private func chooseFile(for kind: EffectKind) {
         let panel = NSOpenPanel()
         panel.canChooseFiles = true
         panel.canChooseDirectories = false
         panel.allowsMultipleSelection = false
-        if let type = UTType(filenameExtension: fileExtension) {
+        if let type = UTType(filenameExtension: kind == .customCubeLUT ? "cube" : "metal") {
             panel.allowedContentTypes = [type]
         }
         panel.begin { response in
             guard response == .OK, let url = panel.url else { return }
-            Task { @MainActor in
-                onSelect(url)
-            }
+            Task { @MainActor in load(url, for: kind) }
         }
     }
 
-    private func loadCustomCubeLUT(from url: URL) {
-        let targetRenderer = renderer
-        lutLoadGeneration &+= 1
-        let expectedGen = lutLoadGeneration
-        lutLoadTask?.cancel()
-        customAssetError = nil
-        lutLoadTask = Task { @MainActor in
-            let outcome: Result<(MetalRenderer.PreparedCubeLUT?, Data?), Error> = await Task.detached(priority: .userInitiated) {
-                do {
-                    let prepared = try targetRenderer?.prepareCubeLUT(url: url)
-                    let bookmark = SecurityBookmark.create(for: url)
-                    return .success((prepared, bookmark))
-                } catch {
-                    return .failure(error)
+    /// Reads or compiles the file off the main thread. The panel may close meanwhile, so a problem is
+    /// reported as a notification.
+    private func load(_ url: URL, for kind: EffectKind) {
+        enum Loaded: @unchecked Sendable {
+            case lut(MetalRenderer.PreparedCubeLUT)
+            case shader(MetalRenderer.PreparedCustomMetalShader)
+        }
+        guard let renderer = engine.renderer else { return }
+        loadTasks[kind]?.cancel()
+        loadTasks[kind] = Task { @MainActor in
+            let outcome: Result<(Loaded, Data?), Error> = await Task.detached(priority: .userInitiated) {
+                Result {
+                    let loaded: Loaded = kind == .customCubeLUT
+                        ? .lut(try renderer.prepareCubeLUT(url: url))
+                        : .shader(try renderer.prepareCustomMetalShader(url: url))
+                    return (loaded, SecurityBookmark.create(for: url))
                 }
             }.value
-            guard !Task.isCancelled, lutLoadGeneration == expectedGen else {
-                return
-            }
+            guard !Task.isCancelled else { return }
             switch outcome {
-            case .success(let (prepared, bookmark)):
-                if let prepared {
-                    targetRenderer?.installCubeLUT(prepared)
-                }
+            case .success((.lut(let lut), let bookmark)):
+                renderer.installCubeLUT(lut)
                 effectSettings.customCubeLUTPath = url.path
                 effectSettings.customCubeLUTBookmark = bookmark
-                effectSettings.customCubeEnabled = true
-                customAssetError = nil
-            case .failure(let error):
-                customAssetError = error.localizedDescription
-            }
-        }
-    }
-
-    private func loadCustomMetalShader(from url: URL) {
-        let targetRenderer = renderer
-        shaderLoadGeneration &+= 1
-        let expectedGen = shaderLoadGeneration
-        shaderLoadTask?.cancel()
-        customAssetError = nil
-        shaderLoadTask = Task { @MainActor in
-            let outcome: Result<(MetalRenderer.PreparedCustomMetalShader?, Data?), Error> = await Task.detached(priority: .userInitiated) {
-                do {
-                    let prepared = try targetRenderer?.prepareCustomMetalShader(url: url)
-                    let bookmark = SecurityBookmark.create(for: url)
-                    return .success((prepared, bookmark))
-                } catch {
-                    return .failure(error)
-                }
-            }.value
-            guard !Task.isCancelled, shaderLoadGeneration == expectedGen else {
-                return
-            }
-            switch outcome {
-            case .success(let (prepared, bookmark)):
-                if let prepared {
-                    targetRenderer?.installCustomMetalShader(prepared)
-                }
+                showInList(kind)
+            case .success((.shader(let shader), let bookmark)):
+                renderer.installCustomMetalShader(shader)
                 effectSettings.customMetalShaderPath = url.path
                 effectSettings.customMetalShaderBookmark = bookmark
-                effectSettings.customMetalEnabled = true
-                customAssetError = nil
+                showInList(kind)
             case .failure(let error):
-                customAssetError = error.localizedDescription
+                engine.reportError("Couldn't load \"\(url.lastPathComponent)\" (\(error.localizedDescription)).", source: .effects)
             }
-        }
-    }
-
-    private func parameterSlider(title: String, value: Binding<Float>) -> some View {
-        rangedParameterSlider(
-            title: title,
-            value: value,
-            range: 0...1,
-            formatted: { "\(Int($0 * 100))%" }
-        )
-    }
-
-    private func rangedParameterSlider(
-        title: String,
-        value: Binding<Float>,
-        range: ClosedRange<Float>,
-        formatted: (Float) -> String
-    ) -> some View {
-        VStack(alignment: .leading, spacing: 2) {
-            HStack {
-                Text(title)
-                    .font(.caption)
-                    .foregroundStyle(DesignSurfaceTokens.secondaryText(for: colorScheme))
-                Spacer()
-                Text(formatted(value.wrappedValue))
-                    .font(.caption.monospacedDigit())
-                    .foregroundStyle(DesignSurfaceTokens.secondaryText(for: colorScheme))
-                    .frame(minWidth: 42, alignment: .trailing)
-            }
-            Slider(value: value, in: range)
-                .frame(maxWidth: .infinity)
-                .transaction { $0.animation = nil }
         }
     }
 }
 
-private struct RotationStep: Identifiable, Hashable {
-    let quarterTurns: Int
-    var id: Int { quarterTurns }
-    var label: String {
-        switch quarterTurns {
-        case 1: return "90°"
-        case 2: return "180°"
-        case 3: return "270°"
-        default: return "0°"
+// MARK: - Parts
+
+private struct EffectPictureView: View {
+    let image: CGImage?
+    let kind: EffectKind
+    let size: CGSize
+    let cornerRadius: CGFloat
+    @Environment(\.colorScheme) private var colorScheme
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+        ZStack {
+            if kind == .customMetalShader {
+                shape.fill(DesignSurfaceTokens.recessedFill(for: colorScheme))
+                Image(systemName: "doc.badge.plus")
+                    .font(.system(size: size.height * 0.3))
+                    .foregroundStyle(DesignSurfaceTokens.secondaryText(for: colorScheme))
+            } else if let image {
+                Image(decorative: image, scale: 2)
+                    .resizable()
+            } else {
+                shape.fill(DesignSurfaceTokens.recessedFill(for: colorScheme))
+            }
         }
+        .frame(width: size.width, height: size.height)
+        .clipShape(shape)
+        .overlay(shape.strokeBorder(Color.primary.opacity(0.18), lineWidth: 1))
+        .accessibilityHidden(true)
+    }
+}
+
+private struct EffectTile: View {
+    let kind: EffectKind
+    let image: CGImage?
+    let isInUse: Bool
+    let needsFile: Bool
+    let action: () -> Void
+
+    @Environment(\.prismAccent) private var prismAccent
+    @Environment(\.colorScheme) private var colorScheme
+    @State private var isHovered = false
+
+    var body: some View {
+        Button(action: action) {
+            VStack(spacing: 5) {
+                EffectPictureView(image: image, kind: kind, size: CGSize(width: 96, height: 60), cornerRadius: 9)
+                    .overlay {
+                        if isHovered {
+                            RoundedRectangle(cornerRadius: 9, style: .continuous)
+                                .strokeBorder(prismAccent, lineWidth: 2.5)
+                        }
+                    }
+                    .overlay(alignment: .bottomTrailing) {
+                        if isInUse {
+                            Image(systemName: "checkmark.circle.fill")
+                                .font(.system(size: 15))
+                                .symbolRenderingMode(.palette)
+                                .foregroundStyle(.white, prismAccent)
+                                .padding(5)
+                        }
+                    }
+                    .overlay(alignment: .bottomLeading) {
+                        if kind.hasAddedLatency {
+                            Text("+1 frame")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(.orange)
+                                .padding(.horizontal, 6)
+                                .frame(height: 16)
+                                .background(.black.opacity(0.72), in: Capsule())
+                                .padding(4)
+                        }
+                    }
+                Text(needsFile ? "\(kind.title)…" : kind.title)
+                    .font(.subheadline)
+                    .foregroundStyle(isHovered ? Color.primary : DesignSurfaceTokens.secondaryText(for: colorScheme))
+                    .lineLimit(1)
+                    .fixedSize()
+            }
+            .frame(width: 96)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(PressableStyle())
+        .onHover { isHovered = $0 }
+        .accessibilityLabel(kind.title)
+        .accessibilityValue(kind.hasAddedLatency ? "Adds 1 frame of delay" : "")
+        .accessibilityAddTraits(isInUse ? .isSelected : [])
+        .help(isInUse ? "In use. Click to see its settings." : (needsFile ? "Choose a file and add it" : "Add \(kind.title)"))
+    }
+}
+
+private struct PressableStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .opacity(configuration.isPressed ? 0.6 : 1)
+    }
+}
+
+private struct RemoveEffectButton: View {
+    let title: String
+    let action: () -> Void
+    @State private var isHovered = false
+
+    var body: some View {
+        Button(action: action) {
+            // Drawn, because the bar of the "minus" symbol doesn't sit exactly in the middle of the circle.
+            ZStack {
+                Circle().fill(Color.primary.opacity(isHovered ? 0.36 : 0.24))
+                Capsule().fill(Color.primary).frame(width: 10, height: 2)
+            }
+            .frame(width: 22, height: 22)
+            .contentShape(Circle().inset(by: -3))
+        }
+        .buttonStyle(PressableStyle())
+        .onHover { isHovered = $0 }
+        .accessibilityLabel("Remove \(title)")
+        .help("Remove \(title). Its settings are kept.")
+    }
+}
+
+/// A click switches between the original and the effects; holding shows the original until let go.
+private struct ShowOriginalButton: View {
+    @Binding var isOn: Bool
+
+    var body: some View {
+        // The style does the switching, because only it knows how long the button is held.
+        Button {} label: {
+            Label("Show Original", systemImage: isOn ? "eye.fill" : "eye")
+        }
+        .buttonStyle(HoldStyle(isOn: $isOn))
+        .accessibilityAddTraits(isOn ? .isSelected : [])
+        .accessibilityAction { isOn.toggle() }
+        .help("Show the picture without effects: click to switch, or hold (⌥⌘O). Recordings keep the effects.")
+    }
+
+    private struct HoldStyle: ButtonStyle {
+        @Binding var isOn: Bool
+
+        func makeBody(configuration: Configuration) -> some View {
+            HoldLabel(configuration: configuration, isOn: $isOn)
+        }
+    }
+
+    private struct HoldLabel: View {
+        let configuration: ButtonStyleConfiguration
+        @Binding var isOn: Bool
+        @State private var pressedAt: Date?
+        @State private var wasOn = false
+        @State private var isHovered = false
+        @Environment(\.colorScheme) private var colorScheme
+        @Environment(\.prismAccent) private var prismAccent
+        @Environment(\.isEnabled) private var isEnabled
+
+        var body: some View {
+            configuration.label
+                .font(.callout)
+                .foregroundStyle(
+                    isOn ? prismAccent
+                        : (isHovered && isEnabled ? Color.primary : DesignSurfaceTokens.secondaryText(for: colorScheme))
+                )
+                .opacity(isEnabled ? 1 : 0.4)
+                .frame(height: 28)
+                .contentShape(Rectangle())
+                .onHover { isHovered = $0 }
+                .onChange(of: configuration.isPressed) { _, isPressed in
+                    if isPressed {
+                        wasOn = isOn
+                        pressedAt = Date()
+                        isOn = true
+                    } else if let pressedAt {
+                        let wasHeld = Date().timeIntervalSince(pressedAt) > 0.35
+                        isOn = wasHeld ? false : !wasOn
+                        self.pressedAt = nil
+                    }
+                }
+        }
+    }
+}
+
+// MARK: - Slider With an Editable Value
+
+enum EffectValueFormat {
+    case percent, decimal
+
+    func text(_ value: Float) -> String {
+        switch self {
+        case .percent: "\(Int((value * 100).rounded()))"
+        case .decimal: String(format: "%.2f", value)
+        }
+    }
+
+    var unit: String { self == .percent ? "%" : "" }
+
+    /// The typed number, or the closest allowed one. `nil` if it isn't a number.
+    func value(from text: String, in range: ClosedRange<Float>) -> Float? {
+        let cleaned = text.replacingOccurrences(of: ",", with: ".")
+            .replacingOccurrences(of: "%", with: "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let number = Float(cleaned), number.isFinite else { return nil }
+        let value = self == .percent ? number / 100 : number
+        return min(max(value, range.lowerBound), range.upperBound)
+    }
+}
+
+private struct EffectSliderRow: View {
+    let effect: String
+    let title: String
+    @Binding var value: Float
+    let range: ClosedRange<Float>
+    let format: EffectValueFormat
+    @Environment(\.colorScheme) private var colorScheme
+
+    var body: some View {
+        HStack(spacing: 10) {
+            Text(title)
+                .font(.callout)
+                .foregroundStyle(DesignSurfaceTokens.secondaryText(for: colorScheme))
+                .lineLimit(1)
+                .frame(width: 72, alignment: .leading)
+                .accessibilityHidden(true)
+            Slider(value: $value, in: range)
+                .frame(maxWidth: .infinity)
+                .transaction { $0.animation = nil }
+                .accessibilityLabel("\(effect) \(title)")
+                .accessibilityValue(format.text(value) + format.unit)
+            EffectValueField(label: "\(effect) \(title)", value: $value, range: range, format: format)
+        }
+        .frame(height: 24)
+    }
+}
+
+/// Shows the value; a click makes it editable. It isn't a text field all the time, because the panel
+/// would then open with the first one selected.
+private struct EffectValueField: View {
+    let label: String
+    @Binding var value: Float
+    let range: ClosedRange<Float>
+    let format: EffectValueFormat
+
+    @State private var isEditing = false
+    @State private var draft = ""
+    @FocusState private var isFocused: Bool
+    @State private var isHovered = false
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.prismAccent) private var prismAccent
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: 6, style: .continuous)
+        HStack(spacing: 2) {
+            if isEditing {
+                TextField(label, text: $draft)
+                    .textFieldStyle(.plain)
+                    .labelsHidden()
+                    .multilineTextAlignment(.trailing)
+                    .focused($isFocused)
+                    .onSubmit(commit)
+                    .onExitCommand { isEditing = false }
+                    .onChange(of: isFocused) { _, focused in
+                        if !focused { commit() }
+                    }
+                    // As wide as the number it replaces, so nothing moves when editing starts.
+                    .frame(width: 26)
+            } else {
+                Text(format.text(value))
+                    .frame(minWidth: 26, alignment: .trailing)
+            }
+            if !format.unit.isEmpty {
+                Text(format.unit)
+                    .foregroundStyle(DesignSurfaceTokens.secondaryText(for: colorScheme))
+            }
+        }
+        .font(.callout.monospacedDigit())
+        .lineLimit(1)
+        .padding(.trailing, 6)
+        .frame(width: 52, height: 22, alignment: .trailing)
+        .background(DesignSurfaceTokens.recessedFill(for: colorScheme), in: shape)
+        .overlay(shape.strokeBorder(
+            isEditing ? prismAccent : (isHovered ? prismAccent.opacity(0.55) : DesignSurfaceTokens.recessedBorder(for: colorScheme)),
+            lineWidth: isEditing ? 2 : 1
+        ))
+        .contentShape(shape)
+        .onHover { isHovered = $0 }
+        .onTapGesture(perform: startEditing)
+        .onChange(of: value) { isEditing = false }
+        .accessibilityElement(children: isEditing ? .contain : .ignore)
+        .accessibilityLabel("\(label) value")
+        .accessibilityValue(format.text(value) + format.unit)
+        .accessibilityAddTraits(.isButton)
+        .accessibilityAction(.default, startEditing)
+        .help("Click to type a value")
+    }
+
+    private func startEditing() {
+        guard !isEditing else { return }
+        draft = format.text(value)
+        isEditing = true
+        DispatchQueue.main.async { isFocused = true }
+    }
+
+    private func commit() {
+        guard isEditing else { return }
+        isEditing = false
+        if let typed = format.value(from: draft, in: range) { value = typed }
     }
 }

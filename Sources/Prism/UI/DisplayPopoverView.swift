@@ -479,7 +479,7 @@ struct DisplayPopoverView: View {
     }
 }
 
-private struct PopoverResizeGrip: NSViewRepresentable {
+struct PopoverResizeGrip: NSViewRepresentable {
     let currentHeight: CGFloat
     let minHeight: CGFloat
     let maxHeight: CGFloat

@@ -82,9 +82,9 @@ See [ARCHITECTURE.md](ARCHITECTURE.md) for Mermaid diagrams and threading bounda
 │       ├── Capture/      # (21) CaptureEngine*, FormatPolicy, AudioEngine*, AudioRingBuffer, AdaptiveAudio, Recording/Replay, USB, DemoMode*
 │       ├── Rendering/    # (13) MetalRenderer*, VSyncQueueGuard, PresentProbe, DisplayDelayLog, PipelineArchiveStore, Shaders.metal, MetalVideoView, CubeLUTParser
 │       ├── Models/       # (14) Configs, CaptureProfileStore, AppPreferences, LatencyStats, LatencyMeasurement, DiagnosticsReport
-│       └── UI/           # (24) ContentView*, HomeLauncher*, PrismSettings*, ControlBar, Popovers, HUD, NoticeCard, LatencyMeasurement, DiagnosticsSheet
+│       └── UI/           # (26) ContentView*, HomeLauncher*, PrismSettings*, ControlBar, Popovers, HUD, StatusBadge, EffectPictures, NoticeCard, LatencyMeasurement, DiagnosticsSheet
 ├── Resources/            # Liquid Glass app icon, README hero icon, and Apple Help Book (HTML, SVG, JXL)
-├── Tests/PrismTests/     # (16) Swift Testing unit, GPU, color reference, concurrency, fallback & security tests (227+ tests)
+├── Tests/PrismTests/     # (17) Swift Testing unit, GPU, color reference, concurrency, fallback & security tests (255+ tests)
 ├── scripts/           # Screenshot capture and developer tooling
 ├── docs/              # Architecture overview SVG and README screenshots
 ├── .github/workflows/ # Parallel CI (`guardrails` -> `test` + `build-bundle`) and weekly soak test

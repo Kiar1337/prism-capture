@@ -131,6 +131,8 @@ public final class SettingsModel {
     public var startInFullScreen: Bool
     public var hiddenVideoSources: [HiddenVideoSource]
     public var showDiagnosticsSheet = false
+    /// The preview is shown without filters, to compare. Not saved.
+    public var showsOriginal = false
 
     @ObservationIgnored private var saveTask: Task<Void, Never>?
     @ObservationIgnored public var onPersistenceError: ((String) -> Void)?

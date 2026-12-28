@@ -17,7 +17,13 @@
     </div>
 
     <h1>Chapter 4: Filter Effects &amp; Frame Latency</h1>
-    <p>Open <strong>Effects</strong> in the control bar to stack GPU shaders. The header shows total added delay (<code>0 frames</code> = same-frame processing, excluding capture-card, USB, and display latency).</p>
+    <p>Open <strong>Effects</strong> in the control bar to see the effects in use. The bottom line shows the added delay (<code>No frames added</code> = same-frame processing, excluding capture-card, USB, and display latency).</p>
+    <ul>
+        <li><strong>Add Effect:</strong> Choose an effect from the pictures. Click one that has a checkmark to go to its settings.</li>
+        <li><strong>Adjust:</strong> Drag a slider, or click its number to type a value. Drag the handle at the top to resize the panel.</li>
+        <li><strong>Remove:</strong> Click <strong>&minus;</strong>. The effect's settings and file are kept for next time. <em>View &rarr; Remove All Effects</em> removes all of them.</li>
+        <li><strong>Show Original (<kbd>&#8997;&#8984;O</kbd>):</strong> Click to switch to the picture without effects, or hold and let go. Rotate &amp; Flip stays on, and recordings and Instant Replay keep the effects.</li>
+    </ul>
 
     <figure class="visual-aid">
         <img src="images/shot-effects-crt.jxl" width="1400" height="787" alt="Prism Capture Filter Effects popover with CRT Scanlines and CRT Phosphor active on a live demo frame" />
@@ -34,10 +40,10 @@
         <li><strong>LCD Grid:</strong> Subpixel grid overlay for handheld console feeds.</li>
         <li><strong>Monochrome:</strong> Adjustable grayscale, Green (P1), or Amber (P3) tint.</li>
         <li><strong>Vivid:</strong> Adjustable <em>Saturation</em> and <em>Contrast</em> boost.</li>
-        <li><strong>Picture:</strong> <em>Brightness</em>, <em>Contrast</em>, <em>Gamma</em>, and <em>Saturation</em> with one-click <strong>Reset</strong>.</li>
-        <li><strong>Rotate / Flip:</strong> <code>0&deg;</code>, <code>90&deg;</code>, <code>180&deg;</code>, <code>270&deg;</code> rotation plus horizontal mirror and vertical flip.</li>
-        <li><strong>Custom <code>.cube</code> LUT:</strong> Supports <code>2&sup3;</code>&ndash;<code>128&sup3;</code> 3D LUTs (<code>DOMAIN_MIN</code>/<code>DOMAIN_MAX</code>, UTF-8, Latin-1) with <em>LUT Mix</em>.</li>
-        <li><strong>Custom <code>.metal</code> Shader:</strong> Runs custom fragment shaders in SDR and HDR modes with <em>Shader Mix</em>.</li>
+        <li><strong>Picture:</strong> <em>Brightness</em>, <em>Contrast</em>, <em>Gamma</em>, and <em>Saturation</em> with one-click <strong>Reset Picture</strong>.</li>
+        <li><strong>Rotate &amp; Flip:</strong> <code>0&deg;</code>, <code>90&deg;</code>, <code>180&deg;</code>, <code>270&deg;</code> rotation plus horizontal mirror and vertical flip.</li>
+        <li><strong>Color LUT (<code>.cube</code>):</strong> Supports <code>2&sup3;</code>&ndash;<code>128&sup3;</code> 3D LUTs (<code>DOMAIN_MIN</code>/<code>DOMAIN_MAX</code>, UTF-8, Latin-1) with <em>Amount</em>.</li>
+        <li><strong>Custom Shader (<code>.metal</code>):</strong> Runs custom fragment shaders in SDR and HDR modes with <em>Amount</em>.</li>
     </ul>
 
     <h2>Temporal Effect <span class="badge badge-one">+1 frame</span></h2>
@@ -56,7 +62,7 @@ struct VertexOut {
 };
 
 struct CustomEffectUniforms {
-    float intensity;   // Shader Mix slider (0.0 .. 1.0)
+    float intensity;   // Amount slider (0.0 .. 1.0)
     float time;        // Elapsed seconds since launch
     float2 resolution; // Render target size in pixels
 };

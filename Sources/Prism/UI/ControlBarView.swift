@@ -8,6 +8,7 @@ struct ControlBarView: View {
     @Binding var display: DisplaySettings
     @Binding var showHUD: Bool
     @Binding var alwaysOnTop: Bool
+    @Binding var showsOriginal: Bool
     @Binding var isPopoverOpen: Bool
     var onSaveProfile: (String) -> Void
 
@@ -168,10 +169,10 @@ struct ControlBarView: View {
                 .fixedSize(horizontal: true, vertical: false)
             }
             .buttonStyle(ToolbarPillButtonStyle(isActive: showEffectsPopover))
-            .accessibilityLabel("Filter effects")
-            .help("Apply GPU CRT/LCD filters (0 added frames unless LCD Ghosting is on), custom .cube 3D LUTs, or .metal shaders")
+            .accessibilityLabel("Effects")
+            .help("Add CRT, LCD and color effects, a .cube color LUT or a .metal shader")
             .popover(isPresented: $showEffectsPopover, arrowEdge: .top) {
-                EffectsPopoverView(renderer: engine.renderer, effectSettings: $display.effects)
+                EffectsPopoverView(engine: engine, effectSettings: $display.effects, showsOriginal: $showsOriginal)
             }
 
             // 4. Screenshot + Record Button + Capture/Recording Options
@@ -530,18 +531,6 @@ private struct AudioLevelMeterView: View {
                 : (engine.isMuted ? "Muted" : "Input level \(Int(level * 100)) percent")
         )
         .help("Live Audio Input Level")
-    }
-}
-
-private struct RecordingDurationLabel: View {
-    let engine: CaptureEngine
-
-    var body: some View {
-        let total = max(0, Int(engine.recordingDuration))
-        let text = String(format: "%02d:%02d", total / 60, total % 60)
-        Text(text)
-            .font(.caption.monospacedDigit().weight(.semibold))
-            .foregroundStyle(.red)
     }
 }
 

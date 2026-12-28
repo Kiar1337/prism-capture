@@ -1,269 +1,209 @@
 import SwiftUI
 
 extension HomeLauncherView {
-    // MARK: - Video Sources Panel
+    // MARK: - Video Sources
 
-    func sourcesPanel(fillHeight: Bool) -> some View {
-        let listMaxHeight: CGFloat = if fillHeight, previewColumnHeight > 220 {
-            max(160, previewColumnHeight - 134)
-        } else {
-            280
+    func sourcesPanel(_ layout: HomeLayout) -> some View {
+        VStack(alignment: .leading, spacing: HomeLayout.padding) {
+            ScrollViewReader { scroller in
+                AdaptiveScrollContainer(
+                    maxHeight: layout.pictureSize.height,
+                    topFade: 0,
+                    bottomFade: 12,
+                    overflowTopPadding: 0,
+                    overflowBottomPadding: 8
+                ) {
+                    VStack(spacing: 4) {
+                        ForEach(devices) { device in
+                            sourceRow(device, isSmall: layout.isSmall)
+                                .id(device.id)
+                        }
+                    }
+                    .padding(.trailing, HomeLayout.padding)
+                }
+                .onChange(of: selectedDevice?.id) { _, id in
+                    if let id { scroller.scrollTo(id) }
+                }
+            }
+            .frame(maxHeight: .infinity, alignment: .top)
+            // The scroll bar belongs in the margin, not on the rows.
+            .padding(.trailing, -HomeLayout.padding)
+            .focusable(interactions: .edit)
+            .focused($isSourceListFocused)
+            // The selection already shows where the keyboard acts, as in other lists.
+            .focusEffectDisabled()
+            .onMoveCommand(perform: moveSelection)
+            .accessibilityElement(children: .contain)
+            .accessibilityLabel("Video Sources")
+
+            refreshButton
         }
-        return VStack(alignment: .leading, spacing: 12) {
-            VStack(spacing: 0) {
-                if allSourcesHidden {
-                    VStack(spacing: 10) {
-                        Image(systemName: "eye.slash")
-                            .font(.system(size: 28))
-                            .foregroundStyle(.secondary)
-                        Text("All Video Sources Hidden")
-                            .font(.headline)
-                            .foregroundStyle(.primary)
-                        Text("Every connected video source is hidden. Show sources in Settings > Sources.")
-                            .font(.callout)
-                            .foregroundStyle(.secondary)
-                            .multilineTextAlignment(.center)
-                        Button("Open Settings…") {
-                            openSettings()
-                        }
-                        .buttonStyle(ContrastedCapsulePillStyle(horizontalPadding: 14, verticalPadding: 6))
-                        .padding(.top, 4)
-                    }
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 40)
-                    .padding(.horizontal, 20)
-                } else if devices.isEmpty {
-                    VStack(spacing: 10) {
-                        Image(systemName: "video.badge.plus")
-                            .font(.system(size: 30))
-                            .foregroundStyle(.secondary)
-                        Text("Connect a USB-C Capture Card")
-                            .font(.headline)
-                            .foregroundStyle(.primary)
-                        Text("Plug in any UVC capture device or camera to begin.")
-                            .font(.callout)
-                            .foregroundStyle(.secondary)
-                            .multilineTextAlignment(.center)
-                    }
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 44)
-                    .padding(.horizontal, 20)
-                } else {
-                    AdaptiveScrollContainer(
-                        maxHeight: listMaxHeight,
-                        topFade: 10,
-                        bottomFade: 12,
-                        overflowTopPadding: 4,
-                        overflowBottomPadding: 6
-                    ) {
-                        VStack(spacing: 4) {
-                            ForEach(devices) { device in
-                                let isSelected = (device.id == selectedDevice?.id)
-                                let isBottlenecked = device.usbLink?.isBottleneckedFor1080p60 == true
-                                let best = bestFormat(for: device)
-                                let subtitle = best.map {
-                                    "\(device.connectionSubtitle) · \($0.resolutionLabel) · \($0.fpsLabel) fps"
-                                } ?? device.connectionSubtitle
+        .padding(HomeLayout.padding)
+        .onAppear { isSourceListFocused = true }
+    }
 
-                                Button {
-                                    withAnimation(.easeInOut(duration: 0.14)) {
-                                        if selectedLauncherDeviceID != device.id {
-                                            selectedLauncherDeviceID = device.id
-                                            pendingFormatID = nil
-                                            pendingFormatGoal = .all
-                                        }
-                                    }
-                                } label: {
-                                    HStack(spacing: 14) {
-                                        Image(systemName: device.connectionKind.symbolName)
-                                            .font(.title3)
-                                            .foregroundStyle(
-                                                isSelected
-                                                    ? prismAccent
-                                                    : DesignSurfaceTokens.secondaryText(for: colorScheme)
-                                            )
-                                            .frame(width: 24)
+    private func sourceRow(_ device: VideoDeviceOption, isSmall: Bool) -> some View {
+        let isSelected = device.id == selectedDevice?.id
+        let isSlow = device.usbLink?.isBottleneckedFor1080p60 == true
+        return Button {
+            select(device)
+            isSourceListFocused = true
+        } label: {
+            HStack(spacing: isSmall ? 8 : 12) {
+                Image(systemName: device.connectionKind.symbolName)
+                    .font(.system(size: 15))
+                    .foregroundStyle(isSelected ? Color.primary : DesignSurfaceTokens.secondaryText(for: colorScheme))
+                    .frame(width: 22)
+                    .accessibilityHidden(true)
 
-                                        VStack(alignment: .leading, spacing: 2) {
-                                            Text(device.localizedName)
-                                                .font(.body.weight(.semibold))
-                                                .foregroundStyle(.primary)
-                                                .lineLimit(1)
-
-                                            Text(subtitle)
-                                                .font(.caption.monospacedDigit())
-                                                .foregroundStyle(
-                                                    isBottlenecked
-                                                        ? Color.orange
-                                                        : DesignSurfaceTokens.secondaryText(for: colorScheme)
-                                                )
-                                                .lineLimit(1)
-                                        }
-
-                                        Spacer(minLength: 8)
-
-                                        if isSelected {
-                                            Image(systemName: "checkmark")
-                                                .font(.callout.weight(.semibold))
-                                                .foregroundStyle(prismAccent)
-                                        }
-                                    }
-                                    .padding(.horizontal, 14)
-                                    .padding(.vertical, 8)
-                                    .modifier(
-                                        ListRowHighlightModifier(
-                                            cornerRadius: 12,
-                                            isSelected: isSelected,
-                                            selectedBorderOpacity: 0.42
-                                        )
-                                    )
-                                }
-                                .buttonStyle(.plain)
-                            }
-                        }
-                        .padding(10)
-                    }
-                    if fillHeight {
-                        Spacer(minLength: 0)
-                    }
-                }
-            }
-            .frame(maxWidth: .infinity, maxHeight: fillHeight ? .infinity : nil, alignment: .top)
-            .modifier(LiquidGlassCardModifier(cornerRadius: 18))
-
-            // Format Summary Bar + Popover Picker
-            if let device = selectedDevice, !device.formats.isEmpty, let activeFmt = selectedEffectiveFormat {
-                let bestFmt = selectedBestFormat
-                let isManualFormat = pendingFormatID != nil && pendingFormatID != bestFmt?.id
-                let isAutoThrottled = !isManualFormat
-                    && autoBandwidthAdaptation
-                    && device.usbLink?.isBottleneckedFor1080p60 == true
-                let bottleneckNote: String? = isAutoThrottled
-                    ? "\(device.usbLink?.label ?? "USB 2.0") detected — selected \(activeFmt.displayName) (~\(activeFmt.bandwidthLabel)) to prevent drops"
-                    : nil
-                let pillTitle = isManualFormat
-                    ? "\(activeFmt.codecOrPixelLabel) · \(activeFmt.resolutionLabel) · \(activeFmt.fpsLabel) fps"
-                    : "Auto · \(activeFmt.resolutionLabel) · \(activeFmt.fpsLabel) fps"
-
-                HStack(spacing: 10) {
-                    Text("Format")
-                        .font(.callout.weight(.medium))
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(device.localizedName)
+                        .font(.body.weight(.semibold))
                         .foregroundStyle(.primary)
-
-                    Spacer(minLength: 6)
-
-                    Button {
-                        showLauncherFormatPopover.toggle()
-                    } label: {
-                        HStack(spacing: 6) {
-                            if isAutoThrottled {
-                                Image(systemName: "exclamationmark.triangle.fill")
-                                    .font(.caption2)
-                                    .foregroundStyle(.orange)
-                            }
-                            Text(pillTitle)
-                                .font(.callout.monospacedDigit())
-                                .foregroundStyle(.primary)
-                                .lineLimit(1)
-                                .truncationMode(.middle)
-                            Image(systemName: "chevron.up.chevron.down")
-                                .font(.system(size: 10, weight: .medium))
-                                .foregroundStyle(DesignSurfaceTokens.secondaryText(for: colorScheme))
+                    HStack(spacing: 4) {
+                        if isSlow {
+                            Image(systemName: "exclamationmark.triangle.fill")
+                                .font(.system(size: 9))
+                                .accessibilityHidden(true)
                         }
+                        Text(isSlow ? "\(device.connectionSubtitle) • Slow" : device.connectionSubtitle)
                     }
-                    .buttonStyle(
-                        ContrastedCapsulePillStyle(
-                            isActive: showLauncherFormatPopover,
-                            horizontalPadding: 14,
-                            verticalPadding: 6
-                        )
-                    )
-                    .help(bottleneckNote ?? "Choose capture resolution, frame rate, and pixel format before launching")
-                    .popover(isPresented: $showLauncherFormatPopover, arrowEdge: .bottom) {
-                        FormatPopoverContent(
-                            formats: device.formats,
-                            selectedFormatID: activeFmt.id,
-                            selectedGoal: $pendingFormatGoal,
-                            maxScrollHeight: 250,
-                            bottleneckStatusMessage: bottleneckNote
-                        ) { chosenID in
-                            pendingFormatID = (chosenID == bestFmt?.id) ? nil : chosenID
-                        }
-                        .frame(width: 320)
-                        .padding(16)
-                    }
+                    .font(.subheadline.monospacedDigit())
+                    .foregroundStyle(isSlow ? DesignSurfaceTokens.warningText(for: colorScheme) : DesignSurfaceTokens.secondaryText(for: colorScheme))
                 }
-                .padding(.horizontal, 18)
-                .padding(.vertical, 11)
-                .modifier(LiquidGlassCardModifier(cornerRadius: 16))
-            }
+                .lineLimit(1)
 
-            // Bottom Action Bar (Refresh + Launch Capture)
-            HStack(spacing: 12) {
-                Button(action: onRefreshDevices) {
-                    Label("Refresh", systemImage: "arrow.clockwise")
-                        .font(.callout.weight(.medium))
-                        .foregroundStyle(.primary)
-                }
-                .buttonStyle(ContrastedCapsulePillStyle(horizontalPadding: 14, verticalPadding: 8))
-                .help("Refresh capture devices (⌘R)")
+                Spacer(minLength: 4)
 
-                Spacer()
-
-                Button {
-                    guard let device = selectedDevice else { return }
-                    onLaunchCapture(device.id, pendingFormatID)
-                } label: {
-                    Text("Launch Capture")
+                if isSelected {
+                    Image(systemName: "checkmark")
                         .font(.callout.weight(.semibold))
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 4)
+                        .accessibilityHidden(true)
                 }
-                .adaptiveGlassButton(prominent: true)
-                .buttonBorderShape(.capsule)
-                .keyboardShortcut(.defaultAction)
-                .disabled(selectedDevice == nil)
-                .help(selectedDevice.map { "Start capture for \($0.localizedName)" } ?? "Select a capture source")
             }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 8)
-            .modifier(LiquidGlassCardModifier(cornerRadius: 99))
+            .padding(.horizontal, isSmall ? 10 : 12)
+            .frame(height: isSmall ? 42 : 48)
+            .modifier(ListRowHighlightModifier(cornerRadius: 8, isSelected: isSelected, selectedFillOpacity: 0.28))
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
+        .help(isSlow ? "This USB connection is too slow for uncompressed 1080p at 60 fps. Prism picks a format that fits." : device.localizedName)
+    }
+
+    private func select(_ device: VideoDeviceOption) {
+        guard selectedLauncherDeviceID != device.id else { return }
+        withAnimation(.easeInOut(duration: 0.14)) {
+            selectedLauncherDeviceID = device.id
+            pendingFormatID = nil
+            pendingFormatGoal = .all
         }
     }
 
-    // MARK: - Saved Configurations Panel
+    private func moveSelection(_ direction: MoveCommandDirection) {
+        guard direction == .up || direction == .down,
+              let index = devices.firstIndex(where: { $0.id == selectedDevice?.id }) else { return }
+        let next = index + (direction == .up ? -1 : 1)
+        if devices.indices.contains(next) { select(devices[next]) }
+    }
 
-    func configurationsPanel(fillHeight: Bool) -> some View {
-        let presetsMaxHeight: CGFloat = if fillHeight, previewColumnHeight > 180 {
-            max(160, previewColumnHeight - 92)
-        } else {
-            300
-        }
-        return VStack(alignment: .leading, spacing: 14) {
-            if profiles.isEmpty {
-                VStack(spacing: 10) {
-                    Image(systemName: "bookmark")
-                        .font(.system(size: 30))
-                        .foregroundStyle(.secondary)
-                    Text("No Saved Configurations")
-                        .font(.headline)
-                        .foregroundStyle(.primary)
-                    Text("Launch a capture source, tune Display & Audio settings, then click Save Configuration in the Display menu.")
-                        .font(.callout)
-                        .foregroundStyle(DesignSurfaceTokens.secondaryText(for: colorScheme))
-                        .multilineTextAlignment(.center)
-                        .frame(maxWidth: 340)
+    // MARK: - Format & Launch
+
+    /// Sits under the preview, because both apply to the source shown there.
+    func launchBar(_ layout: HomeLayout) -> some View {
+        HStack(spacing: 8) {
+            if let device = selectedDevice, !device.formats.isEmpty, let active = selectedEffectiveFormat {
+                if !layout.isSmall {
+                    Text("Format")
                 }
-                .frame(maxWidth: .infinity)
-                .padding(.vertical, 52)
-                .padding(.horizontal, 20)
+                formatButton(device: device, active: active)
+            }
+
+            Spacer(minLength: 4)
+
+            Button {
+                guard let device = selectedDevice else { return }
+                onLaunchCapture(device.id, pendingFormatID)
+            } label: {
+                Text(layout.isSmall ? "Launch" : "Launch Capture")
+                    .fontWeight(.semibold)
+            }
+            .adaptiveGlassButton(prominent: true)
+            .buttonBorderShape(.capsule)
+            .controlSize(.large)
+            .keyboardShortcut(.defaultAction)
+            .disabled(selectedDevice == nil)
+            .fixedSize()
+            .accessibilityLabel("Launch Capture")
+            .help(selectedDevice.map { "Start capture for \($0.localizedName)" } ?? "Select a capture source")
+        }
+        .frame(height: HomeLayout.barHeight)
+    }
+
+    private func formatButton(device: VideoDeviceOption, active: VideoFormatOption) -> some View {
+        let best = selectedBestFormat
+        let isManual = pendingFormatID != nil && pendingFormatID != best?.id
+        let isThrottled = !isManual && autoBandwidthAdaptation && device.usbLink?.isBottleneckedFor1080p60 == true
+        let note: String? = isThrottled
+            ? "\(device.usbLink?.label ?? "USB 2.0") detected — selected \(active.displayName) (~\(active.bandwidthLabel)) to prevent drops"
+            : nil
+        let title = "\(active.resolutionLabel) · \(active.fpsLabel) fps"
+        let mode = isManual ? active.codecOrPixelLabel : "Auto"
+
+        return Button {
+            showLauncherFormatPopover.toggle()
+        } label: {
+            HStack(spacing: 6) {
+                ViewThatFits(in: .horizontal) {
+                    Text("\(mode) · \(title)")
+                    Text("\(mode) · \(active.resolutionLabel)")
+                    Text(mode)
+                }
+                .monospacedDigit()
+                .lineLimit(1)
+                Image(systemName: "chevron.up.chevron.down")
+                    .font(.system(size: 10, weight: .medium))
+                    .foregroundStyle(DesignSurfaceTokens.secondaryText(for: colorScheme))
+                    .accessibilityHidden(true)
+            }
+        }
+        .adaptiveGlassButton()
+        .buttonBorderShape(.capsule)
+        .controlSize(.large)
+        .accessibilityLabel("Format")
+        .accessibilityValue(isManual ? title : "Automatic, \(title)")
+        .help(note ?? "Choose resolution, frame rate and pixel format")
+        .popover(isPresented: $showLauncherFormatPopover, arrowEdge: .bottom) {
+            FormatPopoverContent(
+                formats: device.formats,
+                selectedFormatID: active.id,
+                selectedGoal: $pendingFormatGoal,
+                maxScrollHeight: 250,
+                bottleneckStatusMessage: note
+            ) { chosenID in
+                pendingFormatID = (chosenID == best?.id) ? nil : chosenID
+            }
+            .frame(width: 320)
+            .padding(16)
+        }
+    }
+
+    // MARK: - Presets
+
+    func configurationsPanel(_ layout: HomeLayout) -> some View {
+        VStack(spacing: HomeLayout.padding) {
+            if profiles.isEmpty {
+                emptyMessage(
+                    "bookmark",
+                    "No Presets Yet",
+                    "Launch a source, set it up the way you like, then choose Save Configuration in the Display panel."
+                )
             } else {
                 HStack(spacing: 8) {
                     HStack(spacing: 6) {
                         Image(systemName: "magnifyingglass")
                             .font(.caption)
                             .foregroundStyle(.secondary)
-                        TextField("Search presets…", text: $profileSearchText)
+                        TextField(layout.isSmall ? "Search" : "Search presets…", text: $profileSearchText)
                             .textFieldStyle(.plain)
                             .font(.callout)
                         if !profileSearchText.isEmpty {
@@ -279,45 +219,37 @@ extension HomeLauncherView {
                         }
                     }
                     .padding(.horizontal, 9)
-                    .padding(.vertical, 6)
+                    .frame(height: HomeLayout.barHeight)
                     .modifier(SelectableCardSurfaceModifier(cornerRadius: 8))
 
-                    AnimatedSegmentedControl(
-                        options: [false, true].map { IdentifiableFilterOption(readyOnly: $0) },
-                        selection: Binding(
-                            get: { IdentifiableFilterOption(readyOnly: showConnectedPresetsOnly) },
-                            set: { showConnectedPresetsOnly = $0.readyOnly }
-                        ),
-                        useCapsule: true,
-                        label: { $0.label }
-                    )
+                    Picker("Show", selection: $showConnectedPresetsOnly) {
+                        Text("All").tag(false)
+                        Text("Ready").tag(true)
+                    }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+                    .controlSize(.large)
                     .frame(width: 118)
                     .help("Show all saved presets or filter to presets whose capture device is currently connected")
                 }
 
                 if filteredProfiles.isEmpty {
-                    VStack(spacing: 10) {
-                        Image(systemName: "magnifyingglass")
-                            .font(.system(size: 26))
-                            .foregroundStyle(.secondary)
-                        Text("No Matching Presets")
-                            .font(.headline)
-                            .foregroundStyle(.primary)
+                    emptyMessage("magnifyingglass", "No Matching Presets", nil) {
                         Button("Clear Filter") {
                             profileSearchText = ""
                             showConnectedPresetsOnly = false
                         }
                         .adaptiveGlassButton()
+                        .buttonBorderShape(.capsule)
+                        .controlSize(.large)
                     }
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 40)
                 } else {
                     AdaptiveScrollContainer(
-                        maxHeight: presetsMaxHeight,
-                        topFade: 10,
+                        maxHeight: layout.cardHeight - HomeLayout.barHeight - HomeLayout.padding * 2,
+                        topFade: 0,
                         bottomFade: 14,
-                        overflowTopPadding: 8,
-                        overflowBottomPadding: 10
+                        overflowTopPadding: 0,
+                        overflowBottomPadding: HomeLayout.padding
                     ) {
                         VStack(spacing: 6) {
                             ForEach(filteredProfiles) { profile in
@@ -327,23 +259,49 @@ extension HomeLauncherView {
                                 )
                             }
                         }
+                        .padding(.trailing, HomeLayout.padding)
                     }
-                    if fillHeight {
-                        Spacer(minLength: 0)
-                    }
+                    .frame(maxHeight: .infinity, alignment: .top)
+                    .padding(.trailing, -HomeLayout.padding)
                 }
             }
         }
-        .padding(18)
-        .frame(maxWidth: .infinity, maxHeight: fillHeight ? .infinity : nil, alignment: .topLeading)
-        .modifier(LiquidGlassCardModifier(cornerRadius: 18))
+        .padding([.horizontal, .top], HomeLayout.padding)
+    }
+
+    private func emptyMessage(
+        _ icon: String,
+        _ title: String,
+        _ text: String?,
+        @ViewBuilder button: () -> some View = { EmptyView() }
+    ) -> some View {
+        VStack(spacing: 6) {
+            Image(systemName: icon)
+                .font(.system(size: 26, weight: .light))
+                .foregroundStyle(DesignSurfaceTokens.secondaryText(for: colorScheme))
+                .padding(.bottom, 4)
+                .accessibilityHidden(true)
+            Text(title)
+                .font(.headline)
+            if let text {
+                Text(text)
+                    .font(.callout)
+                    .foregroundStyle(DesignSurfaceTokens.secondaryText(for: colorScheme))
+                    .multilineTextAlignment(.center)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: 280)
+            }
+            button()
+                .padding(.top, 6)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
     private func savedProfileRow(profile: SavedCaptureProfile, isConnected: Bool) -> some View {
         HStack(spacing: 10) {
             if renamingProfileID == profile.id {
                 HStack(spacing: 8) {
-                    TextField("Configuration name", text: $renameProfileText)
+                    TextField("Preset name", text: $renameProfileText)
                         .textFieldStyle(.roundedBorder)
                         .onSubmit { commitRename(id: profile.id) }
 
@@ -359,7 +317,7 @@ extension HomeLauncherView {
                     }
                     .buttonStyle(.plain)
                     .foregroundStyle(.secondary)
-                    .accessibilityLabel("Cancel renaming configuration")
+                    .accessibilityLabel("Cancel renaming the preset")
                     .help("Cancel rename")
                 }
                 .padding(.vertical, 4)
@@ -372,7 +330,7 @@ extension HomeLauncherView {
                             .fill(isConnected ? Color.green : Color.secondary.opacity(0.45))
                             .frame(width: 8, height: 8)
 
-                        VStack(alignment: .leading, spacing: 4) {
+                        VStack(alignment: .leading, spacing: 3) {
                             HStack(spacing: 6) {
                                 Text(profile.name)
                                     .font(.body.weight(.semibold))
@@ -463,15 +421,16 @@ extension HomeLauncherView {
                 .menuStyle(.borderlessButton)
                 .menuIndicator(.hidden)
                 .fixedSize()
-                .help("Rename or delete configuration")
+                .accessibilityLabel("Options for \(profile.name)")
+                .help("Rename or delete preset")
             }
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 11)
-        .modifier(SelectableCardSurfaceModifier(cornerRadius: 12, isEnabled: isConnected))
+        .padding(.horizontal, 12)
+        .frame(minHeight: 70)
+        .modifier(SelectableCardSurfaceModifier(cornerRadius: 8, isEnabled: isConnected))
         .contextMenu {
             if isConnected {
-                Button("Launch Configuration") { onApplyProfile(profile) }
+                Button("Launch") { onApplyProfile(profile) }
             }
             Button("Rename…") {
                 renameProfileText = profile.name

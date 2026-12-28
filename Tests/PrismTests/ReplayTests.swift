@@ -488,6 +488,7 @@ extension PrismVideoEncoderTests {
             if i == 30 {
                 #expect(await waitUntil { manager.hasSpareSegment })
             }
+            if i == 0 { try Self.buildPipelines(for: try #require(sb), renderer: renderer) }
             manager.appendProcessedVideoFrame(sampleBuffer: try #require(sb), renderer: renderer)
             #expect(await waitUntil { manager.hasNoPendingFrames })
             await manager.drainWriterQueue()
@@ -821,6 +822,7 @@ extension PrismVideoEncoderTests {
         let framesPerIteration = 68
         let frameIntervalNs: UInt64 = 16_666_667
 
+        try Self.buildPipelines(for: try #require(makeSample(index: 0, ptsValue: 0)), renderer: renderer)
         for _ in 0..<iterations {
             manager.start(width: width, height: height, hasAudio: false, durationSeconds: 15, config: config)
             #expect(await waitUntil { manager.hasPreparedSegment })

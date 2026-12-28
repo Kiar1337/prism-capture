@@ -26,11 +26,11 @@ extension MetalRenderer {
     }
 
     public func resetRecordingTemporalState() {
-        recordingPath.withLock { $0.passState.hasPrevious = false }
+        recordingPath.withLock { $0.startOver() }
     }
 
     public func resetReplayTemporalState() {
-        replayPath.withLock { $0.passState.hasPrevious = false }
+        replayPath.withLock { $0.startOver() }
     }
 
     /// Renders a processed offscreen CGImage matching the active aspect override, color pipeline, and GPU filters/LUTs.
@@ -207,7 +207,8 @@ extension MetalRenderer {
             source: source,
             destination: destination,
             presentationTime: presentationTime,
-            outputKind: outputKind
+            outputKind: outputKind,
+            waitsForPipelines: true
         ) { success in
             result.withLock { $0 = success }
             done.signal()
@@ -217,14 +218,55 @@ extension MetalRenderer {
         return result.withLock { $0 }
     }
 
+    private static func offscreenTextureFormat(for pixelFormat: OSType) -> MTLPixelFormat? {
+        switch pixelFormat {
+        case kCVPixelFormatType_32BGRA: .bgra8Unorm
+        case kCVPixelFormatType_64RGBAHalf: .rgba16Float
+        default: nil
+        }
+    }
+
+    private static func offscreenFrameOptions(for pixelFormat: OSType) -> FrameOptions {
+        FrameOptions(allowGhosting: true, encodePQForRecording: pixelFormat == kCVPixelFormatType_64RGBAHalf)
+    }
+
+    /// False while the pipelines for the first frame of a recording or replay are being built. Leave such
+    /// frames out: before the first frame that is no gap, but waiting would lose frames after it.
+    func isReadyForFirstFrame(
+        source: CVPixelBuffer,
+        destination: CVPixelBuffer,
+        outputKind: OffscreenOutputKind = .recording
+    ) -> Bool {
+        let dstFormat = CVPixelBufferGetPixelFormatType(destination)
+        guard let dstMTLPixelFormat = Self.offscreenTextureFormat(for: dstFormat) else { return true }
+        let path = (outputKind == .replay) ? replayPath : recordingPath
+        return path.withLock { pathState in
+            guard pathState.lastDrawnConfig == nil else { return true }
+            return !isBuildingPipelines(
+                for: captureFrameConfig(),
+                source: FrameSource(source),
+                target: FrameTarget(
+                    pixelFormat: dstMTLPixelFormat,
+                    width: CVPixelBufferGetWidth(destination),
+                    height: CVPixelBufferGetHeight(destination),
+                    acquire: { nil }
+                ),
+                options: Self.offscreenFrameOptions(for: dstFormat),
+                pathState: &pathState
+            )
+        }
+    }
+
     /// Encodes a processed frame into `destination` on the offscreen command queue without waiting.
     /// Returns `false` if nothing was submitted (and `completion` will not be called); otherwise
     /// `completion` runs on a Metal callback thread once the GPU has finished writing `destination`.
+    /// New settings may show a few frames later (see `configToDraw`) unless `waitsForPipelines` is set.
     public func encodeOffscreenPixelBuffer(
         source: CVPixelBuffer,
         destination: CVPixelBuffer,
         presentationTime: CMTime = .invalid,
         outputKind: OffscreenOutputKind = .recording,
+        waitsForPipelines: Bool = false,
         completion: @escaping @Sendable (Bool) -> Void
     ) -> Bool {
         let path = (outputKind == .replay) ? replayPath : recordingPath
@@ -242,13 +284,7 @@ extension MetalRenderer {
                 return false
             }
 
-            let dstMTLPixelFormat: MTLPixelFormat
-            switch dstFormat {
-            case kCVPixelFormatType_32BGRA:
-                dstMTLPixelFormat = .bgra8Unorm
-            case kCVPixelFormatType_64RGBAHalf:
-                dstMTLPixelFormat = .rgba16Float
-            default:
+            guard let dstMTLPixelFormat = Self.offscreenTextureFormat(for: dstFormat) else {
                 return false
             }
 
@@ -270,7 +306,14 @@ extension MetalRenderer {
                 return false
             }
 
-            let config = captureFrameConfig()
+            let frameSource = FrameSource(source)
+            let target = FrameTarget(texture: dstTexture)
+            let options = Self.offscreenFrameOptions(for: dstFormat)
+            if waitsForPipelines {
+                pathState.lastDrawnConfig = nil
+            }
+            let config = configToDraw(latest: captureFrameConfig(), source: frameSource, target: target,
+                                      options: options, pathState: &pathState)
 
             let resolvedColor = resolveColorPipeline(
                 pixelBuffer: source,
@@ -303,18 +346,15 @@ extension MetalRenderer {
             }
 
             guard let commandBuffer = encodeFrame(
-                source: FrameSource(source),
-                target: FrameTarget(texture: dstTexture),
+                source: frameSource,
+                target: target,
                 scale: recordingScale,
                 timeSeconds: timeSec,
                 config: config,
                 resolvedColor: resolvedColor,
                 pathState: &pathState,
                 isPreviewPath: false,
-                options: FrameOptions(
-                    allowGhosting: true,
-                    encodePQForRecording: dstFormat == kCVPixelFormatType_64RGBAHalf
-                )
+                options: options
             ) else {
                 return false
             }

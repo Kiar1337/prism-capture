@@ -24,6 +24,8 @@ final class VideoSampleDelegate: NSObject, AVCaptureVideoDataOutputSampleBufferD
         let includeEffects: Bool
         let forceSDR: Bool
         let includeHDRPair: Bool
+        /// Only a small picture of about this size is needed.
+        var smallSize: CGSize?
         let completion: @Sendable (CGImage?, CGImage?) -> Void
     }
 
@@ -398,6 +400,51 @@ final class VideoSampleDelegate: NSObject, AVCaptureVideoDataOutputSampleBufferD
         }
     }
 
+    /// A small SDR picture without effects that covers `size` (in pixels), made from the next frame.
+    func requestSmallPicture(covering size: CGSize, _ completion: @escaping @Sendable (CGImage?) -> Void) {
+        let frozenBox: UncheckedSendableBox<CVPixelBuffer>? = controlState.withLock { state in
+            if state.isFrozen, let frozen = state.frozenPixelBuffer {
+                return frozen
+            }
+            state.pendingScreenshots.append(
+                ScreenshotRequest(
+                    includeEffects: false,
+                    forceSDR: true,
+                    includeHDRPair: false,
+                    smallSize: size,
+                    completion: { picture, _ in completion(picture) }
+                )
+            )
+            return nil
+        }
+        if let frozenBox {
+            let context = self.ciContext
+            let renderer = self.renderer
+            snapshotQueue.async {
+                completion(Self.renderSmallPicture(
+                    from: frozenBox.value, covering: size, renderer: renderer, ciContext: context.value
+                ))
+            }
+        }
+    }
+
+    private static func renderSmallPicture(
+        from pixelBuffer: CVPixelBuffer,
+        covering size: CGSize,
+        renderer: MetalRenderer?,
+        ciContext: CIContext
+    ) -> CGImage? {
+        guard (renderer?.resolvedSnapshotHDRTransfer(for: pixelBuffer) ?? 0) == 0 else {
+            // HDR has to be tone-mapped, which the screenshot path does.
+            return renderCGImage(from: pixelBuffer, includeEffects: false, forceSDR: true, renderer: renderer, ciContext: ciContext)
+        }
+        let image = CIImage(cvPixelBuffer: pixelBuffer)
+        guard image.extent.width > 0, image.extent.height > 0 else { return nil }
+        let scale = min(1, max(size.width / image.extent.width, size.height / image.extent.height))
+        let small = image.transformed(by: CGAffineTransform(scaleX: scale, y: scale), highQualityDownsample: true)
+        return ciContext.createCGImage(small, from: small.extent.integral)
+    }
+
     func requestClipboardSnapshot(
         includeEffects: Bool,
         isHDRCapture: Bool,
@@ -630,6 +677,12 @@ final class VideoSampleDelegate: NSObject, AVCaptureVideoDataOutputSampleBufferD
                     return rendered
                 }
                 for req in allRequests {
+                    if let size = req.smallSize {
+                        req.completion(Self.renderSmallPicture(
+                            from: boxedPixelBuffer.value, covering: size, renderer: renderer, ciContext: context.value
+                        ), nil)
+                        continue
+                    }
                     let primary = image(includeEffects: req.includeEffects, forceSDR: req.forceSDR)
                     let hdr = req.includeHDRPair ? image(includeEffects: req.includeEffects, forceSDR: false) : nil
                     req.completion(primary, hdr)

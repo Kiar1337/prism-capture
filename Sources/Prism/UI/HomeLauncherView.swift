@@ -23,14 +23,38 @@ struct IdentifiableFilterOption: Identifiable, Hashable {
     var label: String { readyOnly ? "Ready" : "All" }
 }
 
-private struct LauncherPreviewColumnHeightKey: PreferenceKey {
-    static let defaultValue: CGFloat = 0
+/// Sizes of the Home screen. The list and the preview are side by side at every window size, so the
+/// buttons are always in view, and the picture shrinks before anything gets cut off.
+struct HomeLayout: Equatable {
+    static let padding: CGFloat = 10
+    static let barHeight: CGFloat = 28
+    static let bannerHeight: CGFloat = 48
+    /// Room for the title bar, and the same below to stay centered.
+    static let edge: CGFloat = 34
 
-    static func reduce(value: inout CGFloat, nextValue: () -> CGFloat) {
-        let next = nextValue()
-        if next > 0 {
-            value = next
-        }
+    let isSmall: Bool
+    let gap: CGFloat
+    let headerHeight: CGFloat
+    let spacing: CGFloat
+    let listWidth: CGFloat
+    let pictureSize: CGSize
+
+    var width: CGFloat { listWidth + gap + pictureSize.width + Self.padding * 2 }
+    var cardHeight: CGFloat { pictureSize.height + Self.barHeight + Self.padding * 3 }
+
+    init(window: CGSize, hasBanner: Bool = false) {
+        isSmall = window.width < 900 || window.height < 500
+        gap = isSmall ? 12 : 18
+        headerHeight = isSmall ? 28 : 36
+        spacing = isSmall ? 12 : 18
+        let maxWidth = isSmall ? window.width - 40 : min(window.width - 56, max(1040, window.width * 0.66))
+        listWidth = min(max((maxWidth * 0.385).rounded(), 272), 400)
+        let widest = maxWidth - listWidth - gap - Self.padding * 2
+        let around = Self.edge * 2 + headerHeight + spacing + Self.barHeight + Self.padding * 3
+            + (hasBanner ? Self.bannerHeight + spacing : 0)
+        let tallest = max(window.height - around, 90)
+        let pictureWidth = max(min(widest, tallest * 16 / 9), 160).rounded(.down)
+        pictureSize = CGSize(width: pictureWidth, height: (pictureWidth * 9 / 16).rounded())
     }
 }
 
@@ -65,7 +89,7 @@ struct HomeLauncherView: View {
     @State var showLauncherFormatPopover = false
     @State var renamingProfileID: UUID?
     @State var renameProfileText = ""
-    @State var previewColumnHeight: CGFloat = 0
+    @FocusState var isSourceListFocused: Bool
 
     var allSourcesHidden: Bool {
         devices.isEmpty && totalConnectedDeviceCount > 0
@@ -105,70 +129,37 @@ struct HomeLauncherView: View {
 
     var body: some View {
         GeometryReader { geo in
-            let useSideBySide = geo.size.width >= 900 && geo.size.height >= 500
-            let containerWidth = useSideBySide ? min(geo.size.width - 56, 1040) : min(geo.size.width - 40, 560)
-
-            Group {
-                if useSideBySide {
-                    AdaptiveGlassContainer(spacing: 4) {
-                        VStack(alignment: .leading, spacing: 16) {
-                            headerBar
-
-                            if audioPermissionState == .denied {
-                                microphonePermissionBanner
-                            }
-
-                            HStack(alignment: .top, spacing: 18) {
-                                leftColumn(isSideBySide: true)
-                                    .frame(
-                                        width: min(max(containerWidth * 0.39, 348), 400),
-                                        height: previewColumnHeight > 0 ? previewColumnHeight : nil,
-                                        alignment: .top
-                                    )
-
-                                livePreviewPanel(isCompactStacked: false)
-                                    .frame(maxWidth: .infinity)
-                                    .background(
-                                        GeometryReader { proxy in
-                                            Color.clear.preference(
-                                                key: LauncherPreviewColumnHeightKey.self,
-                                                value: proxy.size.height
-                                            )
-                                        }
-                                    )
-                            }
-                            .onPreferenceChange(LauncherPreviewColumnHeightKey.self) { height in
-                                if height > 0, abs(height - previewColumnHeight) > 0.5 {
-                                    previewColumnHeight = height
-                                }
-                            }
-                        }
-                        .frame(width: containerWidth, alignment: .topLeading)
+            let layout = HomeLayout(window: geo.size, hasBanner: audioPermissionState == .denied)
+            AdaptiveGlassContainer(spacing: 4) {
+                VStack(spacing: layout.spacing) {
+                    headerBar(layout)
+                    if audioPermissionState == .denied {
+                        microphonePermissionBanner
                     }
-                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
-                    .padding(.top, 28)
-                    .padding(.bottom, 20)
-                } else {
-                    ScrollView(.vertical, showsIndicators: true) {
-                        AdaptiveGlassContainer(spacing: 4) {
-                            VStack(alignment: .leading, spacing: 14) {
-                                headerBar
-
-                                if audioPermissionState == .denied {
-                                    microphonePermissionBanner
+                    if homeTab == .sources && devices.isEmpty {
+                        noSourcesCard(layout)
+                    } else {
+                        HStack(spacing: layout.gap) {
+                            Group {
+                                if homeTab == .sources {
+                                    sourcesPanel(layout)
+                                } else {
+                                    configurationsPanel(layout)
                                 }
-
-                                livePreviewPanel(isCompactStacked: true)
-                                leftColumn(isSideBySide: false)
                             }
-                            .frame(width: containerWidth, alignment: .topLeading)
+                            .frame(width: layout.listWidth, height: layout.cardHeight, alignment: .top)
+                            .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+                            .modifier(ContentCardModifier())
+
+                            previewPanel(layout)
                         }
-                        .frame(maxWidth: .infinity, minHeight: max(geo.size.height - 40, 0), alignment: .center)
-                        .padding(.vertical, 20)
                     }
                 }
+                .frame(width: layout.width)
             }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
+        .ignoresSafeArea()
         .background(
             HomeWindowOcclusionObserver { occluded in
                 previewController.setWindowOccluded(occluded)
@@ -193,78 +184,39 @@ struct HomeLauncherView: View {
         }
     }
 
-    private func leftColumn(isSideBySide: Bool) -> some View {
-        Group {
-            if homeTab == .sources {
-                sourcesPanel(fillHeight: isSideBySide)
-            } else {
-                configurationsPanel(fillHeight: isSideBySide)
-            }
-        }
-    }
-
     // MARK: - Header
 
-    private var headerBar: some View {
-        HStack(alignment: .center, spacing: 12) {
-            VStack(alignment: .leading, spacing: 3) {
-                prismWordmark
-                Text(homeTab == .sources ? "Choose a video source" : "Saved configurations")
-                    .font(.subheadline)
-                    .foregroundStyle(DesignSurfaceTokens.secondaryText(for: colorScheme))
-            }
+    private func headerBar(_ layout: HomeLayout) -> some View {
+        HStack(spacing: 10) {
+            Text("Prism Capture")
+                .font(layout.isSmall ? .title2.bold() : .system(size: 28, weight: .bold))
+                .accessibilityAddTraits(.isHeader)
 
             Spacer()
 
-            HStack(spacing: 10) {
-                AnimatedSegmentedControl(
-                    options: HomeLauncherTab.allCases,
-                    selection: $homeTab,
-                    useCapsule: true,
-                    useGlassTrack: true,
-                    label: { $0.label(profileCount: profiles.count) }
-                )
-                .frame(width: 204)
-                .help("Switch between video sources and saved capture configurations")
-
-                Button {
-                    openSettings()
-                } label: {
-                    Image(systemName: "gearshape")
-                        .font(.callout)
-                        .foregroundStyle(DesignSurfaceTokens.secondaryText(for: colorScheme))
-                        .frame(width: 18, height: 18)
+            Picker("Show", selection: $homeTab) {
+                ForEach(HomeLauncherTab.allCases) { tab in
+                    Text(tab.label(profileCount: profiles.count)).tag(tab)
                 }
-                .buttonStyle(
-                    ContrastedCapsulePillStyle(
-                        isActive: false,
-                        horizontalPadding: 6,
-                        verticalPadding: 5,
-                        usesGlassEffect: true
-                    )
-                )
-                .accessibilityLabel("Settings")
-                .help("Settings (⌘,)")
             }
-        }
-        .padding(.horizontal, 4)
-    }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .controlSize(.large)
+            .fixedSize()
+            .help("Switch between video sources and your saved presets")
 
-    /// Clean frosted-glass wordmark without colored glow or chromatic blur fringes.
-    private var prismWordmark: some View {
-        let isDark = (colorScheme == .dark)
-        return Text("Prism Capture")
-            .font(.system(size: 28, weight: .bold, design: .default))
-            .foregroundStyle(
-                LinearGradient(
-                    colors: isDark
-                        ? [Color.white.opacity(0.96), Color.white.opacity(0.76)]
-                        : [Color.primary.opacity(0.92), Color.primary.opacity(0.68)],
-                    startPoint: .top,
-                    endPoint: .bottom
-                )
-            )
-            .accessibilityLabel("Prism Capture")
+            Button {
+                openSettings()
+            } label: {
+                Image(systemName: "gearshape")
+            }
+            .adaptiveGlassButton()
+            .buttonBorderShape(.circle)
+            .controlSize(.large)
+            .accessibilityLabel("Settings")
+            .help("Settings (⌘,)")
+        }
+        .frame(height: layout.headerHeight)
     }
 
     private var microphonePermissionBanner: some View {
@@ -272,35 +224,70 @@ struct HomeLauncherView: View {
             Image(systemName: "mic.slash.fill")
                 .font(.title3)
                 .foregroundStyle(.orange)
+                .accessibilityHidden(true)
 
             VStack(alignment: .leading, spacing: 2) {
-                Text("Microphone Access Disabled")
-                    .font(.callout.weight(.semibold))
-                    .foregroundStyle(.primary)
-                Text("Video works, but capture card audio requires Microphone access in System Settings.")
-                    .font(.caption)
+                Text("Microphone Access Is Off")
+                    .font(.body.weight(.semibold))
+                Text("Prism needs it to play your capture card's sound.")
+                    .font(.subheadline)
                     .foregroundStyle(DesignSurfaceTokens.secondaryText(for: colorScheme))
             }
+            .lineLimit(1)
 
             Spacer(minLength: 8)
 
-            Button {
+            Button("Open Settings…") {
                 if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone") {
                     NSWorkspace.shared.open(url)
                 }
-            } label: {
-                Text("Open Settings")
-                    .font(.caption.weight(.medium))
-                    .foregroundStyle(.primary)
             }
-            .buttonStyle(ContrastedCapsulePillStyle(horizontalPadding: 12, verticalPadding: 6))
+            .adaptiveGlassButton()
+            .buttonBorderShape(.capsule)
+            .controlSize(.large)
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 10)
-        .modifier(LiquidGlassCardModifier(cornerRadius: 14))
-        .overlay(
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .stroke(.orange.opacity(0.35), lineWidth: 1)
-        )
+        .padding(.horizontal, HomeLayout.padding)
+        .frame(height: HomeLayout.bannerHeight)
+        .modifier(ContentCardModifier())
+    }
+
+    /// The one message when there is nothing to choose, in place of both cards.
+    private func noSourcesCard(_ layout: HomeLayout) -> some View {
+        VStack(spacing: 6) {
+            Image(systemName: allSourcesHidden ? "eye.slash" : "cable.connector")
+                .font(.system(size: 30, weight: .light))
+                .foregroundStyle(DesignSurfaceTokens.secondaryText(for: colorScheme))
+                .padding(.bottom, 6)
+                .accessibilityHidden(true)
+            Text(allSourcesHidden ? "All Video Sources Are Hidden" : "Connect a Capture Card")
+                .font(.title2.weight(.semibold))
+            Text(allSourcesHidden
+                 ? "Show them again in Settings > Sources."
+                 : "Plug in a USB-C capture card or camera.\nIt appears here on its own.")
+                .foregroundStyle(DesignSurfaceTokens.secondaryText(for: colorScheme))
+                .multilineTextAlignment(.center)
+            HStack(spacing: 10) {
+                if allSourcesHidden {
+                    Button("Open Settings…") { openSettings() }
+                        .adaptiveGlassButton()
+                        .buttonBorderShape(.capsule)
+                        .controlSize(.large)
+                }
+                refreshButton
+            }
+            .padding(.top, 10)
+        }
+        .frame(width: layout.width, height: layout.cardHeight)
+        .modifier(ContentCardModifier())
+    }
+
+    var refreshButton: some View {
+        Button(action: onRefreshDevices) {
+            Label("Refresh", systemImage: "arrow.clockwise")
+        }
+        .adaptiveGlassButton()
+        .buttonBorderShape(.capsule)
+        .controlSize(.large)
+        .help("Look for capture devices again (⌘R)")
     }
 }
