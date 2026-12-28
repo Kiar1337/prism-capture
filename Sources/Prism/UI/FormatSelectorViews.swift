@@ -114,6 +114,7 @@ struct FormatSelectorListView: View {
 
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.prismAccent) private var prismAccent
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         let goals = FormatCatalogHelper.availableGoals(for: formats)
@@ -126,7 +127,9 @@ struct FormatSelectorListView: View {
                         ForEach(goals) { goal in
                             let isActive = (selectedGoal == goal)
                             Button {
-                                selectedGoal = goal
+                                withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.16)) {
+                                    selectedGoal = goal
+                                }
                             } label: {
                                 Text(goal.rawValue)
                                     .font(.caption.weight(isActive ? .semibold : .medium))

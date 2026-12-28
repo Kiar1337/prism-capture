@@ -101,20 +101,31 @@ struct PopoverDropdownRow<Value: Hashable>: View {
 struct AnimatedSegmentedControl<Option: Identifiable & Hashable>: View {
     let options: [Option]
     @Binding var selection: Option
+    var useCapsule: Bool = false
+    var useGlassTrack: Bool = false
     let label: (Option) -> String
 
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.prismAccent) private var prismAccent
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private var selectedIndex: Int? {
         options.firstIndex(of: selection)
     }
 
-    var body: some View {
-        let trackShape = RoundedRectangle(cornerRadius: 10, style: .continuous)
-        let thumbShape = RoundedRectangle(cornerRadius: 7, style: .continuous)
+    private var trackRadius: CGFloat {
+        useCapsule ? 99 : 10
+    }
 
-        HStack(spacing: 2) {
+    private var thumbRadius: CGFloat {
+        useCapsule ? 99 : 7
+    }
+
+    var body: some View {
+        let trackShape = RoundedRectangle(cornerRadius: trackRadius, style: .continuous)
+        let thumbShape = RoundedRectangle(cornerRadius: thumbRadius, style: .continuous)
+
+        let segments = HStack(spacing: 2) {
             ForEach(options) { option in
                 let isSelected = (selection == option)
                 Button {
@@ -151,18 +162,37 @@ struct AnimatedSegmentedControl<Option: Identifiable & Hashable>: View {
                         )
                         .frame(width: segmentWidth, height: geo.size.height)
                         .offset(x: CGFloat(selectedIndex) * (segmentWidth + 2))
-                        .animation(.spring(response: 0.25, dampingFraction: 0.84), value: selectedIndex)
+                        .animation(
+                            reduceMotion ? nil : .spring(response: 0.25, dampingFraction: 0.84),
+                            value: selectedIndex
+                        )
                 }
             }
         }
         .padding(3)
-        .background(
-            DesignSurfaceTokens.recessedFill(for: colorScheme),
-            in: trackShape
-        )
-        .overlay(
-            trackShape.strokeBorder(DesignSurfaceTokens.recessedBorder(for: colorScheme), lineWidth: 1)
-        )
+
+        Group {
+            if #available(macOS 26.0, *), useGlassTrack {
+                segments
+                    .background(
+                        DesignSurfaceTokens.recessedFill(for: colorScheme).opacity(0.55),
+                        in: trackShape
+                    )
+                    .glassEffect(.regular, in: trackShape)
+                    .overlay(
+                        trackShape.strokeBorder(DesignSurfaceTokens.recessedBorder(for: colorScheme), lineWidth: 1)
+                    )
+            } else {
+                segments
+                    .background(
+                        DesignSurfaceTokens.recessedFill(for: colorScheme),
+                        in: trackShape
+                    )
+                    .overlay(
+                        trackShape.strokeBorder(DesignSurfaceTokens.recessedBorder(for: colorScheme), lineWidth: 1)
+                    )
+            }
+        }
         .geometryGroup()
     }
 }

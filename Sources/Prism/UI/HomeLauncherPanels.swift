@@ -1,5 +1,17 @@
 import SwiftUI
 
+private enum PresetFilterOption: String, CaseIterable, Identifiable {
+    case all = "All"
+    case ready = "Ready"
+
+    var id: String { rawValue }
+    var readyOnly: Bool { self == .ready }
+
+    init(readyOnly: Bool) {
+        self = readyOnly ? .ready : .all
+    }
+}
+
 extension HomeLauncherView {
     // MARK: - Video Sources
 
@@ -223,13 +235,15 @@ extension HomeLauncherView {
                     .frame(height: HomeLayout.barHeight)
                     .modifier(SelectableCardSurfaceModifier(cornerRadius: 8))
 
-                    Picker("Show", selection: $showConnectedPresetsOnly) {
-                        Text("All").tag(false)
-                        Text("Ready").tag(true)
-                    }
-                    .pickerStyle(.segmented)
-                    .labelsHidden()
-                    .controlSize(.large)
+                    AnimatedSegmentedControl(
+                        options: PresetFilterOption.allCases,
+                        selection: Binding(
+                            get: { PresetFilterOption(readyOnly: showConnectedPresetsOnly) },
+                            set: { showConnectedPresetsOnly = $0.readyOnly }
+                        ),
+                        useCapsule: true,
+                        label: { $0.rawValue }
+                    )
                     .frame(width: 118)
                     .help("Show all saved presets or filter to presets whose capture device is currently connected")
                 }

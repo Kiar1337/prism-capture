@@ -188,15 +188,14 @@ struct HomeLauncherView: View {
 
             Spacer()
 
-            Picker("Show", selection: $homeTab) {
-                ForEach(HomeLauncherTab.allCases) { tab in
-                    Text(tab.label(profileCount: profiles.count)).tag(tab)
-                }
-            }
-            .pickerStyle(.segmented)
-            .labelsHidden()
-            .controlSize(.large)
-            .fixedSize()
+            AnimatedSegmentedControl(
+                options: HomeLauncherTab.allCases,
+                selection: $homeTab,
+                useCapsule: true,
+                useGlassTrack: true,
+                label: { $0.label(profileCount: profiles.count) }
+            )
+            .frame(width: 204)
             .help("Switch between video sources and your saved presets")
 
             Button {
